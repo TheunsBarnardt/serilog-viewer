@@ -1,0 +1,20 @@
+[package]
+name = "serilog-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop Serilog NDJSON log analyzer"
+
+[dependencies]
+dioxus = { version = "0.7", features = ["desktop"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rfd = "0.15"
+rayon = "1.10"
+tokio = { version = "1", features = ["rt", "time"] }
+# Pin to cached version; 1.2.8 download fails intermittently on this network
+webbrowser = "=1.2.7"
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]

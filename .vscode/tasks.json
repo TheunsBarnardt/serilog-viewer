@@ -1,0 +1,78 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "dx: serve desktop",
+      "type": "shell",
+      "command": "dx serve --desktop --hot-reload true",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "dioxus",
+        "pattern": {
+          "regexp": "^(.*)$",
+          "file": 1,
+          "location": 1,
+          "message": 1
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": ".",
+          "endsPattern": "(App started|Serving|Listening|Build completed|Compiled)"
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "dx: build desktop (debug)",
+      "type": "shell",
+      "command": "dx build --desktop",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "dx: build desktop (release)",
+      "type": "shell",
+      "command": "dx build --desktop --release",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": ["$rustc"],
+      "detail": "Standalone release exe under target/dx/serilog-viewer/release/windows/app/"
+    },
+    {
+      "label": "dx: bundle standalone NSIS exe",
+      "type": "shell",
+      "command": "dx bundle --desktop --release --package-types nsis",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$rustc"],
+      "detail": "Single distributable .exe installer (NSIS)"
+    },
+    {
+      "label": "cargo: build release",
+      "type": "shell",
+      "command": "cargo build --release --features desktop",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": ["$rustc"],
+      "detail": "Raw cargo release binary at target/release/serilog-viewer.exe"
+    }
+  ]
+}

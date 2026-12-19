@@ -1,0 +1,48 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug (CodeLLDB + cargo)",
+      "cargo": {
+        "args": [
+          "build",
+          "--bin=serilog-viewer",
+          "--package=serilog-viewer",
+          "--features=desktop"
+        ],
+        "filter": {
+          "name": "serilog-viewer",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug (dx desktop)",
+      "preLaunchTask": "dx: build desktop (debug)",
+      "program": "${workspaceFolder}/target/dx/serilog-viewer/debug/windows/app/serilog-viewer.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_BACKTRACE": "1"
+      }
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Run Release EXE",
+      "preLaunchTask": "dx: build desktop (release)",
+      "program": "${workspaceFolder}/target/dx/serilog-viewer/release/windows/app/serilog-viewer.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}

@@ -1,0 +1,187 @@
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonTokenKind {
+    Key,
+    String,
+    Number,
+    Bool,
+    Null,
+    Punct,
+    Whitespace,
+}
+
+#[derive(Debug, Clone)]
+pub struct JsonToken {
+    pub kind: JsonTokenKind,
+    pub text: String,
+}
+
+/// Pretty-print a JSON value and tokenize it for VS Code Dark+ style highlighting.
+pub fn highlight_json(value: &Value) -> Vec<JsonToken> {
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    tokenize_pretty_json(&pretty)
+}
+
+fn tokenize_pretty_json(s: &str) -> Vec<JsonToken> {
+    let mut tokens = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut expecting_key = false;
+    let mut stack: Vec<char> = Vec::new();
+
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+
+        if c.is_whitespace() {
+            let start = i;
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            tokens.push(JsonToken {
+                kind: JsonTokenKind::Whitespace,
+                text: s[start..i].to_string(),
+            });
+            continue;
+        }
+
+        match c {
+            '{' => {
+                stack.push('{');
+                expecting_key = true;
+                tokens.push(punct("{"));
+                i += 1;
+            }
+            '[' => {
+                stack.push('[');
+                expecting_key = false;
+                tokens.push(punct("["));
+                i += 1;
+            }
+            '}' | ']' => {
+                stack.pop();
+                expecting_key = false;
+                tokens.push(punct(&c.to_string()));
+                i += 1;
+            }
+            ':' => {
+                expecting_key = false;
+                tokens.push(punct(":"));
+                i += 1;
+            }
+            ',' => {
+                expecting_key = stack.last() == Some(&'{');
+                tokens.push(punct(","));
+                i += 1;
+            }
+            '"' => {
+                let (text, next) = read_string(s, i);
+                let kind = if expecting_key {
+                    JsonTokenKind::Key
+                } else {
+                    JsonTokenKind::String
+                };
+                tokens.push(JsonToken { kind, text });
+                i = next;
+            }
+            _ if c == 't' || c == 'f' || c == 'n' || c == '-' || c.is_ascii_digit() => {
+                if s[i..].starts_with("true") {
+                    tokens.push(JsonToken {
+                        kind: JsonTokenKind::Bool,
+                        text: "true".into(),
+                    });
+                    i += 4;
+                } else if s[i..].starts_with("false") {
+                    tokens.push(JsonToken {
+                        kind: JsonTokenKind::Bool,
+                        text: "false".into(),
+                    });
+                    i += 5;
+                } else if s[i..].starts_with("null") {
+                    tokens.push(JsonToken {
+                        kind: JsonTokenKind::Null,
+                        text: "null".into(),
+                    });
+                    i += 4;
+                } else {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() {
+                        let ch = bytes[i] as char;
+                        if ch.is_ascii_digit() || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-'
+                        {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    tokens.push(JsonToken {
+                        kind: JsonTokenKind::Number,
+                        text: s[start..i].to_string(),
+                    });
+                }
+            }
+            _ => {
+                tokens.push(punct(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+
+    tokens
+}
+
+fn punct(text: &str) -> JsonToken {
+    JsonToken {
+        kind: JsonTokenKind::Punct,
+        text: text.to_string(),
+    }
+}
+
+fn read_string(s: &str, start: usize) -> (String, usize) {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    (s[start..i].to_string(), i)
+}
+
+pub fn token_class(kind: JsonTokenKind) -> &'static str {
+    match kind {
+        JsonTokenKind::Key => "json-key",
+        JsonTokenKind::String => "json-string",
+        JsonTokenKind::Number => "json-number",
+        JsonTokenKind::Bool => "json-bool",
+        JsonTokenKind::Null => "json-null",
+        JsonTokenKind::Punct => "json-punct",
+        JsonTokenKind::Whitespace => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn highlights_keys_and_strings() {
+        let tokens = highlight_json(&json!({"Level":"Error","Feed":6460}));
+        assert!(tokens.iter().any(|t| t.kind == JsonTokenKind::Key && t.text.contains("Level")));
+        assert!(tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::String && t.text.contains("Error")));
+        assert!(tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Number && t.text == "6460"));
+    }
+}

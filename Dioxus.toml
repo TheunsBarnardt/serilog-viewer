@@ -1,0 +1,9 @@
+[application]
+name = "serilog-viewer"
+
+[web.app]
+title = "Serilog Viewer"
+
+[bundle]
+identifier = "com.local.serilog-viewer"
+publisher = "Serilog Viewer"
