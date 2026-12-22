@@ -5,6 +5,7 @@ use crate::data_grid::{
     DataGridToolbar, Grid, GridBody, GridCell, GridCellContent, GridHeaderCell, GridRow,
     GridWrapper, SortDirection,
 };
+use crate::export_xlsx::{default_events_xlsx_name, write_events_xlsx};
 use crate::filter::{matches_text, LogFilters};
 use crate::model::{LogEntry, LogLevel};
 use crate::prefs::{
@@ -316,6 +317,7 @@ pub fn SerilogDataGridPanel(
     filters: LogFilters,
     on_filters: EventHandler<LogFilters>,
     on_select: EventHandler<usize>,
+    on_status: EventHandler<String>,
 ) -> Element {
     let initial_prefs = use_hook(|| Arc::new(load_ui_prefs()));
 
@@ -440,6 +442,10 @@ pub fn SerilogDataGridPanel(
         "dg-events".to_string()
     };
 
+    let export_entries = entries.clone();
+    let export_indices = display_indices.clone();
+    let export_columns = visible_columns.clone();
+
     rsx! {
         div { class: "panel card events-panel dg-panel",
             div { class: "panel-header",
@@ -451,7 +457,7 @@ pub fn SerilogDataGridPanel(
 
             if let Some(summary) = drill_summary.clone() {
                 div { class: "events-drill-filter",
-                    span { class: "events-drill-label", "Filter from Summary" }
+                    span { class: "events-drill-label", "Active filter" }
                     span { class: "events-drill-summary", title: "{summary}", "{summary}" }
                     button {
                         class: "btn btn-grid",
@@ -533,6 +539,48 @@ pub fn SerilogDataGridPanel(
                             },
                             "Clear row filters"
                         }
+                    }
+                    button {
+                        class: "btn btn-grid btn-primary",
+                        title: "Export the current Events rows and visible columns to Excel",
+                        disabled: matching == 0,
+                        onclick: move |_| {
+                            let entries = export_entries.clone();
+                            let indices = export_indices.clone();
+                            let columns = export_columns.clone();
+                            spawn(async move {
+                                on_status.call("Choose where to save the Events Excel file…".into());
+                                let dialog = rfd::AsyncFileDialog::new()
+                                    .add_filter("Excel", &["xlsx"])
+                                    .set_file_name(&default_events_xlsx_name())
+                                    .set_title("Export Events to Excel");
+                                if let Some(handle) = dialog.save_file().await {
+                                    let path = handle.path().to_path_buf();
+                                    on_status.call("Writing Events Excel file…".into());
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        write_events_xlsx(&path, &entries, &indices, &columns)
+                                            .map(|_| path)
+                                    })
+                                    .await;
+                                    match result {
+                                        Ok(Ok(saved)) => {
+                                            on_status.call(format!(
+                                                "Events Excel saved: {}",
+                                                saved.display()
+                                            ));
+                                            let _ = webbrowser::open(&saved.display().to_string());
+                                        }
+                                        Ok(Err(err)) => on_status.call(err),
+                                        Err(err) => {
+                                            on_status.call(format!("Excel export failed: {err}"))
+                                        }
+                                    }
+                                } else {
+                                    on_status.call("Excel export cancelled.".into());
+                                }
+                            });
+                        },
+                        "Export Excel"
                     }
                 }
             }

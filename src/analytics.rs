@@ -1,6 +1,6 @@
-//! Finance-style API latency analytics (candlestick + volume).
+//! API latency analytics (line chart + call heatmap).
 
-use crate::charts::CandlestickChart;
+use crate::charts::LatencyChart;
 use crate::filter::LogFilters;
 use crate::prefs::{load_ui_prefs, save_analytics_list_width, save_pinned_analytics_endpoints};
 use crate::stats::{
@@ -173,6 +173,7 @@ fn EndpointChart(
     };
     let key = &endpoint.summary.key;
     let filter_key = key.clone();
+    let chart_key = key.clone();
     let (candles, stats) = compute_endpoint_candles(endpoint, range());
     let latest_avg = candles.last().map(|c| c.close).unwrap_or(stats.avg_ms);
     let json_values = serde_json::to_string(&candles).unwrap();
@@ -202,9 +203,9 @@ fn EndpointChart(
                 div { class: "analytics-chart-head",
                     div { class: "analytics-legend",
                         strong { "Latency (ms)" }
+                        span { class: "latency-min", "Min" }
                         span { class: "latency-mean", "{ANALYTICS_PERIOD_MINUTES}m avg" }
-                        span { class: "latency-up", "Slower" }
-                        span { class: "latency-down", "Faster" }
+                        span { class: "latency-max", "Max" }
                     }
                     div {
                         class: "analytics-range",
@@ -227,7 +228,11 @@ fn EndpointChart(
                 if stats.call_count == 0 {
                     div { class: "analytics-chart-empty", "No samples in this time range." }
                 } else {
-                    CandlestickChart { json_values }
+                    LatencyChart {
+                        json_values,
+                        endpoint: chart_key,
+                        on_filter,
+                    }
                 }
             }
             div { class: "analytics-stats",

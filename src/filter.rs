@@ -1,5 +1,5 @@
 use crate::model::{LogEntry, LogLevel};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Offset, TimeZone};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -38,6 +38,12 @@ pub struct LogFilters {
     pub property_value: String,
     /// Per-column Events table filters (Excel-style).
     pub columns: EventColumnFilters,
+    /// Inclusive start of a heatmap drill-down window, Unix epoch milliseconds.
+    pub time_from_ms: Option<i64>,
+    /// Exclusive end of a heatmap drill-down window, Unix epoch milliseconds.
+    pub time_to_ms: Option<i64>,
+    /// Keep only HTTP calls (entries with a request path), matching the heatmap.
+    pub http_calls: bool,
 }
 
 impl Default for LogFilters {
@@ -55,6 +61,9 @@ impl Default for LogFilters {
             property_key: String::new(),
             property_value: String::new(),
             columns: EventColumnFilters::default(),
+            time_from_ms: None,
+            time_to_ms: None,
+            http_calls: false,
         }
     }
 }
@@ -71,6 +80,9 @@ impl LogFilters {
             && self.date_to.trim().is_empty()
             && self.property_key.trim().is_empty()
             && self.columns.is_empty()
+            && self.time_from_ms.is_none()
+            && self.time_to_ms.is_none()
+            && !self.http_calls
     }
 
     /// Drill-down from Summary: only the given level(s).
@@ -121,6 +133,19 @@ impl LogFilters {
         f
     }
 
+    /// Heatmap cell drill-down: HTTP calls in that 15-minute window.
+    /// Pass an Analytics endpoint key to keep the same method and path.
+    pub fn for_heatmap_cell(start_ms: i64, endpoint: Option<&str>) -> Self {
+        let mut f = match endpoint {
+            Some(key) => Self::for_endpoint(key),
+            None => Self::default(),
+        };
+        f.http_calls = true;
+        f.time_from_ms = Some(start_ms);
+        f.time_to_ms = Some(start_ms + crate::stats::ANALYTICS_PERIOD_MINUTES * 60_000);
+        f
+    }
+
     /// Short label for the Events “active filter” chip (None = only default levels).
     pub fn drill_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -142,6 +167,12 @@ impl LogFilters {
         }
         if !self.columns.path.trim().is_empty() {
             parts.push(format!("Path: {}", self.columns.path.trim()));
+        }
+        if self.http_calls && self.columns.path.trim().is_empty() {
+            parts.push("HTTP calls".to_string());
+        }
+        if let Some(label) = period_label(self.time_from_ms, self.time_to_ms) {
+            parts.push(label);
         }
         if parts.is_empty() {
             None
@@ -165,6 +196,9 @@ struct PreparedFilters<'a> {
     date_to: Option<DateTime<FixedOffset>>,
     property_key: Option<&'a str>,
     property_value: Option<SearchPattern>,
+    time_from_ms: Option<i64>,
+    time_to_ms: Option<i64>,
+    http_calls: bool,
     col_sast: Option<SearchPattern>,
     col_ray_id: Option<SearchPattern>,
     col_source_ip: Option<SearchPattern>,
@@ -216,6 +250,9 @@ impl<'a> PreparedFilters<'a> {
             date_to: parse_day_bound(&filters.date_to, true),
             property_key,
             property_value,
+            time_from_ms: filters.time_from_ms,
+            time_to_ms: filters.time_to_ms,
+            http_calls: filters.http_calls,
             col_sast: SearchPattern::parse(&cols.sast),
             col_ray_id: SearchPattern::parse(&cols.ray_id),
             col_source_ip: SearchPattern::parse(&cols.source_ip),
@@ -265,6 +302,24 @@ impl<'a> PreparedFilters<'a> {
                 Some(ts) if ts > to => return false,
                 None => return false,
                 _ => {}
+            }
+        }
+
+        if self.http_calls && entry.request_path_base().is_none() {
+            return false;
+        }
+
+        if let Some(from) = self.time_from_ms {
+            match entry.timestamp {
+                Some(ts) if ts.timestamp_millis() >= from => {}
+                _ => return false,
+            }
+        }
+
+        if let Some(to) = self.time_to_ms {
+            match entry.timestamp {
+                Some(ts) if ts.timestamp_millis() < to => {}
+                _ => return false,
             }
         }
 
@@ -478,6 +533,18 @@ fn glob_match(text: &str, pattern: &str) -> bool {
     pi == pattern.len()
 }
 
+fn period_label(from_ms: Option<i64>, to_ms: Option<i64>) -> Option<String> {
+    let (from_ms, to_ms) = (from_ms?, to_ms?);
+    let offset = chrono::Local::now().offset().fix();
+    let from = offset.timestamp_millis_opt(from_ms).single()?;
+    let to = offset.timestamp_millis_opt(to_ms).single()?;
+    Some(format!(
+        "{}–{}",
+        from.format("%b %-d, %H:%M"),
+        to.format("%H:%M")
+    ))
+}
+
 fn parse_day_bound(s: &str, end_of_day: bool) -> Option<DateTime<FixedOffset>> {
     let s = s.trim();
     if s.is_empty() {
@@ -655,5 +722,36 @@ mod tests {
         let path_only = LogFilters::for_endpoint("/Dynamics.Api/Client/GetById");
         assert!(path_only.columns.method.is_empty());
         assert_eq!(path_only.columns.path, "/Dynamics.Api/Client/GetById");
+    }
+
+    fn timed_call(id: usize, timestamp: &str, method: &str, path: &str) -> LogEntry {
+        let mut e = entry(id, LogLevel::Information, "HTTP call");
+        e.timestamp = DateTime::parse_from_rfc3339(timestamp).ok();
+        e.properties.insert("RequestMethod".into(), json!(method));
+        e.properties.insert("RequestPath".into(), json!(path));
+        e
+    }
+
+    #[test]
+    fn heatmap_cell_opens_http_calls_in_that_quarter_hour() {
+        let start = DateTime::parse_from_rfc3339("2026-12-15T12:00:00+02:00")
+            .unwrap()
+            .timestamp_millis();
+        let entries = vec![
+            timed_call(0, "2026-12-15T12:00:00+02:00", "GET", "/a"),
+            timed_call(1, "2026-12-15T12:14:59+02:00", "POST", "/b"),
+            timed_call(2, "2026-12-15T12:15:00+02:00", "GET", "/a"),
+            {
+                let mut plain = entry(3, LogLevel::Information, "no path");
+                plain.timestamp = DateTime::parse_from_rfc3339("2026-12-15T12:05:00+02:00").ok();
+                plain
+            },
+        ];
+        let filters = LogFilters::for_heatmap_cell(start, None);
+        assert!(!filters.is_passthrough());
+        assert_eq!(filter_indices(&entries, &filters), vec![0, 1]);
+
+        let endpoint = LogFilters::for_heatmap_cell(start, Some("GET /a"));
+        assert_eq!(filter_indices(&entries, &endpoint), vec![0]);
     }
 }

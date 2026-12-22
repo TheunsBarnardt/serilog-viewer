@@ -3,6 +3,8 @@ mod charts;
 mod data_grid;
 mod data_table;
 mod detail;
+mod export_pdf;
+mod export_xlsx;
 mod filter;
 mod format;
 mod grid_view;
@@ -17,8 +19,9 @@ mod stats;
 mod watch;
 
 use crate::analytics::AnalyticsPage;
-use crate::charts::BarChart;
+use crate::charts::{BarChart, CallHeatmapChart};
 use crate::detail::EventDetailPage;
+use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, SummaryExport};
 use crate::filter::{filter_indices, LogFilters};
 use serde_json::Value as JsonValue;
 use crate::grid_view::SerilogDataGridPanel;
@@ -375,6 +378,9 @@ fn App() -> Element {
                                         selected_id.set(Some(id));
                                         view.set(AppView::EventDetail);
                                     },
+                                    on_status: move |msg: String| {
+                                        status.set(msg);
+                                    },
                                 }
                             },
                             AppView::Overview => {
@@ -382,13 +388,70 @@ fn App() -> Element {
                                     filters.set(f);
                                     view.set(AppView::Events);
                                 };
+                                let export_entries = app.entries.clone();
+                                let export_files = app.files.clone();
+                                let export_indices = filtered_indices();
+                                let export_agg = aggregates();
                                 rsx! {
-                                    div { class: "section-head",
-                                        h2 { class: "section-title", "Level summary" }
-                                        p { class: "section-sub", "Click a card to open Events filtered by that level" }
+                                    div { class: "section-head summary-head",
+                                        div {
+                                            h2 { class: "section-title", "Level summary" }
+                                            p { class: "section-sub", "Click a card to open Events filtered by that level" }
+                                        }
+                                        button {
+                                            class: "btn btn-primary",
+                                            disabled: loading(),
+                                            title: "Save a formatted PDF of this Summary",
+                                            onclick: move |_| {
+                                                let entries = export_entries.clone();
+                                                let files = export_files.clone();
+                                                let indices = export_indices.clone();
+                                                let aggregates = export_agg.clone();
+                                                spawn(async move {
+                                                    status.set("Choose where to save the Summary PDF…".into());
+                                                    let dialog = rfd::AsyncFileDialog::new()
+                                                        .add_filter("PDF", &["pdf"])
+                                                        .set_file_name(&default_summary_pdf_name())
+                                                        .set_title("Export Summary PDF");
+                                                    if let Some(handle) = dialog.save_file().await {
+                                                        let path = handle.path().to_path_buf();
+                                                        status.set("Writing Summary PDF…".into());
+                                                        let report = build_summary_export(
+                                                            &entries,
+                                                            &indices,
+                                                            &files,
+                                                            aggregates,
+                                                        );
+                                                        let result = tokio::task::spawn_blocking(move || {
+                                                            write_summary_pdf(&path, &report).map(|_| path)
+                                                        })
+                                                        .await;
+                                                        match result {
+                                                            Ok(Ok(saved)) => {
+                                                                status.set(format!(
+                                                                    "Summary PDF saved: {}",
+                                                                    saved.display()
+                                                                ));
+                                                                let _ = webbrowser::open(&saved.display().to_string());
+                                                            }
+                                                            Ok(Err(err)) => status.set(err),
+                                                            Err(err) => status.set(format!("PDF export failed: {err}")),
+                                                        }
+                                                    } else {
+                                                        status.set("PDF export cancelled.".into());
+                                                    }
+                                                });
+                                            },
+                                            "Export PDF"
+                                        }
                                     }
                                     Dashboard {
                                         aggregates: aggregates(),
+                                        on_filter,
+                                    }
+
+                                    SummaryCallHeatmap {
+                                        candles: aggregates().call_candles.clone(),
                                         on_filter,
                                     }
 
@@ -517,6 +580,31 @@ fn rate_severity(pct: f64) -> (&'static str, &'static str) {
         ("sev-high", "High")
     } else {
         ("sev-critical", "Critical")
+    }
+}
+
+#[component]
+fn SummaryCallHeatmap(
+    candles: Vec<crate::stats::LatencyCandle>,
+    on_filter: EventHandler<LogFilters>,
+) -> Element {
+    rsx! {
+        div { class: "card summary-heatmap-card",
+            div { class: "chart-card-header",
+                h3 { class: "chart-title", "All calls" }
+                p { class: "chart-desc", "HTTP calls per 15 minutes across the loaded logs · click a cell to open Events · red marks failed calls" }
+            }
+            if candles.is_empty() {
+                div { class: "muted summary-heatmap-empty", "No HTTP calls with timestamps in the current filter." }
+            } else {
+                CallHeatmapChart {
+                    candles,
+                    on_select: move |start_ms| {
+                        on_filter.call(LogFilters::for_heatmap_cell(start_ms, None));
+                    },
+                }
+            }
+        }
     }
 }
 
@@ -962,6 +1050,42 @@ fn SevLegendItem(
             span { class: "sev-legend-count", "{count_label}" }
             span { class: "sev-legend-pct", "({pct})" }
         }
+    }
+}
+
+fn build_summary_export(
+    entries: &[LogEntry],
+    indices: &[usize],
+    files: &[PathBuf],
+    aggregates: Aggregates,
+) -> SummaryExport {
+    let mut time_from: Option<String> = None;
+    let mut time_to: Option<String> = None;
+    for &i in indices {
+        let Some(entry) = entries.get(i) else { continue };
+        let Some(ts) = entry.timestamp else { continue };
+        let label = ts.format("%Y-%m-%d %H:%M:%S").to_string();
+        if time_from.is_none() {
+            time_from = Some(label.clone());
+        }
+        time_to = Some(label);
+    }
+    SummaryExport {
+        generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        files: files
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_else(|| p.to_str().unwrap_or("?"))
+                    .to_string()
+            })
+            .collect(),
+        event_count: entries.len(),
+        filtered_count: indices.len(),
+        time_from,
+        time_to,
+        aggregates,
     }
 }
 

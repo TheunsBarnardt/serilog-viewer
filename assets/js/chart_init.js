@@ -108,8 +108,7 @@
       line: () => buildLineChartOptions(CHART_DATA, CHART_LABELS, colors, container, currentTheme),
       pie: () => buildPieChartOptions(CHART_DATA, CHART_LABELS, colors, currentTheme),
       radial: () => buildRadialChartOptions(CHART_DATA, CHART_LABELS, colors, currentTheme),
-      candlestick: () => buildCandlestickChartOptions(CHART_DATA, colors, container, currentTheme),
-      volume: () => buildCandlestickChartOptions(CHART_DATA, colors, container, currentTheme),
+      latency: () => buildLatencyChartOptions(CHART_DATA, colors, container, currentTheme),
     };
 
     const options = chartBuilders[chartType]?.();
@@ -593,20 +592,16 @@ function buildRadialChartOptions(data, labels, colors, theme) {
   };
 }
 
-// Shared with the Rust/UI area chart; keep the fill lighter behind candles.
 function areaGradient(opacityFrom = 0.8) {
   return { shadeIntensity: 0, opacityFrom, opacityTo: 0.05, stops: [0, 90, 100] };
 }
 
-function buildCandlestickChartOptions(periods, colors, container, theme) {
+function buildLatencyChartOptions(periods, colors, container, theme) {
   if (!periods.length) return;
-  const volume = container.dataset.name === "VolumeChart";
   const periodMs = Number(container.parentElement.dataset.periodMinutes) * 60_000;
   const first = new Date(periods[0].start_ms);
   const last = new Date(periods[periods.length - 1].start_ms);
   const multiDay = first.toDateString() !== last.toDateString();
-  const peak = periods.reduce((max, p) => Math.max(max, p.volume), 1);
-  const { chart3: slower, chart5: faster, chartPrimary: average } = colors;
   const labelStyle = { colors: colors.mutedForegroundColor, fontSize: "11px" };
   const ms = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
   const clock = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
@@ -614,41 +609,37 @@ function buildCandlestickChartOptions(periods, colors, container, theme) {
     ...clock, month: "short", day: "numeric",
     ...(first.getFullYear() !== last.getFullYear() ? { year: "numeric" } : {}),
   });
-  // Give each active period one slot in both panes, skipping empty periods.
+  // One slot per 15 minutes from the first call through the last, matching the heatmap.
   const time = new Intl.DateTimeFormat(undefined, clock);
   const axisTime = multiDay ? date : time;
-  const slots = periods.map(p => axisTime.format(p.start_ms));
+  const byStart = new Map(periods.map(p => [p.start_ms, p]));
+  const timeline = [];
+  for (let start = periods[0].start_ms; start <= periods[periods.length - 1].start_ms; start += periodMs) {
+    timeline.push(byStart.get(start) || { start_ms: start, low: 0, close: 0, high: 0, volume: 0 });
+  }
+  const slots = timeline.map(p => axisTime.format(p.start_ms));
   const plotWidth = Math.max(1, container.clientWidth - 80);
   const labelCount = Math.max(2, Math.floor(plotWidth / (multiDay ? 125 : 58)));
-  const columnWidth = Math.min(65, 100 * 24 * periods.length / plotWidth);
 
   return {
-    series: volume
-      ? [{
-          name: "Calls",
-          data: periods.map((p, i) => ({
-            x: slots[i], y: p.volume,
-            fillColor: p.close === p.open ? colors.chart4 : p.close > p.open ? slower : faster,
-          })),
-        }]
-      : [
-          {
-            name: "Min / max", type: "candlestick",
-            data: periods.map((p, i) => {
-              // A previous spike must not extend the next period's actual range.
-              const start = Math.max(p.low, Math.min(p.high, p.open));
-              return { x: slots[i], y: [start, p.high, p.low, p.close] };
-            }),
-          },
-          {
-            name: "Average latency", type: "area",
-            data: periods.map((p, i) => ({ x: slots[i], y: p.close })),
-          },
-        ],
+    series: [
+      {
+        name: "Min",
+        data: timeline.map((p, i) => ({ x: slots[i], y: p.low })),
+      },
+      {
+        name: "Average latency",
+        data: timeline.map((p, i) => ({ x: slots[i], y: p.close })),
+      },
+      {
+        name: "Max",
+        data: timeline.map((p, i) => ({ x: slots[i], y: p.high })),
+      },
+    ],
     chart: {
       id: container.id,
       group: container.parentElement.id,
-      type: volume ? "bar" : "line",
+      type: "line",
       height: container.clientHeight,
       parentHeightOffset: 0,
       fontFamily: "inherit",
@@ -657,65 +648,60 @@ function buildCandlestickChartOptions(periods, colors, container, theme) {
       animations: { enabled: false },
       background: "transparent",
     },
-    colors: [colors.chart4, average],
+    colors: [colors.chart5, colors.chartPrimary, colors.chart3],
     dataLabels: { enabled: false },
-    stroke: volume ? { width: 0 } : { width: [1.5, 2.5], curve: "smooth" },
-    markers: { size: !volume && periods.length === 1 ? [0, 4] : 0, strokeWidth: 0 },
-    fill: volume
-      ? { opacity: 0.65 }
-      : { type: ["solid", "gradient"], gradient: areaGradient(0.4) },
-    plotOptions: {
-      candlestick: {
-        colors: { upward: slower, downward: faster },
-        wick: { useFillColor: true },
-      },
-      bar: { columnWidth: `${columnWidth}%` },
-    },
+    stroke: { width: [1.5, 2.5, 1.5], curve: "smooth" },
+    markers: { size: periods.length === 1 ? 4 : 0, strokeWidth: 0 },
+    fill: { type: "solid" },
     xaxis: {
       type: "category",
-      tickPlacement: "between",
-      ...(periods.length > labelCount ? { tickAmount: labelCount } : {}),
+      tickPlacement: "on",
+      ...(timeline.length > labelCount ? { tickAmount: labelCount } : {}),
       labels: {
-        show: volume,
+        show: true,
         style: labelStyle,
         rotate: 0,
         hideOverlappingLabels: true,
       },
-      axisBorder: { show: volume, color: colors.gridColor },
+      axisBorder: { show: true, color: colors.gridColor },
       axisTicks: { show: false },
       tooltip: { enabled: false },
     },
     yaxis: {
       min: 0,
-      ...(volume ? { max: peak, tickAmount: peak % 2 === 0 ? 2 : 1 } : {}),
       labels: {
-        // Equal gutters keep timestamps aligned even when the scales differ.
         minWidth: 56, maxWidth: 56, style: labelStyle,
-        formatter: v => volume ? Math.round(v).toLocaleString() : ms.format(v),
+        formatter: v => ms.format(v),
       },
     },
     grid: {
       borderColor: colors.gridColor,
       strokeDashArray: 3,
-      padding: { left: 6, right: 18, bottom: volume ? 0 : -8 },
+      padding: { left: 6, right: 18, bottom: 0 },
     },
     tooltip: {
       theme,
       shared: true,
       intersect: false,
-      enabled: !volume,
+      enabled: true,
       custom: ({ dataPointIndex }) => {
-        const p = periods[dataPointIndex];
+        const p = timeline[dataPointIndex];
         if (!p) return "";
-        const previous = periods[dataPointIndex - 1];
-        const skipped = previous ? (p.start_ms - previous.start_ms - periodMs) / 60_000 : 0;
+        if (!p.volume) {
+          return `<div class="latency-tip">
+            <strong>${date.format(p.start_ms)} – ${time.format(p.start_ms + periodMs)}</strong>
+            <span>Avg</span><b>0 ms</b>
+            <span>Min</span><b>0 ms</b>
+            <span>Max</span><b>0 ms</b>
+            <span>Calls</span><b>0</b>
+          </div>`;
+        }
         return `<div class="latency-tip">
           <strong>${date.format(p.start_ms)} – ${time.format(p.start_ms + periodMs)}</strong>
           <span>Avg</span><b>${ms.format(p.close)} ms</b>
           <span>Min</span><b>${ms.format(p.low)} ms</b>
           <span>Max</span><b>${ms.format(p.high)} ms</b>
           <span>Calls</span><b>${p.volume.toLocaleString()}</b>
-          ${skipped > 0 ? `<span>Idle before</span><b>${skipped.toLocaleString()} min</b>` : ""}
         </div>`;
       },
     },

@@ -1,5 +1,6 @@
 use crate::model::LogEntry;
-use std::collections::HashMap;
+use chrono::{FixedOffset, TimeZone, Timelike};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LevelCounts {
@@ -78,6 +79,8 @@ pub struct Aggregates {
     pub top_errors: Vec<NamedCount>,
     /// Timed HTTP events for the execution-time chart (label, ms), newest-ish sample.
     pub duration_samples: Vec<(String, f64)>,
+    /// All HTTP calls bucketed into quarter hours for the Summary heatmap.
+    pub call_candles: Vec<LatencyCandle>,
 }
 
 pub fn compute(entries: &[&LogEntry]) -> Aggregates {
@@ -92,6 +95,7 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
     let mut error_keys: HashMap<String, usize> = HashMap::new();
     let mut hours: HashMap<String, (usize, usize, usize, usize, usize)> = HashMap::new();
     let mut timed: Vec<SlowCall> = Vec::new();
+    let mut call_periods: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
 
     for entry in entries {
         match entry.level.as_str() {
@@ -117,6 +121,16 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
                 let slot = path_elapsed.entry(path).or_insert((0.0, 0));
                 slot.0 += ms;
                 slot.1 += 1;
+            }
+            if let Some(ts) = &entry.timestamp {
+                let start_ms = period_start_ms(ts.timestamp_millis());
+                let slot = call_periods.entry(start_ms).or_default();
+                slot.0 += 1;
+                let failed = matches!(entry.level.as_str(), "Error" | "Fatal")
+                    || entry.status_code().is_some_and(|c| c >= 400);
+                if failed {
+                    slot.1 += 1;
+                }
             }
         }
 
@@ -203,6 +217,18 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
         slowest_calls,
         top_errors: top_n_owned(error_keys, 10),
         duration_samples,
+        call_candles: call_periods
+            .into_iter()
+            .map(|(start_ms, (volume, errors))| LatencyCandle {
+                start_ms,
+                open: 0.0,
+                high: 0.0,
+                low: 0.0,
+                close: 0.0,
+                volume,
+                errors,
+            })
+            .collect(),
     }
 }
 
@@ -327,7 +353,7 @@ pub struct ApiEndpointSummary {
     pub sparkline: Vec<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LatencyCandle {
     /// Start of the quarter hour in Unix epoch milliseconds.
     pub start_ms: i64,
@@ -337,6 +363,8 @@ pub struct LatencyCandle {
     pub low: f64,
     pub close: f64,
     pub volume: usize,
+    #[serde(default)]
+    pub errors: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -493,6 +521,7 @@ pub fn compute_endpoint_candles(
             low: a.min,
             close,
             volume: a.count,
+            errors: a.errors,
         });
         prev_avg = Some(close);
         range_sum += a.sum;
@@ -516,6 +545,200 @@ pub fn compute_endpoint_candles(
     };
 
     (candles, stats)
+}
+
+/// One 15-minute call-volume cell in the analytics heatmap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatmapCell {
+    pub start_ms: i64,
+    pub volume: usize,
+    pub errors: usize,
+    /// 0 = no calls, 1–4 = increasing volume.
+    pub level: u8,
+    pub label: String,
+}
+
+/// GitHub-style grid of calls per 15 minutes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CallHeatmap {
+    pub y_labels: Vec<String>,
+    pub x_labels: Vec<String>,
+    pub rows: usize,
+    pub cols: usize,
+    /// Row-major cells. `None` is outside the observed span (GitHub ghost cell).
+    pub cells: Vec<Option<HeatmapCell>>,
+}
+
+impl CallHeatmap {
+    pub fn cell(&self, row: usize, col: usize) -> Option<&HeatmapCell> {
+        self.cells.get(row * self.cols + col).and_then(Option::as_ref)
+    }
+}
+
+/// Build a call-volume heatmap from quarter-hour candles.
+///
+/// Every column is one 15-minute slot. A single local day is one row.
+/// Longer spans add one row per date.
+pub fn build_call_heatmap(candles: &[LatencyCandle], offset: FixedOffset) -> CallHeatmap {
+    let Some(first) = candles.first() else {
+        return CallHeatmap::default();
+    };
+    let last = candles.last().unwrap();
+    let first_dt = local_dt(first.start_ms, offset);
+    let last_dt = local_dt(last.start_ms, offset);
+    let volumes: HashMap<i64, usize> = candles.iter().map(|c| (c.start_ms, c.volume)).collect();
+    let errors: HashMap<i64, usize> = candles.iter().map(|c| (c.start_ms, c.errors)).collect();
+    let peak = candles.iter().map(|c| c.volume).max().unwrap_or(0);
+
+    day_slot_heatmap(
+        first.start_ms,
+        last.start_ms,
+        first_dt,
+        last_dt,
+        &volumes,
+        &errors,
+        peak,
+        offset,
+    )
+}
+
+fn local_dt(start_ms: i64, offset: FixedOffset) -> chrono::DateTime<FixedOffset> {
+    offset
+        .timestamp_millis_opt(start_ms)
+        .single()
+        .unwrap_or_else(|| offset.timestamp_millis_opt(0).unwrap())
+}
+
+fn volume_level(volume: usize, peak: usize) -> u8 {
+    if volume == 0 || peak == 0 {
+        0
+    } else if peak == 1 {
+        4
+    } else {
+        let share = volume as f64 / peak as f64;
+        if share <= 0.25 {
+            1
+        } else if share <= 0.50 {
+            2
+        } else if share <= 0.75 {
+            3
+        } else {
+            4
+        }
+    }
+}
+
+fn cell_label(dt: chrono::DateTime<FixedOffset>, volume: usize, errors: usize) -> String {
+    let calls = if volume == 1 {
+        "1 call".to_string()
+    } else {
+        format!("{volume} calls")
+    };
+    if errors == 0 {
+        format!("{} · {calls}", dt.format("%b %-d, %H:%M"))
+    } else if errors == 1 {
+        format!("{} · {calls} · 1 failed", dt.format("%b %-d, %H:%M"))
+    } else {
+        format!("{} · {calls} · {errors} failed", dt.format("%b %-d, %H:%M"))
+    }
+}
+
+fn cell_level(volume: usize, peak: usize) -> u8 {
+    volume_level(volume, peak)
+}
+
+impl HeatmapCell {
+    /// Share of calls in this cell that failed, 0–100.
+    pub fn fail_pct(&self) -> u8 {
+        if self.volume == 0 || self.errors == 0 {
+            0
+        } else {
+            ((self.errors.saturating_mul(100)) / self.volume).clamp(1, 100) as u8
+        }
+    }
+}
+
+fn day_slot_heatmap(
+    first_ms: i64,
+    last_ms: i64,
+    first_dt: chrono::DateTime<FixedOffset>,
+    last_dt: chrono::DateTime<FixedOffset>,
+    volumes: &HashMap<i64, usize>,
+    errors: &HashMap<i64, usize>,
+    peak: usize,
+    offset: FixedOffset,
+) -> CallHeatmap {
+    let slot_of = |dt: chrono::DateTime<FixedOffset>| (dt.hour() as usize) * 4 + (dt.minute() as usize) / 15;
+    let mut min_slot = slot_of(first_dt);
+    let mut max_slot = slot_of(last_dt);
+    for start_ms in volumes.keys() {
+        let slot = slot_of(local_dt(*start_ms, offset));
+        min_slot = min_slot.min(slot);
+        max_slot = max_slot.max(slot);
+    }
+    let cols = max_slot.saturating_sub(min_slot) + 1;
+    let first_date = first_dt.date_naive();
+    let last_date = last_dt.date_naive();
+    let rows = (last_date - first_date).num_days().max(0) as usize + 1;
+    let show_weekday = rows <= 7;
+    let y_labels = (0..rows)
+        .map(|i| {
+            let date = first_date + chrono::Duration::days(i as i64);
+            if show_weekday {
+                date.format("%a %-d").to_string()
+            } else {
+                date.format("%b %-d").to_string()
+            }
+        })
+        .collect();
+    let hour_step = if rows == 1 || cols <= 24 {
+        1
+    } else if cols > 48 {
+        3
+    } else {
+        2
+    };
+    let x_labels = (min_slot..=max_slot)
+        .map(|slot| {
+            if slot % 4 == 0 && ((slot / 4) % hour_step == 0) {
+                format!("{:02}:00", slot / 4)
+            } else {
+                String::new()
+            }
+        })
+        .collect();
+    let mut cells = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        let date = first_date + chrono::Duration::days(row as i64);
+        for col in 0..cols {
+            let slot = min_slot + col;
+            let naive = date
+                .and_hms_opt((slot / 4) as u32, ((slot % 4) * 15) as u32, 0)
+                .unwrap();
+            let dt = offset.from_local_datetime(&naive).single().unwrap_or(first_dt);
+            let start_ms = dt.timestamp_millis();
+            if start_ms < first_ms || start_ms > last_ms {
+                cells.push(None);
+                continue;
+            }
+            let volume = volumes.get(&start_ms).copied().unwrap_or(0);
+            let failed = errors.get(&start_ms).copied().unwrap_or(0);
+            cells.push(Some(HeatmapCell {
+                start_ms,
+                volume,
+                errors: failed,
+                level: cell_level(volume, peak),
+                label: cell_label(dt, volume, failed),
+            }));
+        }
+    }
+    CallHeatmap {
+        y_labels,
+        x_labels,
+        rows,
+        cols,
+        cells,
+    }
 }
 
 #[cfg(test)]
@@ -588,5 +811,132 @@ mod analytics_tests {
         assert_eq!(stats.call_count, 2);
         assert_eq!(stats.avg_ms, 15.0);
         assert_eq!(stats.p95_ms, 20.0);
+    }
+
+    fn sast() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(2 * 3600).unwrap()
+    }
+
+    #[test]
+    fn single_day_heatmap_is_one_row_of_quarter_hours() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-15T12:00:00+02:00","Properties":{"Path":"/test","Elapsed":10}}
+{"Timestamp":"2026-12-15T12:00:10+02:00","Properties":{"Path":"/test","Elapsed":20}}
+{"Timestamp":"2026-12-15T12:00:20+02:00","Properties":{"Path":"/test","Elapsed":30}}
+{"Timestamp":"2026-12-15T12:45:00+02:00","Properties":{"Path":"/test","Elapsed":35}}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let index = compute_api_analytics(&logs.entries);
+        let (candles, _) = compute_endpoint_candles(&index.endpoints[0], AnalyticsRange::All);
+        let heatmap = build_call_heatmap(&candles, sast());
+        assert_eq!(heatmap.rows, 1);
+        assert_eq!(heatmap.cols, 4);
+        assert_eq!(heatmap.x_labels, ["12:00", "", "", ""]);
+        assert_eq!(heatmap.y_labels, ["Tue 15"]);
+        let noon = heatmap.cell(0, 0).unwrap();
+        assert_eq!(noon.volume, 3);
+        assert_eq!(heatmap.cell(0, 1).unwrap().volume, 0);
+        assert_eq!(heatmap.cell(0, 2).unwrap().volume, 0);
+        assert_eq!(heatmap.cell(0, 3).unwrap().volume, 1);
+        assert_eq!(noon.level, 4);
+        assert_eq!(noon.errors, 0);
+    }
+
+    #[test]
+    fn heatmap_marks_failed_periods() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-15T12:00:00+02:00","Properties":{"Path":"/test","Elapsed":10}}
+{"Timestamp":"2026-12-15T12:00:10+02:00","Properties":{"Path":"/test","Elapsed":20,"StatusCode":500}}
+{"Timestamp":"2026-12-15T12:45:00+02:00","Properties":{"Path":"/test","Elapsed":35}}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let index = compute_api_analytics(&logs.entries);
+        let (candles, _) = compute_endpoint_candles(&index.endpoints[0], AnalyticsRange::All);
+        let heatmap = build_call_heatmap(&candles, sast());
+        let noon = heatmap.cell(0, 0).unwrap();
+        assert_eq!(noon.volume, 2);
+        assert_eq!(noon.errors, 1);
+        assert_eq!(noon.fail_pct(), 50);
+        assert_eq!(noon.level, 4);
+        assert!(noon.label.contains("1 failed"));
+        assert_eq!(heatmap.cell(0, 3).unwrap().errors, 0);
+        assert_eq!(heatmap.cell(0, 3).unwrap().fail_pct(), 0);
+    }
+
+    #[test]
+    fn mixed_period_level_follows_call_volume() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-15T12:00:00+02:00","Properties":{"Path":"/test","Elapsed":10,"StatusCode":500}}
+{"Timestamp":"2026-12-15T12:00:10+02:00","Properties":{"Path":"/test","Elapsed":11}}
+{"Timestamp":"2026-12-15T12:00:20+02:00","Properties":{"Path":"/test","Elapsed":12}}
+{"Timestamp":"2026-12-15T12:00:30+02:00","Properties":{"Path":"/test","Elapsed":13}}
+{"Timestamp":"2026-12-15T12:15:00+02:00","Properties":{"Path":"/test","Elapsed":14}}
+{"Timestamp":"2026-12-15T12:15:10+02:00","Properties":{"Path":"/test","Elapsed":15}}
+{"Timestamp":"2026-12-15T12:15:20+02:00","Properties":{"Path":"/test","Elapsed":16}}
+{"Timestamp":"2026-12-15T12:15:30+02:00","Properties":{"Path":"/test","Elapsed":17}}
+{"Timestamp":"2026-12-15T12:15:40+02:00","Properties":{"Path":"/test","Elapsed":18}}
+{"Timestamp":"2026-12-15T12:15:50+02:00","Properties":{"Path":"/test","Elapsed":19}}
+{"Timestamp":"2026-12-15T12:16:00+02:00","Properties":{"Path":"/test","Elapsed":20}}
+{"Timestamp":"2026-12-15T12:16:10+02:00","Properties":{"Path":"/test","Elapsed":21}}
+{"Timestamp":"2026-12-15T12:16:20+02:00","Properties":{"Path":"/test","Elapsed":22}}
+{"Timestamp":"2026-12-15T12:16:30+02:00","Properties":{"Path":"/test","Elapsed":23}}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let index = compute_api_analytics(&logs.entries);
+        let (candles, _) = compute_endpoint_candles(&index.endpoints[0], AnalyticsRange::All);
+        let heatmap = build_call_heatmap(&candles, sast());
+        let mixed = heatmap.cell(0, 0).unwrap();
+        let busy = heatmap.cell(0, 1).unwrap();
+        assert_eq!(mixed.volume, 4);
+        assert_eq!(mixed.errors, 1);
+        assert_eq!(mixed.fail_pct(), 25);
+        assert_eq!(mixed.level, 2);
+        assert_eq!(busy.volume, 10);
+        assert_eq!(busy.errors, 0);
+        assert_eq!(busy.level, 4);
+    }
+
+    #[test]
+    fn multi_day_heatmap_uses_one_row_per_date() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-15T12:00:00+02:00","Properties":{"Path":"/test","Elapsed":10}}
+{"Timestamp":"2026-12-16T12:00:00+02:00","Properties":{"Path":"/test","Elapsed":20}}
+{"Timestamp":"2026-12-16T12:15:00+02:00","Properties":{"Path":"/test","Elapsed":30}}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let index = compute_api_analytics(&logs.entries);
+        let (candles, _) = compute_endpoint_candles(&index.endpoints[0], AnalyticsRange::All);
+        let heatmap = build_call_heatmap(&candles, sast());
+        assert_eq!(heatmap.rows, 2);
+        assert_eq!(heatmap.cols, 2);
+        assert_eq!(heatmap.y_labels, ["Tue 15", "Wed 16"]);
+        assert_eq!(heatmap.x_labels, ["12:00", ""]);
+        assert_eq!(heatmap.cell(0, 0).unwrap().volume, 1);
+        assert_eq!(heatmap.cell(0, 1).unwrap().volume, 0);
+        assert_eq!(heatmap.cell(1, 0).unwrap().volume, 1);
+        assert_eq!(heatmap.cell(1, 1).unwrap().volume, 1);
+    }
+
+    #[test]
+    fn summary_heatmap_counts_all_http_calls() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-15T12:00:00+02:00","Properties":{"Path":"/a","Elapsed":10}}
+{"Timestamp":"2026-12-15T12:05:00+02:00","Level":"Error","Properties":{"Path":"/b","StatusCode":500}}
+{"Timestamp":"2026-12-15T12:20:00+02:00","Properties":{"Path":"/a"}}
+{"Timestamp":"2026-12-15T12:21:00+02:00","Level":"Information","Message":"no path"}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let refs: Vec<_> = logs.entries.iter().collect();
+        let agg = compute(&refs);
+        assert_eq!(agg.call_candles.len(), 2);
+        assert_eq!(agg.call_candles[0].volume, 2);
+        assert_eq!(agg.call_candles[0].errors, 1);
+        assert_eq!(agg.call_candles[1].volume, 1);
+        assert_eq!(agg.call_candles[1].errors, 0);
     }
 }

@@ -41,6 +41,15 @@
 
   /* Rust/UI / ApexCharts design tokens */
   --chart-1: #3b9eff;
+  --chart-scale-01: color-mix(in srgb, var(--chart-1) 12%, var(--muted));
+  --chart-scale-02: color-mix(in srgb, var(--chart-1) 34%, var(--muted));
+  --chart-scale-03: color-mix(in srgb, var(--chart-1) 56%, var(--muted));
+  --chart-scale-04: color-mix(in srgb, var(--chart-1) 78%, var(--muted));
+  --chart-scale-05: var(--chart-1);
+  --chart-fail-02: color-mix(in srgb, var(--chart-3) 38%, var(--muted));
+  --chart-fail-03: color-mix(in srgb, var(--chart-3) 58%, var(--muted));
+  --chart-fail-04: color-mix(in srgb, var(--chart-3) 78%, var(--muted));
+  --chart-fail-05: var(--chart-3);
   --chart-2: #ffc107;
   --chart-3: #ff6b6b;
   --chart-4: #a1a1aa;
@@ -322,6 +331,14 @@ select {
   margin-bottom: 0.15rem;
 }
 
+.summary-head {
+  align-items: center;
+}
+
+.summary-head .btn {
+  flex-shrink: 0;
+}
+
 .section-title {
   font-size: 0.95rem;
   font-weight: 600;
@@ -339,6 +356,25 @@ select {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0.75rem;
+}
+
+.summary-heatmap-card {
+  flex-shrink: 0;
+  margin-top: 0.85rem;
+  padding: 0;
+  overflow: hidden;
+}
+
+.summary-heatmap-card .calls-pane {
+  min-height: 168px;
+}
+
+.summary-heatmap-card .volume-heatmap {
+  overflow: visible;
+}
+
+.summary-heatmap-empty {
+  padding: 1rem 1.1rem 1.15rem;
 }
 
 @media (max-width: 1200px) {
@@ -2230,22 +2266,19 @@ button.badge.level-filter-btn.active {
 .analytics-legend span::before {
   content: "";
   display: inline-block;
-  width: 6px;
-  height: 10px;
+  width: 14px;
+  height: 0;
   margin-right: 0.35rem;
-  border-radius: 1px;
-  background: var(--chart-3);
-}
-
-.analytics-legend .latency-down::before {
-  background: var(--chart-5);
-}
-
-.analytics-legend .latency-mean::before {
-  width: 15px;
-  height: 9px;
   border-top: 2px solid var(--chart-1);
-  background: linear-gradient(to bottom, color-mix(in srgb, var(--chart-1) 40%, transparent), transparent);
+  vertical-align: middle;
+}
+
+.analytics-legend .latency-min::before {
+  border-top-color: var(--chart-5);
+}
+
+.analytics-legend .latency-max::before {
+  border-top-color: var(--chart-3);
 }
 
 .analytics-range {
@@ -2276,20 +2309,206 @@ button.badge.level-filter-btn.active {
   color: var(--foreground);
 }
 
-.candlestick-chart {
+.latency-chart {
   flex: 1;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto clamp(100px, 24%, 160px);
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
   min-height: 0;
 }
 
-.volume-heading {
+.calls-pane,
+.latency-pane {
+  min-height: 0;
+  min-width: 0;
+}
+
+.calls-pane {
+  display: flex;
+  flex-direction: column;
+}
+
+.latency-pane {
   border-top: 1px solid var(--border);
-  padding: 0.5rem 1rem 0;
+}
+
+.volume-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 1rem 0.2rem;
   font-size: 0.76rem;
   font-weight: 500;
   color: var(--muted-foreground);
+}
+
+.heatmap-legend {
+  display: flex;
+  align-items: center;
+  gap: 0.28rem;
+  font-size: 0.7rem;
+}
+
+.heatmap-swatch,
+.heatmap-cell {
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--chart-scale-01);
+}
+
+.heatmap-swatch[data-level="1"],
+.heatmap-cell[data-level="1"] {
+  background: var(--chart-scale-02);
+}
+
+.heatmap-swatch[data-level="2"],
+.heatmap-cell[data-level="2"] {
+  background: var(--chart-scale-03);
+}
+
+.heatmap-swatch[data-level="3"],
+.heatmap-cell[data-level="3"] {
+  background: var(--chart-scale-04);
+}
+
+.heatmap-swatch[data-level="4"],
+.heatmap-cell[data-level="4"] {
+  background: var(--chart-scale-05);
+}
+
+.heatmap-cell[data-failed="true"] {
+  background-image: linear-gradient(
+    to top,
+    var(--chart-fail-05) 0,
+    var(--chart-fail-05) max(28%, var(--fail-pct, 0%)),
+    transparent max(28%, var(--fail-pct, 0%))
+  );
+}
+
+.heatmap-fail-swatch {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.35rem;
+}
+
+.heatmap-fail-swatch::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 0.28rem;
+  border-radius: 2px;
+  background-color: var(--chart-scale-03);
+  background-image: linear-gradient(
+    to top,
+    var(--chart-fail-05) 0 40%,
+    transparent 40%
+  );
+}
+
+.heatmap-swatch[data-active="true"] {
+  outline: 1px solid var(--foreground);
+  transform: scale(1.12);
+}
+
+.volume-heatmap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0.15rem 1rem 0.55rem;
+  overflow: auto;
+}
+
+.heatmap-grid {
+  flex: 1;
+  display: grid;
+  width: 100%;
+  min-height: 0;
+  grid-template-columns: max-content repeat(var(--heatmap-cols), minmax(0, 1fr));
+  grid-template-rows: auto repeat(var(--heatmap-rows), minmax(8px, 1fr));
+  gap: 2px;
+  align-items: stretch;
+  justify-content: stretch;
+}
+
+.heatmap-grid.single-row {
+  flex: 0 0 auto;
+  grid-template-rows: auto 22px;
+}
+
+.heatmap-grid.single-row .heatmap-cell {
+  height: 22px;
+  min-height: 22px;
+}
+
+.heatmap-x-label,
+.heatmap-y-label {
+  color: var(--muted-foreground);
+  font-size: 0.66rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.heatmap-x-label {
+  min-height: 1rem;
+  overflow: visible;
+  text-align: left;
+}
+
+.heatmap-y-label {
+  padding-right: 0.4rem;
+  text-align: right;
+}
+
+.heatmap-cell {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 8px;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  transition: transform 80ms ease, opacity 80ms ease;
+}
+
+.heatmap-ghost {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.volume-heatmap[data-hover-level="0"] .heatmap-cell:not([data-level="0"]):not(.heatmap-ghost),
+.volume-heatmap[data-hover-level="1"] .heatmap-cell:not([data-level="1"]):not(.heatmap-ghost),
+.volume-heatmap[data-hover-level="2"] .heatmap-cell:not([data-level="2"]):not(.heatmap-ghost),
+.volume-heatmap[data-hover-level="3"] .heatmap-cell:not([data-level="3"]):not(.heatmap-ghost),
+.volume-heatmap[data-hover-level="4"] .heatmap-cell:not([data-level="4"]):not(.heatmap-ghost) {
+  opacity: 0.35;
+}
+
+.heatmap-cell:hover,
+.heatmap-cell:focus-visible {
+  opacity: 1;
+  transform: scale(1.08);
+  outline: 1px solid color-mix(in srgb, var(--foreground) 70%, transparent);
+}
+
+.heatmap-cell:disabled {
+  cursor: default;
+}
+
+.heatmap-cell:disabled:hover {
+  transform: none;
+  outline: none;
+}
+
+.heatmap-detail {
+  min-height: 1.1rem;
+  margin-top: 0.4rem;
+  color: var(--muted-foreground);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .latency-tip {

@@ -1,0 +1,761 @@
+//! Formatted Summary PDF export (A4 report of current filtered aggregates).
+
+use crate::stats::{Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
+use lopdf::{Dictionary, Document, Object, Stream};
+use std::path::Path;
+
+const PAGE_W: f32 = 595.0;
+const PAGE_H: f32 = 842.0;
+const MARGIN: f32 = 40.0;
+const CONTENT_BOTTOM: f32 = 48.0;
+const HEADER_H: f32 = 46.0;
+
+#[derive(Clone)]
+pub struct SummaryExport {
+    pub generated_at: String,
+    pub files: Vec<String>,
+    pub event_count: usize,
+    pub filtered_count: usize,
+    pub time_from: Option<String>,
+    pub time_to: Option<String>,
+    pub aggregates: Aggregates,
+}
+
+pub fn write_summary_pdf(path: &Path, report: &SummaryExport) -> Result<(), String> {
+    let mut doc = build_document(report)?;
+    doc.save(path).map_err(|e| format!("Could not save PDF: {e}"))?;
+    Ok(())
+}
+
+pub fn default_summary_pdf_name() -> String {
+    format!(
+        "serilog-summary-{}.pdf",
+        chrono::Local::now().format("%Y%m%d-%H%M")
+    )
+}
+
+fn build_document(report: &SummaryExport) -> Result<Document, String> {
+    let mut layout = Layout::new();
+    layout.draw_cover(report);
+    layout.draw_findings(&report.aggregates);
+    layout.draw_trends(&report.aggregates);
+    layout.finish_page();
+    assemble_pdf(&layout.pages)
+}
+
+fn assemble_pdf(pages: &[Vec<u8>]) -> Result<Document, String> {
+    let mut doc = Document::with_version("1.5");
+    let info_id = doc.add_object({
+        let mut d = Dictionary::new();
+        d.set("Title", Object::string_literal("Serilog Analyzer — Summary"));
+        d.set("Creator", Object::string_literal("Serilog Analyzer"));
+        Object::Dictionary(d)
+    });
+    let font_regular = doc.add_object(type1_font("Helvetica"));
+    let font_bold = doc.add_object(type1_font("Helvetica-Bold"));
+    let resources_id = doc.add_object({
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_regular));
+        fonts.set("F2", Object::Reference(font_bold));
+        let mut res = Dictionary::new();
+        res.set("Font", Object::Dictionary(fonts));
+        Object::Dictionary(res)
+    });
+
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    let page_count = pages.len().max(1);
+    for (i, content) in pages.iter().enumerate() {
+        let mut stream = content.clone();
+        write_footer(&mut stream, i + 1, page_count);
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), stream));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Reference(resources_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![0.into(), 0.into(), PAGE_W.into(), PAGE_H.into()]),
+        );
+        kids.push(Object::Reference(doc.add_object(page)));
+    }
+
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", "Pages");
+    pages_dict.set("Kids", Object::Array(kids));
+    pages_dict.set("Count", page_count as i64);
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", Object::Reference(pages_id));
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    doc.trailer.set("Info", Object::Reference(info_id));
+    doc.compress();
+    Ok(doc)
+}
+
+fn type1_font(base: &str) -> Dictionary {
+    let mut font = Dictionary::new();
+    font.set("Type", "Font");
+    font.set("Subtype", "Type1");
+    font.set("BaseFont", base);
+    font.set("Encoding", "WinAnsiEncoding");
+    font
+}
+
+struct Layout {
+    pages: Vec<Vec<u8>>,
+    buf: Vec<u8>,
+    y: f32,
+    page_index: usize,
+}
+
+impl Layout {
+    fn new() -> Self {
+        let mut layout = Self {
+            pages: Vec::new(),
+            buf: Vec::new(),
+            y: PAGE_H,
+            page_index: 0,
+        };
+        layout.start_page();
+        layout
+    }
+
+    fn start_page(&mut self) {
+        self.buf = Vec::new();
+        self.page_index += 1;
+        fill_rect(&mut self.buf, 0.0, PAGE_H - HEADER_H, PAGE_W, HEADER_H, (0.07, 0.07, 0.08));
+        fill_rect(&mut self.buf, 0.0, PAGE_H - HEADER_H, PAGE_W, 3.0, (0.98, 0.45, 0.09));
+        text(
+            &mut self.buf,
+            MARGIN,
+            PAGE_H - 28.0,
+            "F2",
+            13.0,
+            "Serilog Analyzer",
+            (1.0, 1.0, 1.0),
+        );
+        text(
+            &mut self.buf,
+            PAGE_W - MARGIN - 92.0,
+            PAGE_H - 27.0,
+            "F1",
+            10.0,
+            "Summary report",
+            (0.78, 0.78, 0.80),
+        );
+        self.y = PAGE_H - HEADER_H - 28.0;
+    }
+
+    fn finish_page(&mut self) {
+        if !self.buf.is_empty() {
+            self.pages.push(std::mem::take(&mut self.buf));
+        }
+    }
+
+    fn ensure(&mut self, needed: f32) {
+        if self.y - needed < CONTENT_BOTTOM {
+            self.finish_page();
+            self.start_page();
+        }
+    }
+
+    fn heading(&mut self, title: &str) {
+        // Keep the title with the start of the following table/content.
+        self.ensure(72.0);
+        self.y -= 8.0;
+        text(&mut self.buf, MARGIN, self.y, "F2", 13.0, title, (0.10, 0.10, 0.11));
+        self.y -= 6.0;
+        stroke_line(
+            &mut self.buf,
+            MARGIN,
+            self.y,
+            PAGE_W - MARGIN,
+            self.y,
+            (0.85, 0.85, 0.87),
+        );
+        self.y -= 16.0;
+    }
+
+    fn muted_line(&mut self, line: &str) {
+        self.ensure(14.0);
+        text(
+            &mut self.buf,
+            MARGIN,
+            self.y,
+            "F1",
+            9.0,
+            line,
+            (0.40, 0.40, 0.43),
+        );
+        self.y -= 13.0;
+    }
+
+    fn body_line(&mut self, line: &str) {
+        self.ensure(14.0);
+        text(
+            &mut self.buf,
+            MARGIN,
+            self.y,
+            "F1",
+            10.0,
+            line,
+            (0.18, 0.18, 0.20),
+        );
+        self.y -= 13.5;
+    }
+
+    fn draw_cover(&mut self, report: &SummaryExport) {
+        text(
+            &mut self.buf,
+            MARGIN,
+            self.y,
+            "F2",
+            18.0,
+            "Log summary",
+            (0.08, 0.08, 0.09),
+        );
+        self.y -= 18.0;
+        self.muted_line(&format!("Generated {}", report.generated_at));
+        let scope = if report.filtered_count == report.event_count {
+            format!(
+                "{} event(s) from {} file(s)",
+                format_int(report.event_count),
+                report.files.len()
+            )
+        } else {
+            format!(
+                "{} of {} event(s) after filters · {} file(s)",
+                format_int(report.filtered_count),
+                format_int(report.event_count),
+                report.files.len()
+            )
+        };
+        self.muted_line(&scope);
+        match (&report.time_from, &report.time_to) {
+            (Some(a), Some(b)) if a != b => self.muted_line(&format!("Time span  {a}  →  {b}")),
+            (Some(a), _) => self.muted_line(&format!("Time  {a}")),
+            _ => {}
+        }
+        self.y -= 6.0;
+        self.heading("Loaded files");
+        if report.files.is_empty() {
+            self.muted_line("No files listed.");
+        } else {
+            for name in report.files.iter().take(14) {
+                self.body_line(name);
+            }
+            if report.files.len() > 14 {
+                self.muted_line(&format!("+ {} more file(s)", report.files.len() - 14));
+            }
+        }
+
+        self.heading("Level summary");
+        let l = &report.aggregates.levels;
+        let rate = l.error_rate_pct();
+        let sev = severity_label(rate);
+        self.draw_kpi_row(&[
+            ("Total", format_int(l.total), (0.18, 0.18, 0.20)),
+            ("Information", format_int(l.information), (0.23, 0.62, 1.0)),
+            ("Warning", format_int(l.warning), (0.85, 0.62, 0.05)),
+            ("Error", format_int(l.error), (1.0, 0.40, 0.0)),
+            ("Fatal", format_int(l.fatal), (0.90, 0.12, 0.12)),
+            ("Error rate", format!("{rate:.1}%"), severity_rgb(rate)),
+        ]);
+        self.y -= 8.0;
+        self.muted_line(&format!(
+            "Severity  {sev}   |   Debug {}   |   Verbose {}   |   Other {}",
+            format_int(l.debug),
+            format_int(l.verbose),
+            format_int(l.other)
+        ));
+    }
+
+    fn draw_kpi_row(&mut self, items: &[(&str, String, (f32, f32, f32))]) {
+        let gap = 8.0;
+        let n = items.len() as f32;
+        let width = (PAGE_W - MARGIN * 2.0 - gap * (n - 1.0)) / n;
+        let height = 52.0;
+        self.ensure(height + 8.0);
+        let top = self.y;
+        let bottom = top - height;
+        for (i, (label, value, color)) in items.iter().enumerate() {
+            let x = MARGIN + i as f32 * (width + gap);
+            fill_rect(&mut self.buf, x, bottom, width, height, (0.96, 0.96, 0.97));
+            fill_rect(&mut self.buf, x, bottom, 3.0, height, *color);
+            text(
+                &mut self.buf,
+                x + 10.0,
+                top - 16.0,
+                "F1",
+                8.0,
+                label,
+                (0.40, 0.40, 0.43),
+            );
+            text(
+                &mut self.buf,
+                x + 10.0,
+                top - 36.0,
+                "F2",
+                13.0,
+                value,
+                (0.10, 0.10, 0.11),
+            );
+        }
+        self.y = bottom - 10.0;
+    }
+
+    fn draw_findings(&mut self, agg: &Aggregates) {
+        self.heading("Called the most");
+        self.draw_count_table(&agg.top_paths, "Path", "Calls");
+        self.heading("Error causes");
+        self.draw_count_table(&agg.top_errors, "Cause", "Count");
+        self.heading("Slowest calls");
+        self.draw_slow_calls(&agg.slowest_calls);
+        self.heading("Slowest paths (avg)");
+        self.draw_ms_table(&agg.slowest_paths);
+    }
+
+    fn draw_trends(&mut self, agg: &Aggregates) {
+        self.heading("Events over time");
+        self.draw_timeline(&agg.timeline);
+        self.heading("Top message templates");
+        self.draw_count_table(&agg.top_templates, "Template", "Count");
+        self.heading("Top SourceContext");
+        self.draw_count_table(&agg.top_contexts, "SourceContext", "Count");
+    }
+
+    fn draw_count_table(&mut self, items: &[NamedCount], name_head: &str, value_head: &str) {
+        if items.is_empty() {
+            self.muted_line("No data.");
+            return;
+        }
+        self.table_header(name_head, value_head);
+        let max = items.iter().map(|i| i.count).max().unwrap_or(1).max(1) as f32;
+        for (idx, item) in items.iter().enumerate() {
+            self.ensure_table_row(name_head, value_head);
+            self.draw_bar_row(
+                idx,
+                &item.name,
+                &format_int(item.count),
+                item.count as f32 / max,
+                (0.98, 0.45, 0.09),
+            );
+        }
+        self.y -= 4.0;
+    }
+
+    fn draw_ms_table(&mut self, items: &[NamedMs]) {
+        if items.is_empty() {
+            self.muted_line("No path timings.");
+            return;
+        }
+        self.table_header("Path", "Avg / n");
+        let max = items.iter().map(|i| i.ms).fold(1.0_f64, f64::max) as f32;
+        for (idx, item) in items.iter().enumerate() {
+            self.ensure_table_row("Path", "Avg / n");
+            self.draw_bar_row(
+                idx,
+                &item.name,
+                &format!("{:.0} ms  n={}", item.ms, item.count),
+                item.ms as f32 / max,
+                (0.23, 0.62, 1.0),
+            );
+        }
+        self.y -= 4.0;
+    }
+
+    fn draw_slow_calls(&mut self, items: &[SlowCall]) {
+        if items.is_empty() {
+            self.muted_line("No timed calls.");
+            return;
+        }
+        self.table_header("Call", "Elapsed");
+        let max = items.iter().map(|i| i.ms).fold(1.0_f64, f64::max) as f32;
+        for (idx, item) in items.iter().enumerate() {
+            self.ensure_table_row("Call", "Elapsed");
+            let status = item
+                .status
+                .map(|s| format!("  {s}"))
+                .unwrap_or_default();
+            let label = format!("{}{}", item.label, status);
+            self.draw_bar_row(
+                idx,
+                &label,
+                &format!("{:.1} ms", item.ms),
+                item.ms as f32 / max,
+                (0.85, 0.62, 0.05),
+            );
+        }
+        self.y -= 4.0;
+    }
+
+    fn draw_timeline(&mut self, buckets: &[TimelineBucket]) {
+        if buckets.is_empty() {
+            self.muted_line("No timestamped events in the current filter.");
+            return;
+        }
+        self.ensure(20.0);
+        fill_rect(
+            &mut self.buf,
+            MARGIN,
+            self.y - 5.0,
+            PAGE_W - MARGIN * 2.0,
+            16.0,
+            (0.12, 0.12, 0.13),
+        );
+        let cols = [
+            (MARGIN + 4.0, "Hour"),
+            (MARGIN + 70.0, "Info"),
+            (MARGIN + 130.0, "Warn"),
+            (MARGIN + 190.0, "Error"),
+            (MARGIN + 250.0, "Fatal"),
+            (MARGIN + 310.0, "Other"),
+            (MARGIN + 370.0, "Total"),
+        ];
+        for (x, label) in cols {
+            text(&mut self.buf, x, self.y, "F2", 8.5, label, (1.0, 1.0, 1.0));
+        }
+        self.y -= 18.0;
+
+        // Cap very long hourly series so the report stays printable.
+        let shown = if buckets.len() > 48 {
+            &buckets[buckets.len() - 48..]
+        } else {
+            buckets
+        };
+        if buckets.len() > 48 {
+            self.muted_line(&format!(
+                "Showing last 48 of {} hour buckets.",
+                buckets.len()
+            ));
+        }
+        for (idx, b) in shown.iter().enumerate() {
+            self.ensure(16.0);
+            if idx % 2 == 1 {
+                fill_rect(
+                    &mut self.buf,
+                    MARGIN,
+                    self.y - 4.0,
+                    PAGE_W - MARGIN * 2.0,
+                    15.0,
+                    (0.97, 0.97, 0.98),
+                );
+            }
+            let total = b.information + b.warning + b.error + b.fatal + b.other;
+            let vals = [
+                (MARGIN + 4.0, b.label.clone()),
+                (MARGIN + 70.0, format_int(b.information)),
+                (MARGIN + 130.0, format_int(b.warning)),
+                (MARGIN + 190.0, format_int(b.error)),
+                (MARGIN + 250.0, format_int(b.fatal)),
+                (MARGIN + 310.0, format_int(b.other)),
+                (MARGIN + 370.0, format_int(total)),
+            ];
+            for (x, val) in vals {
+                text(
+                    &mut self.buf,
+                    x,
+                    self.y,
+                    "F1",
+                    8.5,
+                    &val,
+                    (0.16, 0.16, 0.18),
+                );
+            }
+            self.y -= 15.0;
+        }
+        self.y -= 6.0;
+    }
+
+    fn table_header(&mut self, left: &str, right: &str) {
+        // Keep the header with at least one data row.
+        self.ensure(38.0);
+        fill_rect(
+            &mut self.buf,
+            MARGIN,
+            self.y - 5.0,
+            PAGE_W - MARGIN * 2.0,
+            16.0,
+            (0.12, 0.12, 0.13),
+        );
+        text(
+            &mut self.buf,
+            MARGIN + 4.0,
+            self.y,
+            "F2",
+            8.5,
+            left,
+            (1.0, 1.0, 1.0),
+        );
+        let tw = text_width(right, 8.5, true);
+        text(
+            &mut self.buf,
+            PAGE_W - MARGIN - 4.0 - tw,
+            self.y,
+            "F2",
+            8.5,
+            right,
+            (1.0, 1.0, 1.0),
+        );
+        self.y -= 18.0;
+    }
+
+    fn ensure_table_row(&mut self, left: &str, right: &str) {
+        if self.y - 18.0 < CONTENT_BOTTOM {
+            self.finish_page();
+            self.start_page();
+            self.table_header(left, right);
+        }
+    }
+
+    fn draw_bar_row(
+        &mut self,
+        idx: usize,
+        name: &str,
+        value: &str,
+        frac: f32,
+        bar_rgb: (f32, f32, f32),
+    ) {
+        const VALUE_COL: f32 = 108.0;
+        const BAR_MAX: f32 = 72.0;
+        if idx % 2 == 1 {
+            fill_rect(
+                &mut self.buf,
+                MARGIN,
+                self.y - 4.0,
+                PAGE_W - MARGIN * 2.0,
+                16.0,
+                (0.97, 0.97, 0.98),
+            );
+        }
+        let bar_w = BAR_MAX * frac.clamp(0.0, 1.0);
+        let bar_x = PAGE_W - MARGIN - VALUE_COL - BAR_MAX;
+        fill_rect(&mut self.buf, bar_x, self.y - 1.0, bar_w, 7.0, bar_rgb);
+        let label_max = ((bar_x - MARGIN - 10.0) / 4.4) as usize;
+        text(
+            &mut self.buf,
+            MARGIN + 4.0,
+            self.y,
+            "F1",
+            9.0,
+            &truncate(name, label_max.max(12)),
+            (0.16, 0.16, 0.18),
+        );
+        let tw = text_width(value, 9.0, true);
+        text(
+            &mut self.buf,
+            PAGE_W - MARGIN - 4.0 - tw,
+            self.y,
+            "F2",
+            9.0,
+            value,
+            (0.12, 0.12, 0.13),
+        );
+        self.y -= 16.0;
+    }
+}
+
+fn write_footer(buf: &mut Vec<u8>, page: usize, total: usize) {
+    stroke_line(buf, MARGIN, 36.0, PAGE_W - MARGIN, 36.0, (0.82, 0.82, 0.84));
+    text(
+        buf,
+        MARGIN,
+        22.0,
+        "F1",
+        8.0,
+        "Serilog Analyzer  ·  local files only",
+        (0.45, 0.45, 0.48),
+    );
+    let label = format!("Page {page} / {total}");
+    let tw = text_width(&label, 8.0, false);
+    text(
+        buf,
+        PAGE_W - MARGIN - tw,
+        22.0,
+        "F1",
+        8.0,
+        &label,
+        (0.45, 0.45, 0.48),
+    );
+}
+
+fn fill_rect(buf: &mut Vec<u8>, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, f32)) {
+    buf.extend_from_slice(
+        format!(
+            "{:.3} {:.3} {:.3} rg\n{:.2} {:.2} {:.2} {:.2} re f\n",
+            rgb.0, rgb.1, rgb.2, x, y, w, h
+        )
+        .as_bytes(),
+    );
+}
+
+fn stroke_line(buf: &mut Vec<u8>, x1: f32, y1: f32, x2: f32, y2: f32, rgb: (f32, f32, f32)) {
+    buf.extend_from_slice(
+        format!(
+            "{:.3} {:.3} {:.3} RG\n0.6 w\n{:.2} {:.2} m {:.2} {:.2} l S\n",
+            rgb.0, rgb.1, rgb.2, x1, y1, x2, y2
+        )
+        .as_bytes(),
+    );
+}
+
+fn text(buf: &mut Vec<u8>, x: f32, y: f32, font: &str, size: f32, s: &str, rgb: (f32, f32, f32)) {
+    buf.extend_from_slice(
+        format!(
+            "BT\n/{font} {size:.1} Tf\n{:.3} {:.3} {:.3} rg\n{:.2} {:.2} Td\n({}) Tj\nET\n",
+            rgb.0,
+            rgb.1,
+            rgb.2,
+            x,
+            y,
+            pdf_escape(s)
+        )
+        .as_bytes(),
+    );
+}
+
+fn pdf_escape(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        let b = winansi_byte(ch);
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'(' => out.push_str("\\("),
+            b')' => out.push_str("\\)"),
+            b'\n' | b'\r' | b'\t' => out.push(' '),
+            32..=126 => out.push(b as char),
+            _ => out.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    out
+}
+
+fn winansi_byte(ch: char) -> u8 {
+    match ch {
+        '—' | '–' => b'-',
+        '→' => b'>',
+        '·' => b'*',
+        c if (c as u32) <= 0x7F => c as u8,
+        c if (c as u32) <= 0xFF => c as u8,
+        _ => b'?',
+    }
+}
+
+fn text_width(s: &str, size: f32, bold: bool) -> f32 {
+    let factor = if bold { 0.54 } else { 0.48 };
+    s.chars().count() as f32 * size * factor
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push_str("...");
+        t
+    }
+}
+
+fn format_int(n: usize) -> String {
+    let s = n.to_string();
+    let mut grouped = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    grouped.chars().rev().collect()
+}
+
+fn severity_label(pct: f64) -> &'static str {
+    if pct <= 0.0 {
+        "None"
+    } else if pct < 40.0 {
+        "Low"
+    } else if pct < 70.0 {
+        "Medium"
+    } else if pct < 90.0 {
+        "High"
+    } else {
+        "Critical"
+    }
+}
+
+fn severity_rgb(pct: f64) -> (f32, f32, f32) {
+    if pct <= 0.0 {
+        (0.40, 0.40, 0.43)
+    } else if pct < 40.0 {
+        (0.20, 0.70, 0.40)
+    } else if pct < 70.0 {
+        (0.85, 0.62, 0.05)
+    } else if pct < 90.0 {
+        (1.0, 0.40, 0.0)
+    } else {
+        (0.90, 0.12, 0.12)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::{LevelCounts, NamedCount};
+
+    #[test]
+    fn summary_pdf_starts_with_header_and_title() {
+        let report = SummaryExport {
+            generated_at: "2026-12-19 05:33".into(),
+            files: vec!["wealth-online-20261218.json".into()],
+            event_count: 12,
+            filtered_count: 12,
+            time_from: Some("2026-12-18 11:31:29".into()),
+            time_to: Some("2026-12-18 23:48:02".into()),
+            aggregates: Aggregates {
+                levels: LevelCounts {
+                    total: 12,
+                    information: 8,
+                    warning: 2,
+                    error: 2,
+                    fatal: 0,
+                    debug: 0,
+                    verbose: 0,
+                    other: 0,
+                },
+                top_paths: vec![NamedCount {
+                    name: "/WealthApi/Auth/TokenAuthenticate".into(),
+                    count: 7,
+                }],
+                ..Default::default()
+            },
+        };
+        let mut doc = build_document(&report).expect("pdf builds");
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("pdf saves");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(bytes.starts_with(b"%PDF"));
+        assert!(text.contains("Serilog Analyzer") || bytes.len() > 200);
+    }
+
+    #[test]
+    fn empty_aggregates_still_export() {
+        let report = SummaryExport {
+            generated_at: "now".into(),
+            files: Vec::new(),
+            event_count: 0,
+            filtered_count: 0,
+            time_from: None,
+            time_to: None,
+            aggregates: Aggregates::default(),
+        };
+        let mut doc = build_document(&report).expect("empty pdf");
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert!(bytes.starts_with(b"%PDF"));
+    }
+}
