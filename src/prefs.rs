@@ -84,6 +84,102 @@ pub struct UiPrefs {
     /// Watch rules for flagged API calls (`None` / missing → seed defaults once).
     #[serde(default)]
     pub watch_rules: Option<Vec<WatchRule>>,
+    /// Preset log folders and the day/period used for automatic loads.
+    #[serde(default)]
+    pub log_setup: Option<LogSetup>,
+}
+
+/// One saved log folder. The viewer picks the latest day/period from this path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogSource {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Which files to pick from each preset folder.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadPeriod {
+    /// Newest date found in filenames (includes rolled `_001` files).
+    #[default]
+    LatestDay,
+    Today,
+    Yesterday,
+    /// Specific calendar day (`load_date`).
+    Date,
+    /// Last N calendar days ending today (`last_n_days`).
+    LastDays,
+}
+
+impl LoadPeriod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LatestDay => "latest_day",
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::Date => "date",
+            Self::LastDays => "last_days",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "today" => Self::Today,
+            "yesterday" => Self::Yesterday,
+            "date" => Self::Date,
+            "last_days" => Self::LastDays,
+            _ => Self::LatestDay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LogSetup {
+    #[serde(default)]
+    pub sources: Vec<LogSource>,
+    /// Load enabled presets when the app starts.
+    #[serde(default = "default_true")]
+    pub auto_load: bool,
+    #[serde(default)]
+    pub period: LoadPeriod,
+    /// `YYYY-MM-DD` used when `period` is `Date`.
+    #[serde(default)]
+    pub load_date: Option<String>,
+    #[serde(default = "default_last_n_days")]
+    pub last_n_days: u32,
+}
+
+fn default_last_n_days() -> u32 {
+    3
+}
+
+impl Default for LogSetup {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            auto_load: true,
+            period: LoadPeriod::LatestDay,
+            load_date: None,
+            last_n_days: 3,
+        }
+    }
+}
+
+impl LogSetup {
+    pub fn enabled_sources(&self) -> impl Iterator<Item = &LogSource> {
+        self.sources.iter().filter(|s| s.enabled)
+    }
+
+    pub fn has_enabled_sources(&self) -> bool {
+        self.sources.iter().any(|s| s.enabled)
+    }
+
+    pub fn last_n_days_clamped(&self) -> u32 {
+        self.last_n_days.clamp(1, 31)
+    }
 }
 
 impl Default for UiPrefs {
@@ -95,6 +191,7 @@ impl Default for UiPrefs {
             analytics_list_width: None,
             pinned_analytics_endpoints: Vec::new(),
             watch_rules: Some(default_watch_rules()),
+            log_setup: Some(LogSetup::default()),
         }
     }
 }
@@ -185,6 +282,26 @@ pub fn save_pinned_analytics_endpoints(keys: &[String]) {
     let mut prefs = load_ui_prefs();
     prefs.pinned_analytics_endpoints = keys.to_vec();
     save_ui_prefs(&prefs);
+}
+
+pub fn load_log_setup() -> LogSetup {
+    load_ui_prefs().log_setup.unwrap_or_default()
+}
+
+pub fn save_log_setup(setup: &LogSetup) {
+    let mut prefs = load_ui_prefs();
+    prefs.log_setup = Some(setup.clone());
+    save_ui_prefs(&prefs);
+}
+
+/// Stable-enough id for new log sources without an extra crate.
+pub fn new_log_source_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("source-{ms}")
 }
 
 /// Apply saved column order to the current column set.

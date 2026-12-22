@@ -15,18 +15,23 @@ mod load_tests;
 mod model;
 mod parse;
 mod prefs;
+mod setup;
+mod sources;
 mod stats;
 mod watch;
 
 use crate::analytics::AnalyticsPage;
 use crate::charts::{BarChart, CallHeatmapChart};
 use crate::detail::EventDetailPage;
-use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, SummaryExport};
+use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, ErrorReport, SummaryExport};
 use crate::filter::{filter_indices, LogFilters};
 use serde_json::Value as JsonValue;
 use crate::grid_view::SerilogDataGridPanel;
 use crate::load::{load_paths, LoadResult};
 use crate::model::LogEntry;
+use crate::prefs::load_log_setup;
+use crate::setup::SetupPage;
+use crate::sources::resolve_log_setup;
 use crate::stats::{compute, Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
 use crate::watch::WatchPage;
 use dioxus::prelude::*;
@@ -41,6 +46,7 @@ enum AppView {
     EventDetail,
     Analytics,
     Watch,
+    Setup,
 }
 
 const DEFAULT_DIR: &str = r"C:\Logs\wealth-online";
@@ -78,6 +84,30 @@ fn App() -> Element {
     let mut loading = use_signal(|| false);
     let mut status = use_signal(|| "Open Serilog NDJSON .json file(s) or a folder to begin.".to_string());
     let mut last_dir = use_signal(|| PathBuf::from(DEFAULT_DIR));
+    let mut loaded_from_setup = use_signal(|| false);
+    let mut startup_done = use_signal(|| false);
+    let mut prefs_tick = use_signal(|| 0u32);
+
+    use_effect(move || {
+        if startup_done() {
+            return;
+        }
+        startup_done.set(true);
+        let setup = load_log_setup();
+        if setup.auto_load && setup.has_enabled_sources() {
+            spawn(async move {
+                apply_setup_load(
+                    &mut data,
+                    &mut selected_id,
+                    &mut view,
+                    &mut status,
+                    &mut loading,
+                    &mut loaded_from_setup,
+                )
+                .await;
+            });
+        }
+    });
 
     // Indices only — never clone LogEntry (raw JSON) for the filtered set.
     let filtered_indices = use_memo(move || {
@@ -230,6 +260,12 @@ fn App() -> Element {
                     "Watch"
                 }
                 button {
+                    class: if view() == AppView::Setup { "nav-item active" } else { "nav-item" },
+                    onclick: move |_| view.set(AppView::Setup),
+                    span { class: "nav-dot" }
+                    "Setup"
+                }
+                button {
                     class: if view() == AppView::EventDetail { "nav-item active" } else { "nav-item" },
                     disabled: selected_id().is_none(),
                     onclick: move |_| {
@@ -257,7 +293,25 @@ fn App() -> Element {
                         AppView::Events => "Events".to_string(),
                         AppView::Analytics => "Analytics".to_string(),
                         AppView::Watch => "Watch".to_string(),
+                        AppView::Setup => "Setup".to_string(),
                         AppView::Overview => "Summary".to_string(),
+                    },
+                    has_presets: {
+                        let _ = prefs_tick();
+                        load_log_setup().has_enabled_sources()
+                    },
+                    on_load_presets: move |_| {
+                        spawn(async move {
+                            apply_setup_load(
+                                &mut data,
+                                &mut selected_id,
+                                &mut view,
+                                &mut status,
+                                &mut loading,
+                                &mut loaded_from_setup,
+                            )
+                            .await;
+                        });
                     },
                     on_open_files: move |_| {
                         let dir = last_dir();
@@ -275,6 +329,7 @@ fn App() -> Element {
                                 if let Some(parent) = paths.first().and_then(|p| p.parent()) {
                                     last_dir.set(parent.to_path_buf());
                                 }
+                                loaded_from_setup.set(false);
                                 apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading).await;
                             } else {
                                 loading.set(false);
@@ -294,6 +349,7 @@ fn App() -> Element {
                             if let Some(handle) = dialog.pick_folder().await {
                                 let path = handle.path().to_path_buf();
                                 last_dir.set(path.clone());
+                                loaded_from_setup.set(false);
                                 apply_load(vec![path], &mut data, &mut selected_id, &mut view, &mut status, &mut loading).await;
                             } else {
                                 loading.set(false);
@@ -302,6 +358,20 @@ fn App() -> Element {
                         });
                     },
                     on_reload: move |_| {
+                        if loaded_from_setup() {
+                            spawn(async move {
+                                apply_setup_load(
+                                    &mut data,
+                                    &mut selected_id,
+                                    &mut view,
+                                    &mut status,
+                                    &mut loading,
+                                    &mut loaded_from_setup,
+                                )
+                                .await;
+                            });
+                            return;
+                        }
                         let Some(app) = data() else { return; };
                         let paths = app.files.clone();
                         if paths.is_empty() {
@@ -324,8 +394,29 @@ fn App() -> Element {
                     } else {
                         "content"
                     },
-                    if let Some(app) = data() {
+                    if view() == AppView::Setup {
+                        SetupPage {
+                            loading: loading(),
+                            last_dir,
+                            on_load: move |_| {
+                                spawn(async move {
+                                    apply_setup_load(
+                                        &mut data,
+                                        &mut selected_id,
+                                        &mut view,
+                                        &mut status,
+                                        &mut loading,
+                                        &mut loaded_from_setup,
+                                    )
+                                    .await;
+                                });
+                            },
+                            on_status: move |msg: String| status.set(msg),
+                            on_changed: move |_| prefs_tick.set(prefs_tick() + 1),
+                        }
+                    } else if let Some(app) = data() {
                         match view() {
+                            AppView::Setup => rsx! {},
                             AppView::Watch => rsx! {
                                 WatchPage { entries: app.entries.clone() }
                             },
@@ -483,9 +574,38 @@ fn App() -> Element {
                         div { class: "card empty-hero",
                             h2 { "No logs loaded yet" }
                             p {
-                                "Open Serilog NDJSON .json file(s) or a folder to find error causes, slow calls, and related traces."
+                                "Open files, or save preset folders in Setup so the latest day loads automatically."
                             }
                             span { class: "empty-path", "Sample: {DEFAULT_DIR}" }
+                            if {
+                                let _ = prefs_tick();
+                                load_log_setup().has_enabled_sources()
+                            } {
+                                button {
+                                    class: "btn btn-primary",
+                                    disabled: loading(),
+                                    onclick: move |_| {
+                                        spawn(async move {
+                                            apply_setup_load(
+                                                &mut data,
+                                                &mut selected_id,
+                                                &mut view,
+                                                &mut status,
+                                                &mut loading,
+                                                &mut loaded_from_setup,
+                                            )
+                                            .await;
+                                        });
+                                    },
+                                    "Load preset logs"
+                                }
+                            } else {
+                                button {
+                                    class: "btn",
+                                    onclick: move |_| view.set(AppView::Setup),
+                                    "Open Setup"
+                                }
+                            }
                         }
                     }
                 }
@@ -535,6 +655,46 @@ async fn apply_load(
     loading.set(false);
 }
 
+async fn apply_setup_load(
+    data: &mut Signal<Option<AppData>>,
+    selected_id: &mut Signal<Option<usize>>,
+    view: &mut Signal<AppView>,
+    status: &mut Signal<String>,
+    loading: &mut Signal<bool>,
+    loaded_from_setup: &mut Signal<bool>,
+) {
+    loading.set(true);
+    status.set("Finding the latest logs in preset folders…".into());
+    let setup = load_log_setup();
+    let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup))
+        .await
+        .unwrap_or_else(|e| crate::sources::ResolvedLoad {
+            errors: vec![format!("Preset scan failed: {e}")],
+            summary: "Preset scan failed.".into(),
+            ..Default::default()
+        });
+    if resolved.files.is_empty() {
+        loading.set(false);
+        status.set(resolved.summary);
+        return;
+    }
+    loaded_from_setup.set(true);
+    status.set(format!("Loading {}…", resolved.summary));
+    apply_load(
+        resolved.files,
+        data,
+        selected_id,
+        view,
+        status,
+        loading,
+    )
+    .await;
+    if !resolved.errors.is_empty() {
+        let current = status();
+        status.set(format!("{current} {}", resolved.errors.join("; ")));
+    }
+}
+
 #[component]
 fn Toolbar(
     loading: bool,
@@ -543,8 +703,10 @@ fn Toolbar(
     event_count: usize,
     filtered_count: usize,
     page_title: String,
+    has_presets: bool,
     on_open_files: EventHandler<()>,
     on_open_folder: EventHandler<()>,
+    on_load_presets: EventHandler<()>,
     on_reload: EventHandler<()>,
 ) -> Element {
     rsx! {
@@ -558,7 +720,14 @@ fn Toolbar(
                 span { class: "stat-pill", "events {event_count}" }
                 span { class: "stat-pill", "filtered {filtered_count}" }
             }
-            button { class: "btn btn-primary", disabled: loading, onclick: move |_| on_open_files.call(()), "Open files" }
+            button {
+                class: "btn btn-primary",
+                disabled: loading || !has_presets,
+                title: "Load the latest day or period from Setup folders",
+                onclick: move |_| on_load_presets.call(()),
+                "Load presets"
+            }
+            button { class: "btn", disabled: loading, onclick: move |_| on_open_files.call(()), "Open files" }
             button { class: "btn", disabled: loading, onclick: move |_| on_open_folder.call(()), "Open folder" }
             button { class: "btn", disabled: loading || file_count == 0, onclick: move |_| on_reload.call(()), "Reload" }
             if loading {
@@ -1070,6 +1239,12 @@ fn build_summary_export(
         }
         time_to = Some(label);
     }
+    let errors = indices
+        .iter()
+        .filter_map(|&i| entries.get(i))
+        .filter(|entry| matches!(entry.level.as_str(), "Error" | "Fatal"))
+        .map(error_report)
+        .collect();
     SummaryExport {
         generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         files: files
@@ -1086,6 +1261,34 @@ fn build_summary_export(
         time_from,
         time_to,
         aggregates,
+        errors,
+    }
+}
+
+fn error_report(entry: &LogEntry) -> ErrorReport {
+    let path = match (entry.request_method(), entry.request_path_base()) {
+        (Some(method), Some(path)) => format!("{method} {path}"),
+        (None, Some(path)) => path.to_string(),
+        _ => String::new(),
+    };
+    ErrorReport {
+        timestamp: entry.timestamp_display(),
+        level: entry.level.as_str().to_string(),
+        message: entry.message.clone(),
+        path,
+        status: entry
+            .status_code()
+            .map(|code| code.to_string())
+            .unwrap_or_default(),
+        trace_id: entry.correlation_id().unwrap_or("").to_string(),
+        file: entry
+            .source_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string(),
+        exception: entry.exception.clone(),
+        raw_json: serde_json::to_string_pretty(&entry.raw).unwrap_or_else(|_| entry.raw.to_string()),
     }
 }
 

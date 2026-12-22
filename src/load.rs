@@ -78,7 +78,7 @@ pub fn load_paths(paths: &[PathBuf]) -> LoadResult {
     }
 }
 
-fn collect_json_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(crate) fn collect_json_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;

@@ -19,6 +19,21 @@ pub struct SummaryExport {
     pub time_from: Option<String>,
     pub time_to: Option<String>,
     pub aggregates: Aggregates,
+    pub errors: Vec<ErrorReport>,
+}
+
+/// One Error or Fatal event written in full at the end of the Summary PDF.
+#[derive(Clone)]
+pub struct ErrorReport {
+    pub timestamp: String,
+    pub level: String,
+    pub message: String,
+    pub path: String,
+    pub status: String,
+    pub trace_id: String,
+    pub file: String,
+    pub exception: Option<String>,
+    pub raw_json: String,
 }
 
 pub fn write_summary_pdf(path: &Path, report: &SummaryExport) -> Result<(), String> {
@@ -39,6 +54,7 @@ fn build_document(report: &SummaryExport) -> Result<Document, String> {
     layout.draw_cover(report);
     layout.draw_findings(&report.aggregates);
     layout.draw_trends(&report.aggregates);
+    layout.draw_errors(&report.errors);
     layout.finish_page();
     assemble_pdf(&layout.pages)
 }
@@ -313,7 +329,7 @@ impl Layout {
         self.heading("Called the most");
         self.draw_count_table(&agg.top_paths, "Path", "Calls");
         self.heading("Error causes");
-        self.draw_count_table(&agg.top_errors, "Cause", "Count");
+        self.draw_wrapped_count_table(&agg.top_errors, "Cause", "Count");
         self.heading("Slowest calls");
         self.draw_slow_calls(&agg.slowest_calls);
         self.heading("Slowest paths (avg)");
@@ -327,6 +343,94 @@ impl Layout {
         self.draw_count_table(&agg.top_templates, "Template", "Count");
         self.heading("Top SourceContext");
         self.draw_count_table(&agg.top_contexts, "SourceContext", "Count");
+    }
+
+    fn draw_errors(&mut self, errors: &[ErrorReport]) {
+        self.heading("Errors");
+        if errors.is_empty() {
+            self.muted_line("No Error or Fatal events in the current filter.");
+            return;
+        }
+        self.muted_line(&format!(
+            "{} Error and Fatal event(s). Each entry includes the full message, exception, and raw JSON.",
+            format_int(errors.len())
+        ));
+        for (idx, error) in errors.iter().enumerate() {
+            self.draw_error(idx + 1, error);
+        }
+    }
+
+    fn draw_error(&mut self, number: usize, error: &ErrorReport) {
+        self.ensure(48.0);
+        self.y -= 4.0;
+        let title = format!(
+            "#{number}  {}  {}",
+            error.timestamp, error.level
+        );
+        self.wrapped_text(&title, "F2", 10.0, (0.55, 0.12, 0.12));
+        self.wrapped_text(&error.message, "F1", 9.0, (0.14, 0.14, 0.16));
+        let mut meta = Vec::new();
+        if !error.path.is_empty() {
+            meta.push(error.path.clone());
+        }
+        if !error.status.is_empty() {
+            meta.push(format!("Status {}", error.status));
+        }
+        if !error.trace_id.is_empty() {
+            meta.push(format!("Trace {}", error.trace_id));
+        }
+        if !error.file.is_empty() {
+            meta.push(error.file.clone());
+        }
+        if !meta.is_empty() {
+            self.wrapped_text(&meta.join("  |  "), "F1", 8.0, (0.40, 0.40, 0.43));
+        }
+        if let Some(exception) = error.exception.as_deref().filter(|s| !s.trim().is_empty()) {
+            self.wrapped_text("Exception", "F2", 8.5, (0.40, 0.16, 0.16));
+            self.wrapped_text(exception, "F1", 7.5, (0.22, 0.12, 0.12));
+        }
+        self.wrapped_text("Raw JSON", "F2", 8.5, (0.20, 0.20, 0.22));
+        self.wrapped_text(&error.raw_json, "F1", 7.0, (0.18, 0.18, 0.20));
+        self.y -= 4.0;
+        stroke_line(
+            &mut self.buf,
+            MARGIN,
+            self.y + 6.0,
+            PAGE_W - MARGIN,
+            self.y + 6.0,
+            (0.88, 0.88, 0.90),
+        );
+        self.y -= 6.0;
+    }
+
+    fn wrapped_text(&mut self, value: &str, font: &str, size: f32, rgb: (f32, f32, f32)) {
+        let max_chars = wrap_chars(size, font == "F2");
+        for line in wrap_text(value, max_chars) {
+            self.ensure(size + 4.0);
+            text(&mut self.buf, MARGIN, self.y, font, size, &line, rgb);
+            self.y -= size + 3.0;
+        }
+    }
+
+    fn draw_wrapped_count_table(&mut self, items: &[NamedCount], name_head: &str, value_head: &str) {
+        if items.is_empty() {
+            self.muted_line("No data.");
+            return;
+        }
+        self.table_header(name_head, value_head);
+        let max = items.iter().map(|i| i.count).max().unwrap_or(1).max(1) as f32;
+        for (idx, item) in items.iter().enumerate() {
+            self.draw_wrapped_bar_row(
+                idx,
+                &item.name,
+                &format_int(item.count),
+                item.count as f32 / max,
+                (0.98, 0.45, 0.09),
+                name_head,
+                value_head,
+            );
+        }
+        self.y -= 4.0;
     }
 
     fn draw_count_table(&mut self, items: &[NamedCount], name_head: &str, value_head: &str) {
@@ -558,6 +662,64 @@ impl Layout {
         );
         self.y -= 16.0;
     }
+
+    fn draw_wrapped_bar_row(
+        &mut self,
+        idx: usize,
+        name: &str,
+        value: &str,
+        frac: f32,
+        bar_rgb: (f32, f32, f32),
+        name_head: &str,
+        value_head: &str,
+    ) {
+        const VALUE_COL: f32 = 108.0;
+        const BAR_MAX: f32 = 72.0;
+        let bar_x = PAGE_W - MARGIN - VALUE_COL - BAR_MAX;
+        let label_max = ((bar_x - MARGIN - 10.0) / 4.4).floor() as usize;
+        let lines = wrap_text(name, label_max.max(12));
+        let row_h = 8.0 + lines.len() as f32 * 11.0;
+        if self.y - row_h < CONTENT_BOTTOM {
+            self.finish_page();
+            self.start_page();
+            self.table_header(name_head, value_head);
+        }
+        if idx % 2 == 1 {
+            fill_rect(
+                &mut self.buf,
+                MARGIN,
+                self.y - row_h + 12.0,
+                PAGE_W - MARGIN * 2.0,
+                row_h,
+                (0.97, 0.97, 0.98),
+            );
+        }
+        let bar_w = BAR_MAX * frac.clamp(0.0, 1.0);
+        fill_rect(&mut self.buf, bar_x, self.y - 1.0, bar_w, 7.0, bar_rgb);
+        let tw = text_width(value, 9.0, true);
+        text(
+            &mut self.buf,
+            PAGE_W - MARGIN - 4.0 - tw,
+            self.y,
+            "F2",
+            9.0,
+            value,
+            (0.12, 0.12, 0.13),
+        );
+        for line in &lines {
+            text(
+                &mut self.buf,
+                MARGIN + 4.0,
+                self.y,
+                "F1",
+                9.0,
+                line,
+                (0.16, 0.16, 0.18),
+            );
+            self.y -= 11.0;
+        }
+        self.y -= 5.0;
+    }
 }
 
 fn write_footer(buf: &mut Vec<u8>, page: usize, total: usize) {
@@ -651,6 +813,70 @@ fn text_width(s: &str, size: f32, bold: bool) -> f32 {
     s.chars().count() as f32 * size * factor
 }
 
+fn wrap_chars(size: f32, bold: bool) -> usize {
+    let factor = if bold { 0.54 } else { 0.48 };
+    (((PAGE_W - MARGIN * 2.0) / (size * factor)).floor() as usize).max(16)
+}
+
+fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(8);
+    let mut lines = Vec::new();
+    for raw in s.replace('\r', "").split('\n') {
+        if raw.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for token in split_wrap_tokens(raw) {
+            let token_len = token.chars().count();
+            let current_len = current.chars().count();
+            if current_len > 0 && current_len + token_len > max_chars {
+                lines.push(current.trim_end().to_string());
+                current.clear();
+            }
+            if token_len > max_chars {
+                if !current.is_empty() {
+                    lines.push(current.trim_end().to_string());
+                    current.clear();
+                }
+                let chars: Vec<char> = token.chars().collect();
+                for chunk in chars.chunks(max_chars) {
+                    let piece: String = chunk.iter().collect();
+                    if chunk.len() == max_chars {
+                        lines.push(piece);
+                    } else {
+                        current = piece;
+                    }
+                }
+            } else {
+                current.push_str(&token);
+            }
+        }
+        if !current.is_empty() || lines.is_empty() {
+            lines.push(current.trim_end().to_string());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn split_wrap_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in line.chars() {
+        current.push(ch);
+        if ch == ' ' {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let count = s.chars().count();
     if count <= max {
@@ -731,8 +957,23 @@ mod tests {
                     name: "/WealthApi/Auth/TokenAuthenticate".into(),
                     count: 7,
                 }],
+                top_errors: vec![NamedCount {
+                    name: "Sasfin.Wealth.Online.Auth.Exceptions.AuthException * /Auth/Account/Login with a very long cause that must wrap instead of being cut off".into(),
+                    count: 2,
+                }],
                 ..Default::default()
             },
+            errors: vec![ErrorReport {
+                timestamp: "2026-12-21 00:00:42.356".into(),
+                level: "Error".into(),
+                message: "HTTP POST /Auth/Account/Login responded 500".into(),
+                path: "POST /Auth/Account/Login".into(),
+                status: "500".into(),
+                trace_id: "875366ec9338cb8144662d9753645762".into(),
+                file: "wealth-online.json".into(),
+                exception: Some("AuthException: locked\n   at Login".into()),
+                raw_json: "{\n  \"Level\": \"Error\",\n  \"RequestPath\": \"/Auth/Account/Login\"\n}".into(),
+            }],
         };
         let mut doc = build_document(&report).expect("pdf builds");
         let mut bytes = Vec::new();
@@ -752,10 +993,20 @@ mod tests {
             time_from: None,
             time_to: None,
             aggregates: Aggregates::default(),
+            errors: Vec::new(),
         };
         let mut doc = build_document(&report).expect("empty pdf");
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn wrap_text_keeps_the_full_error_cause() {
+        let cause = "Sasfin.Wealth.Online.Auth.Exceptions.AuthException * /Auth/Account/Login";
+        let lines = wrap_text(cause, 24);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat().replace(' ', ""), cause.replace(' ', ""));
+        assert!(lines.iter().all(|line| line.chars().count() <= 24));
     }
 }

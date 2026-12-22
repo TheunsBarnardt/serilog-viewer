@@ -3241,3 +3241,103 @@ button.badge.level-filter-btn.active {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* —— Setup: preset log folders —— */
+.setup-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.setup-options {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.setup-period-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  align-items: flex-end;
+}
+
+.setup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.8rem;
+  color: var(--muted-foreground);
+}
+
+.setup-days-input {
+  min-width: 5.5rem;
+  width: 5.5rem;
+}
+
+.setup-preview-line {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.setup-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.setup-empty {
+  min-height: 240px;
+}
+
+.setup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.setup-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.setup-row.disabled {
+  opacity: 0.62;
+}
+
+.setup-enable {
+  padding-top: 0.45rem;
+}
+
+.setup-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.setup-name {
+  max-width: 22rem;
+  min-width: 12rem;
+}
+
+.setup-path {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.setup-files {
+  font-size: 0.78rem;
+  color: var(--muted-foreground);
+  word-break: break-word;
+}
+
+.setup-files.error {
+  color: #f87171;
+}
