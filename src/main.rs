@@ -12,6 +12,7 @@ mod format;
 mod grid_view;
 mod json_view;
 mod load;
+mod blackbox_crypto;
 mod mongo;
 mod query;
 mod redact;
@@ -699,24 +700,23 @@ fn App() -> Element {
                         },
                         if redact() { "Redacting secrets" } else { "Redact secrets" }
                     }
-                    label { class: "setup-field",
-                        span { "Timezone" }
-                        select {
-                            class: "select",
-                            value: "{tz_offset}",
-                            onchange: move |e| {
-                                if let Ok(v) = e.value().parse::<i32>() {
-                                    tz_offset.set(v);
-                                    let mut prefs = load_ui_prefs();
-                                    prefs.tz_offset_minutes = v;
-                                    save_ui_prefs(&prefs);
-                                }
-                            },
-                            option { value: "0", "UTC" }
-                            option { value: "120", "UTC+2" }
-                            option { value: "60", "UTC+1" }
-                            option { value: "-300", "UTC-5" }
-                        }
+                    select {
+                        class: "select",
+                        title: "Timezone",
+                        "aria-label": "Timezone",
+                        value: "{tz_offset}",
+                        onchange: move |e| {
+                            if let Ok(v) = e.value().parse::<i32>() {
+                                tz_offset.set(v);
+                                let mut prefs = load_ui_prefs();
+                                prefs.tz_offset_minutes = v;
+                                save_ui_prefs(&prefs);
+                            }
+                        },
+                        option { value: "0", "UTC" }
+                        option { value: "120", "UTC+2" }
+                        option { value: "60", "UTC+1" }
+                        option { value: "-300", "UTC-5" }
                     }
                     button {
                         class: "btn",
@@ -1465,8 +1465,17 @@ async fn apply_setup_load(
         });
     let mongo_enabled = setup.mongo.enabled;
     if resolved.files.is_empty() && !mongo_enabled {
+        data.set(None);
+        selected_id.set(None);
+        loaded_from_setup.set(false);
+        folder_tail.set(None);
+        fetched_trace.set(None);
         loading.set(false);
-        status.set(resolved.summary);
+        status.set(if resolved.summary.is_empty() {
+            "No preset logs loaded.".into()
+        } else {
+            resolved.summary
+        });
         return;
     }
     loaded_from_setup.set(true);

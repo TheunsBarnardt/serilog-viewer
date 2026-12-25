@@ -436,6 +436,13 @@ mod tests {
     }
 
     #[test]
+    fn empty_setup_resolves_to_no_files() {
+        let resolved = resolve_log_setup(&LogSetup::default());
+        assert!(resolved.files.is_empty());
+        assert_eq!(resolved.summary, "No enabled preset folders.");
+    }
+
+    #[test]
     fn today_skips_older_days() {
         let dir = temp_dir("today");
         write_file(&dir, "app-20261221.json");

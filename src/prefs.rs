@@ -168,6 +168,9 @@ pub struct MongoSource {
     /// Optional server-side Severity / Level filter.
     #[serde(default)]
     pub severity: String,
+    /// Base64 AES-256-GCM key matching Blackbox__Encryption__Key.
+    #[serde(default = "default_decrypt_key")]
+    pub decrypt_key: String,
 }
 
 fn default_mongo_uri() -> String {
@@ -186,6 +189,10 @@ fn default_mongo_cap() -> usize {
     50_000
 }
 
+fn default_decrypt_key() -> String {
+    "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=".into()
+}
+
 impl Default for MongoSource {
     fn default() -> Self {
         Self {
@@ -198,6 +205,7 @@ impl Default for MongoSource {
             tenant_id: String::new(),
             user_id: String::new(),
             severity: String::new(),
+            decrypt_key: default_decrypt_key(),
         }
     }
 }

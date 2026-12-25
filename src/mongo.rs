@@ -1,5 +1,6 @@
 //! Read-only BlackboxLogs ingest: map Mongo documents onto LogEntry and query by time window.
 
+use crate::blackbox_crypto::decrypt_document;
 use crate::format::render_message;
 use crate::model::{LogEntry, LogLevel};
 use crate::prefs::{LoadPeriod, LogSetup, MongoSource};
@@ -268,7 +269,7 @@ fn latest_document_day(
         let coll = db.collection::<Document>(collection);
         let found = coll
             .find(doc! {})
-            .sort(doc! { "Timestamp": -1, "UtcTimestamp": -1, "timestamp": -1 })
+            .sort(doc! { "TimestampUtc": -1, "Timestamp": -1, "UtcTimestamp": -1, "timestamp": -1 })
             .limit(1)
             .run();
         let Ok(cursor) = found else {
@@ -302,7 +303,7 @@ fn query_collection(
     let filter = build_filter(window, trace_id, source);
     let cursor = coll
         .find(filter)
-        .sort(doc! { "Timestamp": 1, "UtcTimestamp": 1, "timestamp": 1 })
+        .sort(doc! { "TimestampUtc": 1, "Timestamp": 1, "UtcTimestamp": 1, "timestamp": 1 })
         .limit(cap as i64)
         .run()
         .map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
@@ -311,7 +312,8 @@ fn query_collection(
     let mut entries = Vec::new();
     for (i, item) in cursor.enumerate() {
         let doc = item.map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
-        let value = document_to_value(&doc);
+        let mut value = document_to_value(&doc);
+        let _ = decrypt_document(&mut value, &source.decrypt_key);
         if let Ok(entry) = map_document(collection, &source.database, &value, origin.clone(), i) {
             entries.push(entry);
         }
@@ -382,9 +384,11 @@ fn timestamp_clause(window: &TimeWindow) -> Document {
     let end_s = window.end.to_rfc3339();
     doc! {
         "$or": [
+            { "TimestampUtc": { "$gte": start, "$lt": end } },
             { "Timestamp": { "$gte": start, "$lt": end } },
             { "UtcTimestamp": { "$gte": start, "$lt": end } },
             { "timestamp": { "$gte": start, "$lt": end } },
+            { "TimestampUtc": { "$gte": start_s.clone(), "$lt": end_s.clone() } },
             { "Timestamp": { "$gte": start_s.clone(), "$lt": end_s.clone() } },
             { "UtcTimestamp": { "$gte": start_s, "$lt": end_s } },
         ]
@@ -730,7 +734,7 @@ fn exception_text(value: Option<&Value>) -> Option<String> {
 
 fn document_timestamp(doc: &Value) -> Option<DateTime<Utc>> {
     let obj = doc.as_object()?;
-    for key in ["Timestamp", "UtcTimestamp", "timestamp", "utcTimestamp"] {
+    for key in ["TimestampUtc", "timestampUtc", "Timestamp", "UtcTimestamp", "timestamp", "utcTimestamp"] {
         if let Some(value) = obj.get(key) {
             if let Some(ts) = parse_timestamp_value(value) {
                 return Some(ts);
@@ -887,6 +891,38 @@ mod tests {
 
     fn origin(collection: &str) -> Arc<PathBuf> {
         Arc::new(mongo_source_path("BlackboxLogs", collection))
+    }
+
+    #[test]
+    fn maps_encrypted_api_request_after_decrypt() {
+        let mut doc = json!({
+            "EventId": "a1b2c3d4e5f64789a1b2c3d4e5f64789",
+            "TimestampUtc": "2026-12-24T08:00:00Z",
+            "Severity": "Information",
+            "TraceId": "trace-abc",
+            "Method": "POST",
+            "Path": "/Auth/Account/Login",
+            "StatusCode": 200,
+            "Enc": {
+                "v": 1,
+                "alg": "A256GCM",
+                "nonce": "ERERERERERERERER",
+                "data": "Y70PYO2paajpADN2MjqpgfYZIyi7WsJIm+gUMicpqMunmT+26jjr1H65vZBAZISf99QQBsLkTvboCfHiXYaw2Q91MC5NVIgZk8vNkFqL69Y55V9A4DyoXHqGrqyE4/Qw6/2NscmYM8hs1cTgwDPMcRnun6rAqi0li1PAmAl9qegUkbjm2cUka+Hl5hMxXPo8X6VB1JkcqX+WenPjW9GiR3bK6Ok8+NciQLko6gSL1qlaL8W3L5huX0hqmiEZ6WXmc4OZowpUhsKx/bw45+b7oHgBiJy+HgpN8n/J/LfY91y26+ZMaa3ucPM6P4fgiSuFeA=="
+            }
+        });
+        crate::blackbox_crypto::decrypt_document(
+            &mut doc,
+            "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+        )
+        .unwrap();
+        let entry = map_document("api_requests", "BlackboxLogs", &doc, origin("api_requests"), 0).unwrap();
+        assert_eq!(entry.trace_id.as_deref(), Some("trace-abc"));
+        assert_eq!(
+            entry.properties.get("RequestBody").and_then(|v| v.as_str()),
+            Some("{\"password\":\"secret\"}")
+        );
+        assert!(entry.raw_line.contains("password"));
+        assert!(!entry.raw_line.contains("Enc"));
     }
 
     #[test]
@@ -1117,6 +1153,7 @@ mod tests {
         let filter = build_filter(Some(&window), Some("trace-1"), &setup.mongo);
         let rendered = filter.to_string();
         assert!(rendered.contains("Timestamp"));
+        assert!(rendered.contains("TimestampUtc"));
         assert!(rendered.contains("trace-1"));
     }
 }

@@ -194,7 +194,7 @@ pub fn SetupPage(
                 div { class: "section-head",
                     h2 { class: "section-title", "Blackbox MongoDB" }
                     p { class: "section-sub",
-                        "Read-only. The viewer queries BlackboxLogs by the period above and never writes to MongoDB. Store credentials in this local Setup form only."
+                        "Read-only. The viewer queries BlackboxLogs by the period above and never writes to MongoDB. Payloads are encrypted; paste the same Base64 key as Blackbox__Encryption__Key. Store credentials in this local Setup form only."
                     }
                 }
                 label { class: "watch-check",
@@ -210,6 +210,18 @@ pub fn SetupPage(
                     "Load BlackboxLogs for the selected period"
                 }
                 div { class: "setup-period-row",
+                    label { class: "setup-field setup-field-wide",
+                        span { "Decrypt key" }
+                        input {
+                            class: "input",
+                            r#type: "password",
+                            value: "{mongo.decrypt_key}",
+                            onchange: move |e| {
+                                setup.with_mut(|s| s.mongo.decrypt_key = e.value());
+                                save_log_setup(&setup());
+                            },
+                        }
+                    }
                     label { class: "setup-field setup-field-wide",
                         span { "Connection string" }
                         input {
@@ -404,6 +416,7 @@ pub fn SetupPage(
                                                 });
                                                 save_log_setup(&setup());
                                                 on_changed.call(());
+                                                on_load.call(());
                                             },
                                         }
                                     }
@@ -437,7 +450,7 @@ pub fn SetupPage(
                                             setup.with_mut(|s| s.sources.retain(|x| x.id != id_remove));
                                             save_log_setup(&setup());
                                             on_changed.call(());
-                                            on_status.call("Preset folder removed.".into());
+                                            on_load.call(());
                                         },
                                         "Remove"
                                     }
