@@ -87,6 +87,43 @@ pub struct UiPrefs {
     /// Preset log folders and the day/period used for automatic loads.
     #[serde(default)]
     pub log_setup: Option<LogSetup>,
+    #[serde(default)]
+    pub saved_views: Vec<SavedView>,
+    #[serde(default)]
+    pub bookmarks: Vec<String>,
+    #[serde(default)]
+    pub redact_secrets: bool,
+    #[serde(default = "default_tz_offset")]
+    pub tz_offset_minutes: i32,
+    #[serde(default = "default_true")]
+    pub tail_enabled: bool,
+}
+
+fn default_tz_offset() -> i32 {
+    120
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedView {
+    pub name: String,
+    pub filters: SavedFilters,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SavedFilters {
+    pub search: String,
+    pub source_context: String,
+    pub date_from: String,
+    pub date_to: String,
+    pub property_key: String,
+    pub property_value: String,
+    pub query: String,
+    pub status_family: String,
+    #[serde(default)]
+    pub tod_from: String,
+    #[serde(default)]
+    pub tod_to: String,
+    pub levels: Vec<String>,
 }
 
 /// One saved log folder. The viewer picks the latest day/period from this path.
@@ -97,6 +134,86 @@ pub struct LogSource {
     pub path: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+pub const BLACKBOX_COLLECTIONS: &[&str] = &[
+    "api_requests",
+    "api_exceptions",
+    "database_operations",
+    "security_events",
+    "performance_metrics",
+];
+
+/// Read-only MongoDB source for BlackboxLogs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MongoSource {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mongo_uri")]
+    pub connection_string: String,
+    #[serde(default = "default_mongo_database")]
+    pub database: String,
+    #[serde(default = "default_mongo_collections")]
+    pub collections: Vec<String>,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default = "default_mongo_cap")]
+    pub max_docs_per_collection: usize,
+    /// Optional server-side TenantId filter.
+    #[serde(default)]
+    pub tenant_id: String,
+    /// Optional server-side UserId filter.
+    #[serde(default)]
+    pub user_id: String,
+    /// Optional server-side Severity / Level filter.
+    #[serde(default)]
+    pub severity: String,
+}
+
+fn default_mongo_uri() -> String {
+    "mongodb://localhost:27017".into()
+}
+
+fn default_mongo_database() -> String {
+    "BlackboxLogs".into()
+}
+
+fn default_mongo_collections() -> Vec<String> {
+    BLACKBOX_COLLECTIONS.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn default_mongo_cap() -> usize {
+    50_000
+}
+
+impl Default for MongoSource {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            connection_string: default_mongo_uri(),
+            database: default_mongo_database(),
+            collections: default_mongo_collections(),
+            tls: false,
+            max_docs_per_collection: default_mongo_cap(),
+            tenant_id: String::new(),
+            user_id: String::new(),
+            severity: String::new(),
+        }
+    }
+}
+
+impl MongoSource {
+    pub fn enabled_collections(&self) -> Vec<&str> {
+        let names: Vec<&str> = if self.collections.is_empty() {
+            BLACKBOX_COLLECTIONS.to_vec()
+        } else {
+            self.collections.iter().map(String::as_str).collect()
+        };
+        names
+            .into_iter()
+            .filter(|name| BLACKBOX_COLLECTIONS.contains(name) || !name.is_empty())
+            .collect()
+    }
 }
 
 /// Which files to pick from each preset folder.
@@ -150,6 +267,9 @@ pub struct LogSetup {
     pub load_date: Option<String>,
     #[serde(default = "default_last_n_days")]
     pub last_n_days: u32,
+    /// Optional Blackbox MongoDB source. Disabled until the user enables it in Setup.
+    #[serde(default)]
+    pub mongo: MongoSource,
 }
 
 fn default_last_n_days() -> u32 {
@@ -164,6 +284,7 @@ impl Default for LogSetup {
             period: LoadPeriod::LatestDay,
             load_date: None,
             last_n_days: 3,
+            mongo: MongoSource::default(),
         }
     }
 }
@@ -174,7 +295,7 @@ impl LogSetup {
     }
 
     pub fn has_enabled_sources(&self) -> bool {
-        self.sources.iter().any(|s| s.enabled)
+        self.sources.iter().any(|s| s.enabled) || self.mongo.enabled
     }
 
     pub fn last_n_days_clamped(&self) -> u32 {
@@ -192,6 +313,11 @@ impl Default for UiPrefs {
             pinned_analytics_endpoints: Vec::new(),
             watch_rules: Some(default_watch_rules()),
             log_setup: Some(LogSetup::default()),
+            saved_views: Vec::new(),
+            bookmarks: Vec::new(),
+            redact_secrets: false,
+            tz_offset_minutes: 120,
+            tail_enabled: true,
         }
     }
 }

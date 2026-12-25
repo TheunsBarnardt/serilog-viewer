@@ -136,15 +136,14 @@ pub fn AreaChart(
 /// Latency line chart with a 15-minute call heatmap.
 #[component]
 pub fn LatencyChart(
-    json_values: String,
+    candles: Vec<crate::stats::LatencyCandle>,
     endpoint: String,
     on_filter: EventHandler<crate::filter::LogFilters>,
 ) -> Element {
     let period = crate::stats::ANALYTICS_PERIOD_MINUTES;
+    let json_values = serde_json::to_string(&candles).unwrap_or_else(|_| "[]".into());
     let fingerprint = chart_fingerprint(&json_values, "", "latency");
     let chart_id = format!("LatencyChart-{fingerprint:x}");
-    let candles: Vec<crate::stats::LatencyCandle> =
-        serde_json::from_str(&json_values).unwrap_or_default();
     let endpoint_key = endpoint.clone();
 
     rsx! {

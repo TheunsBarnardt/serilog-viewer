@@ -1,8 +1,10 @@
 mod analytics;
 mod charts;
+mod clusters;
 mod data_grid;
 mod data_table;
 mod detail;
+mod errors_view;
 mod export_pdf;
 mod export_xlsx;
 mod filter;
@@ -10,6 +12,9 @@ mod format;
 mod grid_view;
 mod json_view;
 mod load;
+mod mongo;
+mod query;
+mod redact;
 #[cfg(test)]
 mod load_tests;
 mod model;
@@ -23,15 +28,22 @@ mod watch;
 use crate::analytics::AnalyticsPage;
 use crate::charts::{BarChart, CallHeatmapChart};
 use crate::detail::EventDetailPage;
+use crate::errors_view::ErrorsPage;
 use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, ErrorReport, SummaryExport};
 use crate::filter::{filter_indices, LogFilters};
 use serde_json::Value as JsonValue;
 use crate::grid_view::SerilogDataGridPanel;
-use crate::load::{load_paths, LoadResult};
+use crate::load::{expand_loaded_files, load_paths_incremental, IncrementalPrev, LoadResult};
+use crate::mongo::{
+    append_missing_trace_events, fetch_trace, is_mongo_entry, load_blackbox, merge_entries,
+};
 use crate::model::LogEntry;
-use crate::prefs::load_log_setup;
+use crate::prefs::{
+    load_log_setup, load_ui_prefs, load_watch_rules, save_ui_prefs, LogSetup, SavedFilters, SavedView,
+};
 use crate::setup::SetupPage;
-use crate::sources::resolve_log_setup;
+use crate::sources::{preview_source, resolve_log_setup};
+use crate::watch::compute_watch_matches;
 use crate::stats::{compute, Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
 use crate::watch::WatchPage;
 use dioxus::prelude::*;
@@ -46,6 +58,7 @@ enum AppView {
     EventDetail,
     Analytics,
     Watch,
+    Errors,
     Setup,
 }
 
@@ -73,6 +86,14 @@ fn main() {
 struct AppData {
     entries: Arc<Vec<LogEntry>>,
     files: Vec<PathBuf>,
+    stamps: Vec<crate::load::FileStamp>,
+    #[allow(dead_code)]
+    skipped_lines: usize,
+    roots: Vec<PathBuf>,
+    corr_index: Arc<std::collections::HashMap<String, Vec<usize>>>,
+    grid_columns: Arc<Vec<crate::grid_view::SerilogColumn>>,
+    skipped_samples: Vec<crate::parse::SkippedLine>,
+    include_mongo: bool,
 }
 
 #[component]
@@ -87,6 +108,18 @@ fn App() -> Element {
     let mut loaded_from_setup = use_signal(|| false);
     let mut startup_done = use_signal(|| false);
     let mut prefs_tick = use_signal(|| 0u32);
+    let mut tail_paused = use_signal(|| false);
+    let mut follow_tail = use_signal(|| true);
+    let mut new_errors = use_signal(|| 0usize);
+    let mut last_error_count = use_signal(|| 0usize);
+    let mut last_watch_matches = use_signal(|| 0usize);
+    let mut follow_tick = use_signal(|| 0u32);
+    let mut show_skipped = use_signal(|| false);
+    let mut pending_folder = use_signal(|| None::<PathBuf>);
+    let mut folder_tail = use_signal(|| None::<(PathBuf, LogSetup)>);
+    let mut redact = use_signal(|| load_ui_prefs().redact_secrets);
+    let mut tz_offset = use_signal(|| load_ui_prefs().tz_offset_minutes);
+    let mut fetched_trace = use_signal(|| None::<String>);
 
     use_effect(move || {
         if startup_done() {
@@ -103,27 +136,244 @@ fn App() -> Element {
                     &mut status,
                     &mut loading,
                     &mut loaded_from_setup,
+                    &mut folder_tail,
+                    &mut fetched_trace,
                 )
                 .await;
             });
         }
     });
 
-    // Indices only — never clone LogEntry (raw JSON) for the filtered set.
-    let filtered_indices = use_memo(move || {
-        let Some(app) = data() else {
-            return Arc::new(Vec::<usize>::new());
-        };
-        Arc::new(filter_indices(&app.entries, &filters()))
+    use_effect(move || {
+        spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if tail_paused() || !load_ui_prefs().tail_enabled || loading() {
+                    continue;
+                }
+                let Some(app) = data() else { continue };
+                if last_watch_matches() == 0 {
+                    last_watch_matches.set(watch_match_total(&app.entries));
+                }
+                let paths = resolve_tail_paths(&app, loaded_from_setup(), folder_tail());
+                if paths.is_empty() {
+                    continue;
+                }
+                let outcome = apply_tail_refresh(
+                    paths,
+                    &mut data,
+                    &mut status,
+                    &mut new_errors,
+                    &mut last_error_count,
+                    &mut last_watch_matches,
+                )
+                .await;
+                if outcome.grew && follow_tail() {
+                    if let Some(app) = data() {
+                        if let Some(last) = app.entries.last() {
+                            selected_id.set(Some(last.id));
+                        }
+                    }
+                    follow_tick.set(follow_tick().wrapping_add(1));
+                    if view() == AppView::Events {
+                        status.set("Following new events.".into());
+                    }
+                }
+            }
+        });
     });
 
-    let aggregates = use_memo(move || {
-        let Some(app) = data() else {
-            return Aggregates::default();
+    use_effect(move || {
+        if view() != AppView::EventDetail {
+            return;
+        }
+        let Some(app) = data() else { return };
+        if !app.include_mongo {
+            return;
+        }
+        let Some(id) = selected_id() else { return };
+        let Some(entry) = app.entries.get(id) else { return };
+        let Some(trace) = entry.correlation_id().map(|s| s.to_string()) else {
+            return;
         };
+        if fetched_trace().as_deref() == Some(trace.as_str()) {
+            return;
+        }
+        fetched_trace.set(Some(trace.clone()));
+        spawn(async move {
+            let setup = load_log_setup();
+            if !setup.mongo.enabled {
+                return;
+            }
+            let extra = tokio::task::spawn_blocking(move || fetch_trace(&setup.mongo, &trace))
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()))
+                .unwrap_or_default();
+            if extra.is_empty() {
+                return;
+            }
+            let Some(app) = data() else { return };
+            let mut entries = (*app.entries).clone();
+            let added = append_missing_trace_events(&mut entries, extra);
+            if added == 0 {
+                return;
+            }
+            let corr_index = Arc::new(stats::build_corr_index(&entries));
+            let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&entries));
+            data.set(Some(AppData {
+                entries: Arc::new(entries),
+                files: app.files,
+                stamps: app.stamps,
+                skipped_lines: app.skipped_lines,
+                roots: app.roots,
+                corr_index,
+                grid_columns,
+                skipped_samples: app.skipped_samples,
+                include_mongo: app.include_mongo,
+            }));
+            status.set(format!("Trace lookup added {added} Blackbox event(s)."));
+        });
+    });
+
+    // Indices only — never clone LogEntry for the filtered set.
+    let mut filtered_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
+    let mut aggregates = use_signal(|| Arc::new(Aggregates::default()));
+    let mut filter_gen = use_signal(|| 0u64);
+    let mut stats_key = use_signal(|| None::<(usize, usize, LogFilters)>);
+
+    use_effect(move || {
+        let mut eval = document::eval(
+            r#"
+            if (!window.__serilogKeysBound) {
+              window.__serilogKeysBound = true;
+              document.addEventListener('keydown', (e) => {
+                const tag = (e.target && e.target.tagName) || '';
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+                  if (e.key !== 'Escape') return;
+                }
+                try { dioxus.send({ key: e.key }); } catch (_) {}
+              });
+            }
+            "#,
+        );
+        spawn(async move {
+            loop {
+                let Ok(detail) = eval.recv::<JsonValue>().await else { break };
+                let Some(key) = detail.get("key").and_then(|v| v.as_str()) else { continue };
+                match key {
+                    "/" => {
+                        view.set(AppView::Events);
+                        spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                            let _ = document::eval(
+                                "const el = document.getElementById('events-search'); if (el) { el.focus(); el.select(); }",
+                            );
+                        });
+                    }
+                    "j" | "k" => {
+                        let ids = filtered_indices();
+                        if ids.is_empty() { continue; }
+                        let current = selected_id().unwrap_or(ids[0]);
+                        let pos = ids.iter().position(|&i| i == current).unwrap_or(0);
+                        let next = if key == "j" {
+                            ids.get(pos + 1).copied().unwrap_or(current)
+                        } else {
+                            pos.checked_sub(1).and_then(|p| ids.get(p).copied()).unwrap_or(current)
+                        };
+                        selected_id.set(Some(next));
+                    }
+                    "Enter" => {
+                        if selected_id().is_some() {
+                            view.set(AppView::EventDetail);
+                        }
+                    }
+                    "Escape" => {
+                        if view() == AppView::EventDetail {
+                            view.set(AppView::Events);
+                        }
+                    }
+                    "t" => {
+                        if selected_id().is_some() {
+                            view.set(AppView::EventDetail);
+                        }
+                    }
+                    "b" => {
+                        if let (Some(app), Some(id)) = (data(), selected_id()) {
+                            if let Some(entry) = app.entries.get(id) {
+                                let key = entry.bookmark_key();
+                                let mut prefs = load_ui_prefs();
+                                if let Some(pos) = prefs.bookmarks.iter().position(|k| k == &key) {
+                                    prefs.bookmarks.remove(pos);
+                                } else {
+                                    prefs.bookmarks.push(key);
+                                }
+                                save_ui_prefs(&prefs);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    });
+
+    use_effect(move || {
+        let Some(app) = data() else {
+            filtered_indices.set(Arc::new(Vec::new()));
+            aggregates.set(Arc::new(Aggregates::default()));
+            stats_key.set(None);
+            return;
+        };
+        let _ = prefs_tick();
+        let entries = app.entries.clone();
+        let mut next_filters = filters();
+        next_filters.tz_offset_minutes = tz_offset();
+        next_filters.bookmarks = load_ui_prefs().bookmarks.into_iter().collect();
+        let gen = filter_gen.peek().wrapping_add(1);
+        filter_gen.set(gen);
+        if next_filters.is_passthrough() {
+            filtered_indices.set(Arc::new((0..entries.len()).collect()));
+        }
+        spawn(async move {
+            let entries_for_filter = entries.clone();
+            let filters_for_work = next_filters.clone();
+            let indices = tokio::task::spawn_blocking(move || {
+                Arc::new(filter_indices(&entries_for_filter, &filters_for_work))
+            })
+            .await
+            .unwrap_or_else(|_| Arc::new(Vec::new()));
+            if *filter_gen.peek() != gen {
+                return;
+            }
+            filtered_indices.set(indices.clone());
+            if *view.peek() != AppView::Overview {
+                return;
+            }
+            compute_overview_stats(
+                entries,
+                indices,
+                next_filters,
+                stats_key,
+                aggregates,
+            )
+            .await;
+        });
+    });
+
+    use_effect(move || {
+        if view() != AppView::Overview {
+            return;
+        }
+        let Some(app) = data() else {
+            return;
+        };
+        let entries = app.entries.clone();
         let indices = filtered_indices();
-        let refs: Vec<&LogEntry> = indices.iter().map(|&i| &app.entries[i]).collect();
-        compute(&refs)
+        let mut next_filters = filters();
+        next_filters.tz_offset_minutes = tz_offset();
+        spawn(async move {
+            compute_overview_stats(entries, indices, next_filters, stats_key, aggregates).await;
+        });
     });
 
     // Warm the full index in the background after loading files. Don't re-index
@@ -239,13 +489,27 @@ fn App() -> Element {
                     class: if view() == AppView::Overview { "nav-item active" } else { "nav-item" },
                     onclick: move |_| view.set(AppView::Overview),
                     span { class: "nav-dot" }
-                    "Summary"
+                    if new_errors() > 0 {
+                        "Summary ({new_errors()})"
+                    } else {
+                        "Summary"
+                    }
                 }
                 button {
                     class: if view() == AppView::Events { "nav-item active" } else { "nav-item" },
                     onclick: move |_| view.set(AppView::Events),
                     span { class: "nav-dot" }
                     "Events"
+                }
+                button {
+                    class: if view() == AppView::Errors { "nav-item active" } else { "nav-item" },
+                    onclick: move |_| view.set(AppView::Errors),
+                    span { class: "nav-dot" }
+                    if new_errors() > 0 {
+                        "Errors ({new_errors()})"
+                    } else {
+                        "Errors"
+                    }
                 }
                 button {
                     class: if view() == AppView::Analytics { "nav-item active" } else { "nav-item" },
@@ -257,7 +521,11 @@ fn App() -> Element {
                     class: if view() == AppView::Watch { "nav-item active" } else { "nav-item" },
                     onclick: move |_| view.set(AppView::Watch),
                     span { class: "nav-dot" }
-                    "Watch"
+                    if new_errors() > 0 {
+                        "Watch ({new_errors()})"
+                    } else {
+                        "Watch"
+                    }
                 }
                 button {
                     class: if view() == AppView::Setup { "nav-item active" } else { "nav-item" },
@@ -277,7 +545,7 @@ fn App() -> Element {
                     "Event analysis"
                 }
                 div { class: "sidebar-foot",
-                    "Local files only · no network upload"
+                    "Local files and MongoDB · no upload"
                 }
             }
 
@@ -293,6 +561,7 @@ fn App() -> Element {
                         AppView::Events => "Events".to_string(),
                         AppView::Analytics => "Analytics".to_string(),
                         AppView::Watch => "Watch".to_string(),
+                        AppView::Errors => "Errors".to_string(),
                         AppView::Setup => "Setup".to_string(),
                         AppView::Overview => "Summary".to_string(),
                     },
@@ -309,6 +578,8 @@ fn App() -> Element {
                                 &mut status,
                                 &mut loading,
                                 &mut loaded_from_setup,
+                                &mut folder_tail,
+                                &mut fetched_trace,
                             )
                             .await;
                         });
@@ -319,7 +590,7 @@ fn App() -> Element {
                             loading.set(true);
                             status.set("Opening file dialog…".into());
                             let mut dialog = rfd::AsyncFileDialog::new()
-                                .add_filter("Serilog JSON", &["json"])
+                                .add_filter("Serilog JSON", &["json", "jsonl"])
                                 .set_title("Open Serilog log file(s)");
                             if dir.exists() {
                                 dialog = dialog.set_directory(&dir);
@@ -330,7 +601,8 @@ fn App() -> Element {
                                     last_dir.set(parent.to_path_buf());
                                 }
                                 loaded_from_setup.set(false);
-                                apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading).await;
+                                folder_tail.set(None);
+                                apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace).await;
                             } else {
                                 loading.set(false);
                                 status.set("Open cancelled.".into());
@@ -350,7 +622,9 @@ fn App() -> Element {
                                 let path = handle.path().to_path_buf();
                                 last_dir.set(path.clone());
                                 loaded_from_setup.set(false);
-                                apply_load(vec![path], &mut data, &mut selected_id, &mut view, &mut status, &mut loading).await;
+                                loading.set(false);
+                                pending_folder.set(Some(path));
+                                status.set("Choose a period for this folder.".into());
                             } else {
                                 loading.set(false);
                                 status.set("Open cancelled.".into());
@@ -367,21 +641,91 @@ fn App() -> Element {
                                     &mut status,
                                     &mut loading,
                                     &mut loaded_from_setup,
+                                    &mut folder_tail,
+                                    &mut fetched_trace,
                                 )
                                 .await;
                             });
                             return;
                         }
                         let Some(app) = data() else { return; };
-                        let paths = app.files.clone();
+                        let paths = if app.roots.is_empty() {
+                            app.files.clone()
+                        } else {
+                            app.roots.clone()
+                        };
                         if paths.is_empty() {
                             return;
                         }
                         spawn(async move {
                             loading.set(true);
-                            apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading).await;
+                            apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace).await;
                         });
                     },
+                }
+
+                div { class: "tools-row",
+                    button {
+                        class: if tail_paused() { "btn" } else { "btn btn-primary" },
+                        onclick: move |_| tail_paused.set(!tail_paused()),
+                        if tail_paused() { "Resume tail" } else { "Pause tail" }
+                    }
+                    button {
+                        class: if follow_tail() { "btn btn-primary" } else { "btn" },
+                        onclick: move |_| follow_tail.set(!follow_tail()),
+                        if follow_tail() { "Following latest" } else { "Follow latest" }
+                    }
+                    button {
+                        class: "btn",
+                        onclick: move |_| {
+                            if let Some(app) = data() {
+                                if let Some(last) = app.entries.last() {
+                                    selected_id.set(Some(last.id));
+                                }
+                            }
+                            view.set(AppView::Events);
+                            follow_tick.set(follow_tick().wrapping_add(1));
+                        },
+                        "Jump to latest"
+                    }
+                    button {
+                        class: if redact() { "btn btn-primary" } else { "btn" },
+                        onclick: move |_| {
+                            let next = !redact();
+                            redact.set(next);
+                            let mut prefs = load_ui_prefs();
+                            prefs.redact_secrets = next;
+                            save_ui_prefs(&prefs);
+                        },
+                        if redact() { "Redacting secrets" } else { "Redact secrets" }
+                    }
+                    label { class: "setup-field",
+                        span { "Timezone" }
+                        select {
+                            class: "select",
+                            value: "{tz_offset}",
+                            onchange: move |e| {
+                                if let Ok(v) = e.value().parse::<i32>() {
+                                    tz_offset.set(v);
+                                    let mut prefs = load_ui_prefs();
+                                    prefs.tz_offset_minutes = v;
+                                    save_ui_prefs(&prefs);
+                                }
+                            },
+                            option { value: "0", "UTC" }
+                            option { value: "120", "UTC+2" }
+                            option { value: "60", "UTC+1" }
+                            option { value: "-300", "UTC-5" }
+                        }
+                    }
+                    button {
+                        class: "btn",
+                        onclick: move |_| show_skipped.set(true),
+                        "Skipped lines"
+                    }
+                    if new_errors() > 0 {
+                        span { class: "stat-pill", "new errors {new_errors()}" }
+                    }
                 }
 
                 div {
@@ -394,7 +738,31 @@ fn App() -> Element {
                     } else {
                         "content"
                     },
-                    if view() == AppView::Setup {
+                    if let Some(folder) = pending_folder() {
+                        FolderPeriodPicker {
+                            folder,
+                            on_cancel: move |_| {
+                                pending_folder.set(None);
+                                status.set("Folder open cancelled.".into());
+                            },
+                            on_load: move |(paths, setup): (Vec<PathBuf>, LogSetup)| {
+                                let folder = pending_folder();
+                                pending_folder.set(None);
+                                if let Some(folder) = folder {
+                                    folder_tail.set(Some((folder, setup)));
+                                }
+                                spawn(async move {
+                                    loading.set(true);
+                                    apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace).await;
+                                });
+                            },
+                        }
+                    } else if show_skipped() {
+                        SkippedInspector {
+                            samples: data().map(|d| d.skipped_samples.clone()).unwrap_or_default(),
+                            on_close: move |_| show_skipped.set(false),
+                        }
+                    } else if view() == AppView::Setup {
                         SetupPage {
                             loading: loading(),
                             last_dir,
@@ -407,6 +775,8 @@ fn App() -> Element {
                                         &mut status,
                                         &mut loading,
                                         &mut loaded_from_setup,
+                                        &mut folder_tail,
+                                        &mut fetched_trace,
                                     )
                                     .await;
                                 });
@@ -419,6 +789,21 @@ fn App() -> Element {
                             AppView::Setup => rsx! {},
                             AppView::Watch => rsx! {
                                 WatchPage { entries: app.entries.clone() }
+                            },
+                            AppView::Errors => rsx! {
+                                ErrorsPage {
+                                    entries: app.entries.clone(),
+                                    indices: filtered_indices(),
+                                    on_filter: move |f: LogFilters| {
+                                        filters.set(f);
+                                        view.set(AppView::Events);
+                                    },
+                                    on_export: move |clusters: Vec<crate::clusters::ErrorCluster>| {
+                                        spawn(async move {
+                                            export_clusters_csv(clusters).await;
+                                        });
+                                    },
+                                }
                             },
                             AppView::Analytics => rsx! {
                                 AnalyticsPage {
@@ -434,11 +819,30 @@ fn App() -> Element {
                                     rsx! {
                                         EventDetailPage {
                                             entries: app.entries.clone(),
+                                            corr_index: app.corr_index.clone(),
                                             event_id: id,
+                                            filtered_indices: filtered_indices(),
+                                            search: filters().search,
+                                            redact: redact(),
                                             on_back: move |_| view.set(AppView::Events),
                                             on_open: move |id| {
                                                 selected_id.set(Some(id));
                                                 view.set(AppView::EventDetail);
+                                            },
+                                            on_filter: move |f: LogFilters| {
+                                                filters.set(f);
+                                                view.set(AppView::Events);
+                                            },
+                                            on_export_trace: {
+                                                let entries = app.entries.clone();
+                                                let corr_index = app.corr_index.clone();
+                                                move |id| {
+                                                    let entries = entries.clone();
+                                                    let corr_index = corr_index.clone();
+                                                    spawn(async move {
+                                                        export_trace_csv(entries, corr_index, id).await;
+                                                    });
+                                                }
                                             },
                                         }
                                     }
@@ -458,16 +862,62 @@ fn App() -> Element {
                             AppView::Events => rsx! {
                                 SerilogDataGridPanel {
                                     entries: app.entries.clone(),
+                                    columns: app.grid_columns.clone(),
                                     indices: filtered_indices(),
                                     loaded_count: app.entries.len(),
                                     selected_id: selected_id(),
                                     filters: filters(),
+                                    redact: redact(),
+                                    saved_views: load_ui_prefs().saved_views,
+                                    follow_tick: follow_tick(),
                                     on_filters: move |f| {
                                         filters.set(f);
                                     },
                                     on_select: move |id| {
                                         selected_id.set(Some(id));
                                         view.set(AppView::EventDetail);
+                                    },
+                                    on_open_trace: move |id| {
+                                        selected_id.set(Some(id));
+                                        view.set(AppView::EventDetail);
+                                    },
+                                    on_save_view: move |name: String| {
+                                        let mut prefs = load_ui_prefs();
+                                        let current = filters();
+                                        prefs.saved_views.retain(|v| v.name != name);
+                                        prefs.saved_views.push(SavedView {
+                                            name,
+                                            filters: SavedFilters {
+                                                search: current.search,
+                                                source_context: current.source_context,
+                                                date_from: current.date_from,
+                                                date_to: current.date_to,
+                                                property_key: current.property_key,
+                                                property_value: current.property_value,
+                                                query: current.query,
+                                                status_family: current.status_family,
+                                                tod_from: current.tod_from,
+                                                tod_to: current.tod_to,
+                                                levels: current.levels.into_iter().collect(),
+                                            },
+                                        });
+                                        save_ui_prefs(&prefs);
+                                        prefs_tick.set(prefs_tick() + 1);
+                                    },
+                                    on_toggle_bookmark: move |id: usize| {
+                                        if let Some(app) = data() {
+                                            if let Some(entry) = app.entries.get(id) {
+                                                let key = entry.bookmark_key();
+                                                let mut prefs = load_ui_prefs();
+                                                if let Some(pos) = prefs.bookmarks.iter().position(|k| k == &key) {
+                                                    prefs.bookmarks.remove(pos);
+                                                } else {
+                                                    prefs.bookmarks.push(key);
+                                                }
+                                                save_ui_prefs(&prefs);
+                                                prefs_tick.set(prefs_tick() + 1);
+                                            }
+                                        }
                                     },
                                     on_status: move |msg: String| {
                                         status.set(msg);
@@ -483,6 +933,7 @@ fn App() -> Element {
                                 let export_files = app.files.clone();
                                 let export_indices = filtered_indices();
                                 let export_agg = aggregates();
+                                let overview_agg = aggregates();
                                 rsx! {
                                     div { class: "section-head summary-head",
                                         div {
@@ -497,7 +948,7 @@ fn App() -> Element {
                                                 let entries = export_entries.clone();
                                                 let files = export_files.clone();
                                                 let indices = export_indices.clone();
-                                                let aggregates = export_agg.clone();
+                                                let aggregates = (*export_agg).clone();
                                                 spawn(async move {
                                                     status.set("Choose where to save the Summary PDF…".into());
                                                     let dialog = rfd::AsyncFileDialog::new()
@@ -507,13 +958,13 @@ fn App() -> Element {
                                                     if let Some(handle) = dialog.save_file().await {
                                                         let path = handle.path().to_path_buf();
                                                         status.set("Writing Summary PDF…".into());
-                                                        let report = build_summary_export(
-                                                            &entries,
-                                                            &indices,
-                                                            &files,
-                                                            aggregates,
-                                                        );
                                                         let result = tokio::task::spawn_blocking(move || {
+                                                            let report = build_summary_export(
+                                                                &entries,
+                                                                &indices,
+                                                                &files,
+                                                                aggregates,
+                                                            );
                                                             write_summary_pdf(&path, &report).map(|_| path)
                                                         })
                                                         .await;
@@ -537,12 +988,16 @@ fn App() -> Element {
                                         }
                                     }
                                     Dashboard {
-                                        aggregates: aggregates(),
+                                        aggregates: overview_agg.clone(),
+                                        on_filter,
+                                    }
+                                    StatusAndCompare {
+                                        aggregates: overview_agg.clone(),
                                         on_filter,
                                     }
 
                                     SummaryCallHeatmap {
-                                        candles: aggregates().call_candles.clone(),
+                                        candles: overview_agg.call_candles.clone(),
                                         on_filter,
                                     }
 
@@ -551,7 +1006,7 @@ fn App() -> Element {
                                         p { class: "section-sub", "Click a bar to open Events with that filter" }
                                     }
                                     Insights {
-                                        aggregates: aggregates(),
+                                        aggregates: overview_agg.clone(),
                                         on_open: move |id| {
                                             selected_id.set(Some(id));
                                             view.set(AppView::EventDetail);
@@ -564,7 +1019,7 @@ fn App() -> Element {
                                         p { class: "section-sub", "Click a series or bar to open Events with that filter" }
                                     }
                                     Charts {
-                                        aggregates: aggregates(),
+                                        aggregates: overview_agg.clone(),
                                         on_filter,
                                     }
                                 }
@@ -574,7 +1029,7 @@ fn App() -> Element {
                         div { class: "card empty-hero",
                             h2 { "No logs loaded yet" }
                             p {
-                                "Open files, or save preset folders in Setup so the latest day loads automatically."
+                                "Open files, save preset folders, or enable Blackbox MongoDB in Setup so the latest day loads automatically."
                             }
                             span { class: "empty-path", "Sample: {DEFAULT_DIR}" }
                             if {
@@ -593,6 +1048,8 @@ fn App() -> Element {
                                                 &mut status,
                                                 &mut loading,
                                                 &mut loaded_from_setup,
+                                                &mut folder_tail,
+                                                &mut fetched_trace,
                                             )
                                             .await;
                                         });
@@ -614,6 +1071,33 @@ fn App() -> Element {
     }
 }
 
+async fn compute_overview_stats(
+    entries: Arc<Vec<LogEntry>>,
+    indices: Arc<Vec<usize>>,
+    next_filters: LogFilters,
+    mut stats_key: Signal<Option<(usize, usize, LogFilters)>>,
+    mut aggregates: Signal<Arc<Aggregates>>,
+) {
+    let key = (
+        Arc::as_ptr(&entries) as usize,
+        Arc::as_ptr(&indices) as usize,
+        next_filters,
+    );
+    if stats_key.peek().as_ref() == Some(&key) {
+        return;
+    }
+    let entries_for_stats = entries;
+    let stats_indices = indices;
+    let computed = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&LogEntry> = stats_indices.iter().map(|&i| &entries_for_stats[i]).collect();
+        compute(&refs)
+    })
+    .await
+    .unwrap_or_default();
+    stats_key.set(Some(key));
+    aggregates.set(Arc::new(computed));
+}
+
 async fn apply_load(
     paths: Vec<PathBuf>,
     data: &mut Signal<Option<AppData>>,
@@ -621,9 +1105,17 @@ async fn apply_load(
     view: &mut Signal<AppView>,
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
+    fetched_trace: &mut Signal<Option<String>>,
 ) {
     status.set("Reading and parsing logs…".into());
-    let result = tokio::task::spawn_blocking(move || load_paths(&paths))
+    let roots = paths.clone();
+    let previous = data().map(|app| IncrementalPrev {
+        entries: app.entries.clone(),
+        stamps: app.stamps.clone(),
+    });
+    let result = tokio::task::spawn_blocking(move || {
+        load_paths_incremental(&paths, previous.as_ref())
+    })
         .await
         .unwrap_or_else(|e| LoadResult {
             errors: vec![format!("Load task failed: {e}")],
@@ -648,11 +1140,306 @@ async fn apply_load(
     status.set(msg);
     selected_id.set(None);
     view.set(AppView::Overview);
+    let corr_index = Arc::new(stats::build_corr_index(&result.entries));
+    let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
     data.set(Some(AppData {
         entries: Arc::new(result.entries),
         files: result.files,
+        stamps: result.stamps,
+        skipped_lines: result.skipped_lines,
+        roots,
+        corr_index,
+        grid_columns,
+        skipped_samples: result.skipped_samples,
+        include_mongo: false,
     }));
+    fetched_trace.set(None);
     loading.set(false);
+}
+
+struct TailOutcome {
+    grew: bool,
+}
+
+fn resolve_tail_paths(
+    app: &AppData,
+    loaded_from_setup: bool,
+    folder_tail: Option<(PathBuf, LogSetup)>,
+) -> Vec<PathBuf> {
+    if loaded_from_setup {
+        return resolve_log_setup(&load_log_setup()).files;
+    }
+    if let Some((folder, setup)) = folder_tail {
+        let source = crate::prefs::LogSource {
+            id: "folder".into(),
+            name: "folder".into(),
+            path: folder.display().to_string(),
+            enabled: true,
+        };
+        return preview_source(&source, &setup, chrono::Local::now().date_naive()).files;
+    }
+    expand_loaded_files(&app.files)
+}
+
+fn watch_match_total(entries: &[LogEntry]) -> usize {
+    compute_watch_matches(entries, &load_watch_rules())
+        .iter()
+        .map(|s| s.match_count)
+        .sum()
+}
+
+async fn apply_tail_refresh(
+    paths: Vec<PathBuf>,
+    data: &mut Signal<Option<AppData>>,
+    status: &mut Signal<String>,
+    new_errors: &mut Signal<usize>,
+    last_error_count: &mut Signal<usize>,
+    last_watch_matches: &mut Signal<usize>,
+) -> TailOutcome {
+    let Some(app) = data() else {
+        return TailOutcome { grew: false };
+    };
+    let previous = IncrementalPrev {
+        entries: app.entries.clone(),
+        stamps: app.stamps.clone(),
+    };
+    let roots = app.roots.clone();
+    let before = app.entries.len();
+    let before_errors = app
+        .entries
+        .iter()
+        .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
+        .count();
+    let before_watch = last_watch_matches();
+    let include_mongo = app.include_mongo;
+    let mongo_entries: Vec<LogEntry> = app
+        .entries
+        .iter()
+        .filter(|e| is_mongo_entry(e))
+        .cloned()
+        .collect();
+    let mongo_files: Vec<PathBuf> = app
+        .files
+        .iter()
+        .filter(|p| crate::mongo::is_mongo_path(p))
+        .cloned()
+        .collect();
+    let mut result = tokio::task::spawn_blocking(move || load_paths_incremental(&paths, Some(&previous)))
+        .await
+        .unwrap_or_default();
+    if include_mongo {
+        result.entries = merge_entries(result.entries, mongo_entries);
+        for path in mongo_files {
+            if !result.files.iter().any(|p| p == &path) {
+                result.files.push(path);
+            }
+        }
+    }
+    if result.entries.len() == before && result.files == app.files {
+        return TailOutcome { grew: false };
+    }
+    let after_errors = result
+        .entries
+        .iter()
+        .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
+        .count();
+    if after_errors > before_errors {
+        new_errors.set(after_errors.saturating_sub(before_errors));
+        status.set(format!(
+            "Tail: {} new error(s), {} event(s) loaded.",
+            after_errors - before_errors,
+            result.entries.len()
+        ));
+    }
+    let after_watch = watch_match_total(&result.entries);
+    if after_watch > before_watch {
+        status.set(format!(
+            "Watch: {} new matching call(s).",
+            after_watch - before_watch
+        ));
+    }
+    last_watch_matches.set(after_watch);
+    last_error_count.set(after_errors);
+    let corr_index = Arc::new(stats::build_corr_index(&result.entries));
+    let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
+    let grew = result.entries.len() > before || result.files != app.files;
+    data.set(Some(AppData {
+        entries: Arc::new(result.entries),
+        files: result.files,
+        stamps: result.stamps,
+        skipped_lines: result.skipped_lines,
+        roots,
+        corr_index,
+        grid_columns,
+        skipped_samples: result.skipped_samples,
+        include_mongo,
+    }));
+    TailOutcome { grew }
+}
+
+fn maybe_redact(value: &str) -> String {
+    if load_ui_prefs().redact_secrets {
+        crate::redact::redact_text(value)
+    } else {
+        value.to_string()
+    }
+}
+
+async fn export_clusters_csv(clusters: Vec<crate::clusters::ErrorCluster>) {
+    let dialog = rfd::AsyncFileDialog::new()
+        .add_filter("CSV", &["csv"])
+        .set_file_name("error-clusters.csv");
+    let Some(handle) = dialog.save_file().await else { return };
+    let mut out = String::from("count,requests,exception,frame,endpoint,first,last,trace,sql\n");
+    for c in clusters {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            c.count,
+            c.distinct_requests,
+            csv(&maybe_redact(&c.exception_type)),
+            csv(&maybe_redact(&c.frame)),
+            csv(&maybe_redact(&c.endpoint)),
+            csv(&c.first_seen),
+            csv(&c.last_seen),
+            csv(&c.sample_trace),
+            c.sql
+        ));
+    }
+    let _ = std::fs::write(handle.path(), out);
+}
+
+async fn export_trace_csv(
+    entries: Arc<Vec<LogEntry>>,
+    corr_index: Arc<std::collections::HashMap<String, Vec<usize>>>,
+    event_id: usize,
+) {
+    let Some(entry) = entries.get(event_id) else { return };
+    let idxs = stats::related_indices_with_index(&entries, entry, Some(&corr_index));
+    let dialog = rfd::AsyncFileDialog::new()
+        .add_filter("CSV", &["csv"])
+        .set_file_name("trace.csv");
+    let Some(handle) = dialog.save_file().await else { return };
+    let mut out = String::from("time,level,message,elapsed,path\n");
+    for i in idxs {
+        let e = &entries[i];
+        out.push_str(&format!(
+            "{},{},{},{},{}\n",
+            csv(&e.timestamp_display()),
+            e.level.as_str(),
+            csv(&maybe_redact(&e.message)),
+            e.elapsed_ms().map(|v| v.to_string()).unwrap_or_default(),
+            csv(&maybe_redact(e.request_path_base().unwrap_or("")))
+        ));
+    }
+    let _ = std::fs::write(handle.path(), out);
+}
+
+fn csv(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+#[component]
+fn FolderPeriodPicker(
+    folder: PathBuf,
+    on_cancel: EventHandler<()>,
+    on_load: EventHandler<(Vec<PathBuf>, LogSetup)>,
+) -> Element {
+    let mut setup = use_signal(load_log_setup);
+    let today = chrono::Local::now().date_naive();
+    let period = setup().period;
+    let date_value = setup()
+        .load_date
+        .clone()
+        .unwrap_or_else(|| today.format("%Y-%m-%d").to_string());
+    let last_n = setup().last_n_days_clamped();
+    rsx! {
+        div { class: "card folder-period",
+            h2 { "Load folder" }
+            p { class: "muted", "{folder.display()}" }
+            select {
+                class: "select",
+                value: "{period.as_str()}",
+                onchange: move |e| {
+                    setup.with_mut(|s| {
+                        s.period = crate::prefs::LoadPeriod::parse(&e.value());
+                        if s.period == crate::prefs::LoadPeriod::Date && s.load_date.is_none() {
+                            s.load_date = Some(today.format("%Y-%m-%d").to_string());
+                        }
+                    });
+                },
+                option { value: "latest_day", "Latest day" }
+                option { value: "today", "Today" }
+                option { value: "yesterday", "Yesterday" }
+                option { value: "date", "Pick a date" }
+                option { value: "last_days", "Last N days" }
+            }
+            if period == crate::prefs::LoadPeriod::Date {
+                input {
+                    class: "input",
+                    r#type: "date",
+                    value: "{date_value}",
+                    onchange: move |e| setup.with_mut(|s| s.load_date = Some(e.value())),
+                }
+            }
+            if period == crate::prefs::LoadPeriod::LastDays {
+                input {
+                    class: "input",
+                    r#type: "number",
+                    min: "1",
+                    max: "31",
+                    value: "{last_n}",
+                    onchange: move |e| {
+                        if let Ok(n) = e.value().parse::<u32>() {
+                            setup.with_mut(|s| s.last_n_days = n.clamp(1, 31));
+                        }
+                    },
+                }
+            }
+            button {
+                class: "btn btn-primary",
+                onclick: move |_| {
+                    let source = crate::prefs::LogSource {
+                        id: "folder".into(),
+                        name: "folder".into(),
+                        path: folder.display().to_string(),
+                        enabled: true,
+                    };
+                    let snapshot = setup();
+                    let preview = preview_source(&source, &snapshot, chrono::Local::now().date_naive());
+                    on_load.call((preview.files, snapshot));
+                },
+                "Load"
+            }
+            button { class: "btn", onclick: move |_| on_cancel.call(()), "Cancel" }
+        }
+    }
+}
+
+#[component]
+fn SkippedInspector(
+    samples: Vec<crate::parse::SkippedLine>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "card",
+            div { class: "section-head",
+                h2 { "Skipped / malformed lines" }
+                button { class: "btn", onclick: move |_| on_close.call(()), "Close" }
+            }
+            if samples.is_empty() {
+                p { class: "muted", "No skipped line samples were kept for this load." }
+            } else {
+                ul { class: "skipped-list",
+                    for sample in samples {
+                        li {
+                            strong { "{sample.source_file}" }
+                            pre { "{sample.text}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn apply_setup_load(
@@ -662,37 +1449,102 @@ async fn apply_setup_load(
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
     loaded_from_setup: &mut Signal<bool>,
+    folder_tail: &mut Signal<Option<(PathBuf, LogSetup)>>,
+    fetched_trace: &mut Signal<Option<String>>,
 ) {
     loading.set(true);
     status.set("Finding the latest logs in preset folders…".into());
     let setup = load_log_setup();
-    let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup))
+    let setup_for_files = setup.clone();
+    let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup_for_files))
         .await
         .unwrap_or_else(|e| crate::sources::ResolvedLoad {
             errors: vec![format!("Preset scan failed: {e}")],
             summary: "Preset scan failed.".into(),
             ..Default::default()
         });
-    if resolved.files.is_empty() {
+    let mongo_enabled = setup.mongo.enabled;
+    if resolved.files.is_empty() && !mongo_enabled {
         loading.set(false);
         status.set(resolved.summary);
         return;
     }
     loaded_from_setup.set(true);
+    folder_tail.set(None);
     status.set(format!("Loading {}…", resolved.summary));
-    apply_load(
-        resolved.files,
-        data,
-        selected_id,
-        view,
-        status,
-        loading,
-    )
-    .await;
-    if !resolved.errors.is_empty() {
-        let current = status();
-        status.set(format!("{current} {}", resolved.errors.join("; ")));
+
+    let paths = resolved.files.clone();
+    let previous = data().map(|app| IncrementalPrev {
+        entries: app.entries.clone(),
+        stamps: app.stamps.clone(),
+    });
+    let tz = load_ui_prefs().tz_offset_minutes;
+    let setup_for_mongo = setup.clone();
+    let mut result = if paths.is_empty() {
+        LoadResult::default()
+    } else {
+        tokio::task::spawn_blocking(move || load_paths_incremental(&paths, previous.as_ref()))
+            .await
+            .unwrap_or_else(|e| LoadResult {
+                errors: vec![format!("Load task failed: {e}")],
+                ..Default::default()
+            })
+    };
+
+    if mongo_enabled {
+        status.set("Reading BlackboxLogs from MongoDB…".into());
+        let mongo = tokio::task::spawn_blocking(move || load_blackbox(&setup_for_mongo, tz))
+            .await
+            .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
+                errors: vec![format!("MongoDB load task failed: {e}")],
+                ..Default::default()
+            });
+        result.entries = merge_entries(result.entries, mongo.entries);
+        result.files.extend(mongo.sources);
+        result.errors.extend(mongo.errors);
+        if !mongo.summary.is_empty() {
+            if resolved.summary.is_empty() || resolved.files.is_empty() {
+                status.set(mongo.summary.clone());
+            }
+        }
     }
+
+    result.errors.extend(resolved.errors);
+    let file_count = result.files.len();
+    let msg = if result.errors.is_empty() {
+        format!(
+            "Loaded {} event(s) from {} source(s) ({} skipped line(s)).",
+            result.entries.len(),
+            file_count,
+            result.skipped_lines
+        )
+    } else {
+        format!(
+            "Loaded {} event(s) from {} source(s); {} error(s): {}",
+            result.entries.len(),
+            file_count,
+            result.errors.len(),
+            result.errors.join("; ")
+        )
+    };
+    status.set(msg);
+    selected_id.set(None);
+    view.set(AppView::Overview);
+    fetched_trace.set(None);
+    let corr_index = Arc::new(stats::build_corr_index(&result.entries));
+    let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
+    data.set(Some(AppData {
+        entries: Arc::new(result.entries),
+        files: result.files,
+        stamps: result.stamps,
+        skipped_lines: result.skipped_lines,
+        roots: resolved.files,
+        corr_index,
+        grid_columns,
+        skipped_samples: result.skipped_samples,
+        include_mongo: mongo_enabled,
+    }));
+    loading.set(false);
 }
 
 #[component]
@@ -753,6 +1605,72 @@ fn rate_severity(pct: f64) -> (&'static str, &'static str) {
 }
 
 #[component]
+fn StatusAndCompare(
+    aggregates: Arc<Aggregates>,
+    on_filter: EventHandler<LogFilters>,
+) -> Element {
+    let status = aggregates.status.clone();
+    let cmp = aggregates.day_compare.clone();
+    rsx! {
+        div { class: "kpi-row",
+            KpiCard {
+                label: "2xx".to_string(),
+                value: status.s2xx.to_string(),
+                class_name: "info".to_string(),
+                title: "Filter Events to 2xx".to_string(),
+                on_click: move |_| {
+                    let mut f = LogFilters::default();
+                    f.status_family = "2xx".into();
+                    on_filter.call(f);
+                },
+            }
+            KpiCard {
+                label: "4xx".to_string(),
+                value: status.s4xx.to_string(),
+                class_name: "warning".to_string(),
+                title: "Filter Events to 4xx".to_string(),
+                on_click: move |_| {
+                    let mut f = LogFilters::default();
+                    f.status_family = "4xx".into();
+                    on_filter.call(f);
+                },
+            }
+            KpiCard {
+                label: "5xx".to_string(),
+                value: status.s5xx.to_string(),
+                class_name: "error".to_string(),
+                title: "Filter Events to 5xx".to_string(),
+                on_click: move |_| {
+                    let mut f = LogFilters::default();
+                    f.status_family = "5xx".into();
+                    on_filter.call(f);
+                },
+            }
+            KpiCard {
+                label: "Failed".to_string(),
+                value: status.failed.to_string(),
+                class_name: "fatal".to_string(),
+                title: "Filter Events to failed calls".to_string(),
+                on_click: move |_| {
+                    let mut f = LogFilters::default();
+                    f.status_family = "failed".into();
+                    on_filter.call(f);
+                },
+            }
+        }
+        div { class: "card compare-card",
+            h3 { class: "chart-title", "Today vs yesterday" }
+            p { class: "muted",
+                "{cmp.today_label}: {cmp.today_events} events · {cmp.today_error_rate:.1}% errors · p95 {cmp.today_p95_ms:.0} ms · {cmp.today_top_failing}"
+            }
+            p { class: "muted",
+                "{cmp.yesterday_label}: {cmp.yesterday_events} events · {cmp.yesterday_error_rate:.1}% errors · p95 {cmp.yesterday_p95_ms:.0} ms · {cmp.yesterday_top_failing}"
+            }
+        }
+    }
+}
+
+#[component]
 fn SummaryCallHeatmap(
     candles: Vec<crate::stats::LatencyCandle>,
     on_filter: EventHandler<LogFilters>,
@@ -778,7 +1696,7 @@ fn SummaryCallHeatmap(
 }
 
 #[component]
-fn Dashboard(aggregates: Aggregates, on_filter: EventHandler<LogFilters>) -> Element {
+fn Dashboard(aggregates: Arc<Aggregates>, on_filter: EventHandler<LogFilters>) -> Element {
     let l = &aggregates.levels;
     let rate = l.error_rate_pct();
     let (sev_css, sev_label) = rate_severity(rate);
@@ -882,44 +1800,25 @@ fn SeverityCard(
 
 #[component]
 fn Insights(
-    aggregates: Aggregates,
+    aggregates: Arc<Aggregates>,
     on_open: EventHandler<usize>,
     on_filter: EventHandler<LogFilters>,
 ) -> Element {
-    let has_durations = !aggregates.duration_samples.is_empty();
-    let labels: Vec<String> = aggregates
-        .duration_samples
-        .iter()
-        .map(|(n, _)| n.clone())
-        .collect();
-    let values: Vec<f64> = aggregates
-        .duration_samples
-        .iter()
-        .map(|(_, ms)| (*ms * 10.0).round() / 10.0)
-        .collect();
-    let json_values = serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
-    let json_labels = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".into());
-
     rsx! {
         div { class: "insights-grid",
             div { class: "card chart-card",
                 div { class: "chart-card-header",
                     h3 { class: "chart-title", "Execution times" }
-                    p { class: "chart-desc", "Click a bar to filter Events by that call" }
+                    p { class: "chart-desc", "Average elapsed per call · click a bar to filter Events" }
                 }
                 div { class: "chart-card-body",
-                    if has_durations {
-                        BarChart {
-                            json_values,
-                            json_labels,
-                            show_yaxis: Some(true),
-                            show_grid: Some(true),
-                            value_prefix: "".to_string(),
-                            class: "exec-chart chart-clickable".to_string(),
-                            click_kind: "search".to_string(),
-                        }
-                    } else {
+                    if aggregates.duration_samples.is_empty() {
                         div { class: "muted", "No Elapsed timings found (HTTP request logs usually include them)." }
+                    } else {
+                        MsBarList {
+                            items: aggregates.duration_samples.clone(),
+                            on_filter: move |name: String| on_filter.call(LogFilters::for_search(&name)),
+                        }
                     }
                 }
             }
@@ -952,7 +1851,7 @@ fn Insights(
             div { class: "card chart-card",
                 div { class: "chart-card-header",
                     h3 { class: "chart-title", "Slowest calls" }
-                    p { class: "chart-desc", "Click to open full analysis" }
+                    p { class: "chart-desc", "Average elapsed per call · click to open the slowest instance" }
                 }
                 div { class: "chart-card-body",
                     SlowCallList {
@@ -990,17 +1889,21 @@ fn SlowCallList(items: Vec<SlowCall>, on_open: EventHandler<usize>) -> Element {
                     let pct = (item.ms / max) * 100.0;
                     let id = item.entry_id;
                     let label = item.label.clone();
-                    let ms = format!("{:.1} ms", item.ms);
-                    let status = item
-                        .status
-                        .map(|s| format!(" · {s}"))
-                        .unwrap_or_default();
+                    let ms = format!(
+                        "{:.0} ms · p50 {:.0} · p95 {:.0} · p99 {:.0}",
+                        item.ms, item.p50_ms, item.p95_ms, item.p99_ms
+                    );
+                    let n = format!("n={}", item.count);
                     rsx! {
                         button {
-                            class: "bar-row clickable",
+                            class: "bar-row bar-row-avg clickable",
+                            title: "Open slowest {label}",
                             onclick: move |_| on_open.call(id),
-                            div { class: "bar-label", title: "{label}", "{label}{status}" }
-                            div { class: "bar-count", "{ms}" }
+                            div { class: "bar-label", title: "{label}", "{label}" }
+                            div { class: "bar-meta",
+                                span { class: "bar-count-sub", title: "{item.count} timed calls", "{n}" }
+                                span { class: "bar-count", "{ms}" }
+                            }
                             div { class: "bar-track",
                                 div { class: "bar-fill", style: "width: {pct}%;" }
                             }
@@ -1049,7 +1952,7 @@ fn MsBarList(items: Vec<NamedMs>, on_filter: EventHandler<String>) -> Element {
 }
 
 #[component]
-fn Charts(aggregates: Aggregates, on_filter: EventHandler<LogFilters>) -> Element {
+fn Charts(aggregates: Arc<Aggregates>, on_filter: EventHandler<LogFilters>) -> Element {
     rsx! {
         div { class: "charts-row",
             div { class: "card chart-card",
@@ -1239,11 +2142,23 @@ fn build_summary_export(
         }
         time_to = Some(label);
     }
+    let redact = load_ui_prefs().redact_secrets;
     let errors = indices
         .iter()
         .filter_map(|&i| entries.get(i))
         .filter(|entry| matches!(entry.level.as_str(), "Error" | "Fatal"))
-        .map(error_report)
+        .map(|entry| {
+            let mut report = error_report(entry);
+            if redact {
+                report.message = crate::redact::redact_text(&report.message);
+                report.path = crate::redact::redact_text(&report.path);
+                report.raw_json = crate::redact::redact_json_text(&report.raw_json);
+                if let Some(ex) = report.exception.as_mut() {
+                    *ex = crate::redact::redact_text(ex);
+                }
+            }
+            report
+        })
         .collect();
     SummaryExport {
         generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
@@ -1288,7 +2203,7 @@ fn error_report(entry: &LogEntry) -> ErrorReport {
             .unwrap_or("")
             .to_string(),
         exception: entry.exception.clone(),
-        raw_json: serde_json::to_string_pretty(&entry.raw).unwrap_or_else(|_| entry.raw.to_string()),
+        raw_json: entry.raw_pretty(),
     }
 }
 

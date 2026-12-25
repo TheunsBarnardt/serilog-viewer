@@ -615,7 +615,7 @@ function buildLatencyChartOptions(periods, colors, container, theme) {
   const byStart = new Map(periods.map(p => [p.start_ms, p]));
   const timeline = [];
   for (let start = periods[0].start_ms; start <= periods[periods.length - 1].start_ms; start += periodMs) {
-    timeline.push(byStart.get(start) || { start_ms: start, low: 0, close: 0, high: 0, volume: 0 });
+    timeline.push(byStart.get(start) || { start_ms: start, low: null, close: null, high: null, volume: 0 });
   }
   const slots = timeline.map(p => axisTime.format(p.start_ms));
   const plotWidth = Math.max(1, container.clientWidth - 80);
@@ -690,9 +690,9 @@ function buildLatencyChartOptions(periods, colors, container, theme) {
         if (!p.volume) {
           return `<div class="latency-tip">
             <strong>${date.format(p.start_ms)} – ${time.format(p.start_ms + periodMs)}</strong>
-            <span>Avg</span><b>0 ms</b>
-            <span>Min</span><b>0 ms</b>
-            <span>Max</span><b>0 ms</b>
+            <span>Avg</span><b>—</b>
+            <span>Min</span><b>—</b>
+            <span>Max</span><b>—</b>
             <span>Calls</span><b>0</b>
           </div>`;
         }

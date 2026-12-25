@@ -5,32 +5,42 @@ use crate::data_table::{
     DataTable, DataTableBody, DataTableCell, DataTableHead, DataTableHeader, DataTableRow,
     DataTableWrapper,
 };
+use crate::grid_view::HighlightText;
 use crate::json_view::{highlight_json, token_class, JsonTokenKind};
 use crate::model::LogEntry;
-use crate::stats::related_indices;
+use crate::redact::redact_text;
+use crate::stats::related_indices_with_index;
+use crate::watch::parse_query_params;
+use std::collections::HashMap;
 use dioxus::prelude::*;
 use std::sync::Arc;
 
 #[component]
 pub fn EventDetailPage(
     entries: Arc<Vec<LogEntry>>,
+    corr_index: Arc<HashMap<String, Vec<usize>>>,
     event_id: usize,
+    filtered_indices: Arc<Vec<usize>>,
+    search: String,
+    redact: bool,
     on_back: EventHandler<()>,
     on_open: EventHandler<usize>,
+    on_filter: EventHandler<crate::filter::LogFilters>,
+    on_export_trace: EventHandler<usize>,
 ) -> Element {
     let Some(entry) = entries.get(event_id).cloned() else {
         return rsx! {
             div { class: "card empty-hero",
                 h2 { "Event not found" }
-                button { class: "btn btn-primary", onclick: move |_| on_back.call(()), "Back to overview" }
+                button { class: "btn btn-primary", onclick: move |_| on_back.call(()), "Back to Events" }
             }
         };
     };
 
-    let related_idxs = related_indices(&entries, &entry);
+    let related_idxs = related_indices_with_index(&entries, &entry, Some(&corr_index));
     let related_count = related_idxs.len();
     let corr = entry.correlation_id().unwrap_or("—").to_string();
-    let file = entry.source_file.display().to_string();
+    let file = entry.source_label();
     let level_class = format!("badge {}", entry.level.css_class());
     let level = entry.level.as_str().to_string();
     let time = entry.timestamp_display();
@@ -62,7 +72,33 @@ pub fn EventDetailPage(
     let json_values = serde_json::to_string(&duration_values).unwrap_or_else(|_| "[]".into());
     let json_labels = serde_json::to_string(&duration_labels).unwrap_or_else(|_| "[]".into());
 
-    let tokens = highlight_json(&entry.raw);
+    let raw_pretty = if redact {
+        redact_text(&entry.raw_pretty())
+    } else {
+        entry.raw_pretty()
+    };
+    let raw_value = serde_json::from_str(&raw_pretty).unwrap_or_else(|_| entry.raw_value());
+    let tokens = highlight_json(&raw_value);
+    let exception_text = entry.exception.as_ref().map(|ex| {
+        if redact {
+            redact_text(ex)
+        } else {
+            ex.clone()
+        }
+    });
+    let query_params = parse_query_params(&entry.query_string().unwrap_or_default());
+    let filtered_pos = filtered_indices.iter().position(|&i| i == event_id);
+    let prev_id = filtered_pos.and_then(|i| i.checked_sub(1).map(|j| filtered_indices[j]));
+    let next_id = filtered_pos.and_then(|i| filtered_indices.get(i + 1).copied());
+    let first_error = related_idxs.iter().copied().find(|&i| {
+        matches!(entries[i].level.as_str(), "Error" | "Fatal")
+    });
+    let message = if redact {
+        redact_text(&entry.message)
+    } else {
+        entry.message.clone()
+    };
+    let corr_copy = corr.clone();
     let error_count = related_idxs
         .iter()
         .filter(|&&i| matches!(entries[i].level.as_str(), "Error" | "Fatal"))
@@ -71,10 +107,89 @@ pub fn EventDetailPage(
     rsx! {
         div { class: "detail-page",
             div { class: "detail-page-toolbar",
-                button { class: "btn", onclick: move |_| on_back.call(()), "← Overview" }
+                button { class: "btn", onclick: move |_| on_back.call(()), "← Events" }
+                button {
+                    class: "btn",
+                    disabled: prev_id.is_none(),
+                    onclick: move |_| {
+                        if let Some(id) = prev_id {
+                            on_open.call(id);
+                        }
+                    },
+                    "Prev"
+                }
+                button {
+                    class: "btn",
+                    disabled: next_id.is_none(),
+                    onclick: move |_| {
+                        if let Some(id) = next_id {
+                            on_open.call(id);
+                        }
+                    },
+                    "Next"
+                }
+                button {
+                    class: "btn",
+                    onclick: {
+                        let corr_copy = corr_copy.clone();
+                        move |_| copy_text(&corr_copy)
+                    },
+                    "Copy TraceId"
+                }
+                button {
+                    class: "btn",
+                    onclick: {
+                        let req = entry.request_id().unwrap_or("").to_string();
+                        move |_| copy_text(&req)
+                    },
+                    "Copy RequestId"
+                }
+                button {
+                    class: "btn",
+                    onclick: {
+                        let message = message.clone();
+                        move |_| copy_text(&message)
+                    },
+                    "Copy message"
+                }
+                if exception_text.is_some() {
+                    button {
+                        class: "btn",
+                        onclick: {
+                            let ex = exception_text.clone().unwrap_or_default();
+                            move |_| copy_text(&ex)
+                        },
+                        "Copy exception"
+                    }
+                }
+                button {
+                    class: "btn",
+                    onclick: {
+                        let raw = raw_pretty.clone();
+                        move |_| copy_text(&raw)
+                    },
+                    "Copy JSON"
+                }
+                button {
+                    class: "btn",
+                    onclick: {
+                        let corr = entry.correlation_id().unwrap_or("").to_string();
+                        move |_| {
+                            let mut filters = crate::filter::LogFilters::default();
+                            filters.correlation_id = corr.clone();
+                            on_filter.call(filters);
+                        }
+                    },
+                    "Show this request only"
+                }
+                button {
+                    class: "btn",
+                    onclick: move |_| on_export_trace.call(event_id),
+                    "Export trace"
+                }
                 div { class: "detail-page-heading",
                     span { class: "{level_class}", "{level}" }
-                    h2 { class: "detail-page-title", "{entry.message}" }
+                    h2 { class: "detail-page-title", "{message}" }
                 }
             }
 
@@ -108,17 +223,30 @@ pub fn EventDetailPage(
                         span { "{method} {path}" }
                     }
                 }
+                if !query_params.is_empty() {
+                    div { class: "meta-row",
+                        span { class: "meta-key", "Query" }
+                        span {
+                            for (k, v) in query_params {
+                                {
+                                    let shown = if redact { redact_text(&format!("{k}={v}")) } else { format!("{k}={v}") };
+                                    rsx! { code { class: "meta-code", "{shown} " } }
+                                }
+                            }
+                        }
+                    }
+                }
                 div { class: "meta-row",
                     span { class: "meta-key", "TraceId" }
                     code { class: "meta-code", "{corr}" }
                 }
                 div { class: "meta-row",
-                    span { class: "meta-key", "File" }
+                    span { class: "meta-key", "Source" }
                     span { class: "muted", "{file}" }
                 }
             }
 
-            if let Some(ex) = entry.exception.clone() {
+            if let Some(ex) = exception_text.clone() {
                 div { class: "section-head",
                     h2 { class: "section-title", "Exception" }
                     p { class: "section-sub", "Full stack — root cause for this event" }
@@ -148,6 +276,17 @@ pub fn EventDetailPage(
             }
 
             div { class: "section-head",
+                h2 { class: "section-title", "Request waterfall" }
+                p { class: "section-sub", "Chronological events for this TraceId / RequestId, with gaps between calls" }
+            }
+            TraceWaterfall {
+                entries: entries.clone(),
+                indices: related_idxs.clone(),
+                first_error,
+                on_open,
+            }
+
+            div { class: "section-head",
                 h2 { class: "section-title", "Related calls" }
                 p { class: "section-sub", "All events sharing this TraceId / RequestId · click to inspect" }
             }
@@ -166,10 +305,12 @@ pub fn EventDetailPage(
                 for token in tokens.iter() {
                     {
                         let class = token_class(token.kind);
+                        let text = token.text.clone();
+                        let needle = search.clone();
                         if token.kind == JsonTokenKind::Whitespace || class.is_empty() {
-                            rsx! { "{token.text}" }
+                            rsx! { HighlightText { text, needle } }
                         } else {
-                            rsx! { span { class: "{class}", "{token.text}" } }
+                            rsx! { span { class: "{class}", HighlightText { text, needle } } }
                         }
                     }
                 }
@@ -271,6 +412,67 @@ fn RelatedCallsTable(
             }
         }
     }
+}
+
+#[component]
+fn TraceWaterfall(
+    entries: Arc<Vec<LogEntry>>,
+    indices: Vec<usize>,
+    first_error: Option<usize>,
+    on_open: EventHandler<usize>,
+) -> Element {
+    if indices.is_empty() {
+        return rsx! { div { class: "muted", "No related events." } };
+    }
+    let start = indices
+        .iter()
+        .find_map(|&i| entries[i].timestamp.map(|ts| ts.timestamp_millis()));
+    rsx! {
+        div { class: "card waterfall",
+            for (pos, &idx) in indices.iter().enumerate() {
+                {
+                    let e = &entries[idx];
+                    let id = e.id;
+                    let time = e.timestamp_display();
+                    let label = e.http_label();
+                    let gap = if pos == 0 {
+                        "start".to_string()
+                    } else {
+                        match (entries[indices[pos - 1]].timestamp, e.timestamp) {
+                            (Some(a), Some(b)) => format!("+{} ms", b.timestamp_millis() - a.timestamp_millis()),
+                            _ => "—".into(),
+                        }
+                    };
+                    let offset = match (start, e.timestamp) {
+                        (Some(s), Some(ts)) => ts.timestamp_millis() - s,
+                        _ => 0,
+                    };
+                    let class = if first_error == Some(idx) {
+                        "waterfall-row first-error"
+                    } else {
+                        "waterfall-row"
+                    };
+                    rsx! {
+                        button {
+                            class: "{class}",
+                            onclick: move |_| on_open.call(id),
+                            span { class: "waterfall-time", "{time}" }
+                            span { class: "waterfall-gap", "{gap}" }
+                            span { class: "waterfall-offset", "+{offset} ms" }
+                            span { class: "waterfall-label", "{label}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn copy_text(text: &str) {
+    let escaped = text.replace('\\', "\\\\").replace('\'', "\\'");
+    let _ = document::eval(&format!(
+        "navigator.clipboard && navigator.clipboard.writeText('{escaped}')"
+    ));
 }
 
 fn chart_time_label(entry: &LogEntry) -> String {

@@ -156,6 +156,40 @@ fn read_string(s: &str, start: usize) -> (String, usize) {
     (s[start..i].to_string(), i)
 }
 
+/// Split `text` into (is_hit, slice) runs for a case-insensitive search needle.
+pub fn split_search_hits(text: &str, needle: &str) -> Vec<(bool, String)> {
+    let literal = needle
+        .trim()
+        .replace('*', "")
+        .replace('?', "");
+    if literal.is_empty() {
+        return vec![(false, text.to_string())];
+    }
+    let lower = text.to_ascii_lowercase();
+    let find = literal.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(&find) {
+        let idx = start + rel;
+        if idx > start {
+            out.push((false, text[start..idx].to_string()));
+        }
+        let end = idx + find.len();
+        out.push((true, text[idx..end].to_string()));
+        start = end;
+        if find.is_empty() {
+            break;
+        }
+    }
+    if start < text.len() {
+        out.push((false, text[start..].to_string()));
+    }
+    if out.is_empty() {
+        out.push((false, text.to_string()));
+    }
+    out
+}
+
 pub fn token_class(kind: JsonTokenKind) -> &'static str {
     match kind {
         JsonTokenKind::Key => "json-key",
@@ -172,6 +206,12 @@ pub fn token_class(kind: JsonTokenKind) -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn splits_search_hits() {
+        let parts = split_search_hits("TokenAuthenticate failed", "auth");
+        assert!(parts.iter().any(|(hit, slice)| *hit && slice.eq_ignore_ascii_case("Auth")));
+    }
 
     #[test]
     fn highlights_keys_and_strings() {

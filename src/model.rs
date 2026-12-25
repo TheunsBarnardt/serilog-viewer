@@ -1,7 +1,8 @@
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LogLevel {
@@ -24,6 +25,18 @@ impl LogLevel {
             "Error" => Self::Error,
             "Fatal" | "Critical" => Self::Fatal,
             other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::Verbose => 0,
+            Self::Debug => 1,
+            Self::Information => 2,
+            Self::Warning => 3,
+            Self::Error => 4,
+            Self::Fatal => 5,
+            Self::Other(_) => 6,
         }
     }
 
@@ -67,6 +80,8 @@ impl LogLevel {
 pub struct LogEntry {
     pub id: usize,
     pub timestamp: Option<DateTime<FixedOffset>>,
+    pub timestamp_label: String,
+    pub timestamp_sast_label: String,
     pub level: LogLevel,
     pub message_template: String,
     pub message: String,
@@ -75,8 +90,11 @@ pub struct LogEntry {
     /// OpenTelemetry / ASP.NET Core activity id (top-level Serilog field).
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
-    pub source_file: PathBuf,
-    pub raw: Value,
+    pub source_file: Arc<PathBuf>,
+    /// Original NDJSON line. Detail/export pretty-print this on demand.
+    pub raw_line: String,
+    /// Lowercased search haystack built at parse time.
+    pub search_blob: String,
 }
 
 impl LogEntry {
@@ -86,21 +104,154 @@ impl LogEntry {
             .and_then(|v| v.as_str())
     }
 
-    pub fn timestamp_display(&self) -> String {
-        match &self.timestamp {
-            Some(ts) => ts.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
-            None => "—".to_string(),
+    pub fn collection_name(&self) -> Option<&str> {
+        self.properties
+            .get("Collection")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.properties
+            .get("TenantId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn user_id(&self) -> Option<&str> {
+        self.properties
+            .get("UserId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn source_label(&self) -> String {
+        if let Some(collection) = self.collection_name() {
+            collection.to_string()
+        } else {
+            self.source_file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_else(|| self.source_file.to_str().unwrap_or(""))
+                .to_string()
         }
+    }
+
+    pub fn timestamp_display(&self) -> String {
+        self.timestamp_label.clone()
     }
 
     /// Timestamp without fractional seconds (Excel / SAST column style).
+    #[allow(dead_code)]
     pub fn timestamp_sast_display(&self) -> String {
-        match &self.timestamp {
-            Some(ts) => ts.format("%Y-%m-%d %H:%M:%S").to_string(),
-            None => "—".to_string(),
+        self.timestamp_sast_label.clone()
+    }
+
+    pub fn source_path(&self) -> &Path {
+        self.source_file.as_path()
+    }
+
+    pub fn raw_value(&self) -> Value {
+        serde_json::from_str(&self.raw_line).unwrap_or(Value::Null)
+    }
+
+    pub fn raw_pretty(&self) -> String {
+        match serde_json::from_str::<Value>(&self.raw_line) {
+            Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| self.raw_line.clone()),
+            Err(_) => self.raw_line.clone(),
         }
     }
 
+    pub fn fill_cached_fields(&mut self) {
+        self.timestamp_label = format_timestamp_display(self.timestamp.as_ref());
+        self.timestamp_sast_label = format_timestamp_sast(self.timestamp.as_ref());
+        self.search_blob = build_search_blob(self);
+    }
+
+    #[cfg(test)]
+    pub fn test_entry(id: usize, level: LogLevel, message: &str) -> Self {
+        let mut entry = Self {
+            id,
+            timestamp: None,
+            timestamp_label: String::new(),
+            timestamp_sast_label: String::new(),
+            level,
+            message_template: message.to_string(),
+            message: message.to_string(),
+            exception: None,
+            properties: BTreeMap::new(),
+            trace_id: None,
+            span_id: None,
+            source_file: Arc::new(PathBuf::from("t.json")),
+            raw_line: "{}".into(),
+            search_blob: String::new(),
+        };
+        entry.fill_cached_fields();
+        entry
+    }
+}
+
+pub fn format_timestamp_display(timestamp: Option<&DateTime<FixedOffset>>) -> String {
+    match timestamp {
+        Some(ts) => ts.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        None => "—".to_string(),
+    }
+}
+
+pub fn format_timestamp_sast(timestamp: Option<&DateTime<FixedOffset>>) -> String {
+    match timestamp {
+        Some(ts) => ts.format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => "—".to_string(),
+    }
+}
+
+fn build_search_blob(entry: &LogEntry) -> String {
+    let mut blob = String::with_capacity(
+        entry.message.len()
+            + entry.message_template.len()
+            + entry.exception.as_ref().map(|s| s.len()).unwrap_or(0)
+            + 64,
+    );
+    push_lower(&mut blob, &entry.message);
+    blob.push('\n');
+    push_lower(&mut blob, &entry.message_template);
+    if let Some(ex) = entry.exception.as_deref() {
+        blob.push('\n');
+        push_lower(&mut blob, ex);
+    }
+    if let Some(path) = entry.source_file.to_str() {
+        blob.push('\n');
+        push_lower(&mut blob, path);
+    }
+    for (key, value) in &entry.properties {
+        blob.push('\n');
+        push_lower(&mut blob, key);
+        blob.push('=');
+        match value {
+            Value::String(s) => push_lower(&mut blob, s),
+            other => push_lower(&mut blob, &other.to_string()),
+        }
+    }
+    if let Some(trace) = entry.trace_id.as_deref() {
+        blob.push('\n');
+        push_lower(&mut blob, trace);
+    }
+    if let Some(span) = entry.span_id.as_deref() {
+        blob.push('\n');
+        push_lower(&mut blob, span);
+    }
+    blob
+}
+
+fn push_lower(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+    }
+}
+
+impl LogEntry {
     pub fn elapsed_ms(&self) -> Option<f64> {
         prop_f64(&self.properties, "Elapsed")
             .or_else(|| prop_f64(&self.properties, "ElapsedMilliseconds"))
@@ -135,6 +286,28 @@ impl LogEntry {
 
     pub fn status_code(&self) -> Option<i64> {
         prop_i64(&self.properties, &["StatusCode"])
+    }
+
+    /// StatusCode, then Edge/Origin when the origin status is missing.
+    pub fn effective_status(&self) -> Option<i64> {
+        self.status_code()
+            .or_else(|| self.edge_status().filter(|_| self.status_code().is_none()))
+            .or_else(|| {
+                prop_i64(
+                    &self.properties,
+                    &["EdgeResponseStatus", "EdgeStatus", "Edge"],
+                )
+            })
+            .or_else(|| self.origin_status())
+    }
+
+    pub fn is_http_failure(&self) -> bool {
+        matches!(self.level.as_str(), "Error" | "Fatal")
+            || self.effective_status().is_some_and(|c| c >= 400)
+    }
+
+    pub fn bookmark_key(&self) -> String {
+        format!("{}:{}", self.source_path().display(), self.raw_line)
     }
 
     /// Cloudflare / CDN ray id when present; otherwise TraceId / RequestId.
@@ -173,8 +346,9 @@ impl LogEntry {
     pub fn edge_status(&self) -> Option<i64> {
         prop_i64(
             &self.properties,
-            &["EdgeResponseStatus", "EdgeStatus", "Edge", "StatusCode"],
+            &["EdgeResponseStatus", "EdgeStatus", "Edge"],
         )
+        .or_else(|| self.status_code())
     }
 
     /// Origin / upstream status when present (not the same as Edge).
@@ -275,6 +449,35 @@ impl LogEntry {
             }
         }
     }
+}
+
+/// Collapse numeric and GUID path segments so `/Orders/123` and `/Orders/456` share a row.
+pub fn path_template(path: &str) -> String {
+    strip_path_params(path)
+        .split('/')
+        .map(|seg| {
+            if seg.is_empty() {
+                return seg.to_string();
+            }
+            if seg.chars().all(|c| c.is_ascii_digit()) {
+                return "{id}".to_string();
+            }
+            if is_guid(seg) {
+                return "{id}".to_string();
+            }
+            seg.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_guid(seg: &str) -> bool {
+    let s = seg.trim_matches(|c| c == '{' || c == '}');
+    s.len() == 36
+        && s.as_bytes().iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// Drop `?query` and `#fragment` so tokens/ids don't split the same endpoint.

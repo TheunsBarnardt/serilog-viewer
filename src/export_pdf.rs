@@ -330,7 +330,7 @@ impl Layout {
         self.draw_count_table(&agg.top_paths, "Path", "Calls");
         self.heading("Error causes");
         self.draw_wrapped_count_table(&agg.top_errors, "Cause", "Count");
-        self.heading("Slowest calls");
+        self.heading("Slowest calls (avg)");
         self.draw_slow_calls(&agg.slowest_calls);
         self.heading("Slowest paths (avg)");
         self.draw_ms_table(&agg.slowest_paths);
@@ -351,12 +351,21 @@ impl Layout {
             self.muted_line("No Error or Fatal events in the current filter.");
             return;
         }
+        const MAX_PDF_ERRORS: usize = 40;
+        let shown = errors.len().min(MAX_PDF_ERRORS);
         self.muted_line(&format!(
-            "{} Error and Fatal event(s). Each entry includes the full message, exception, and raw JSON.",
-            format_int(errors.len())
+            "{} Error and Fatal event(s). Showing the first {} with message, exception, and raw JSON.",
+            format_int(errors.len()),
+            format_int(shown)
         ));
-        for (idx, error) in errors.iter().enumerate() {
+        for (idx, error) in errors.iter().take(MAX_PDF_ERRORS).enumerate() {
             self.draw_error(idx + 1, error);
+        }
+        if errors.len() > MAX_PDF_ERRORS {
+            self.muted_line(&format!(
+                "{} more Error/Fatal event(s) omitted. Open Errors or Events to inspect the rest.",
+                format_int(errors.len() - MAX_PDF_ERRORS)
+            ));
         }
     }
 
@@ -482,15 +491,10 @@ impl Layout {
         let max = items.iter().map(|i| i.ms).fold(1.0_f64, f64::max) as f32;
         for (idx, item) in items.iter().enumerate() {
             self.ensure_table_row("Call", "Elapsed");
-            let status = item
-                .status
-                .map(|s| format!("  {s}"))
-                .unwrap_or_default();
-            let label = format!("{}{}", item.label, status);
             self.draw_bar_row(
                 idx,
-                &label,
-                &format!("{:.1} ms", item.ms),
+                &item.label,
+                &format!("{:.0} ms  n={}", item.ms, item.count),
                 item.ms as f32 / max,
                 (0.85, 0.62, 0.05),
             );

@@ -98,6 +98,20 @@ pub fn AnalyticsPage(
                 div { class: "api-list-head",
                     span { class: "api-list-title", "API endpoints" }
                     span { class: "api-list-count", "{endpoints.len()}" }
+                    button {
+                        class: "btn",
+                        disabled: endpoints.is_empty(),
+                        onclick: {
+                            let rows = endpoints.to_vec();
+                            move |_| {
+                                let rows = rows.clone();
+                                spawn(async move {
+                                    export_analytics_table(rows).await;
+                                });
+                            }
+                        },
+                        "Export table"
+                    }
                 }
                 if endpoints.is_empty() {
                     div { class: "api-list-empty",
@@ -176,7 +190,6 @@ fn EndpointChart(
     let chart_key = key.clone();
     let (candles, stats) = compute_endpoint_candles(endpoint, range());
     let latest_avg = candles.last().map(|c| c.close).unwrap_or(stats.avg_ms);
-    let json_values = serde_json::to_string(&candles).unwrap();
     rsx! {
         div { class: "analytics-main",
             div { class: "analytics-header",
@@ -229,13 +242,28 @@ fn EndpointChart(
                     div { class: "analytics-chart-empty", "No samples in this time range." }
                 } else {
                     LatencyChart {
-                        json_values,
+                        candles,
                         endpoint: chart_key,
                         on_filter,
                     }
                 }
             }
             div { class: "analytics-stats",
+                button {
+                    class: "btn",
+                    onclick: {
+                        let key = key.clone();
+                        let stats = stats.clone();
+                        move |_| {
+                            let key = key.clone();
+                            let stats = stats.clone();
+                            spawn(async move {
+                                export_analytics_csv(key, stats).await;
+                            });
+                        }
+                    },
+                    "Export endpoint"
+                }
                 AnalyticsStat { label: "Calls", value: format!("{}", stats.call_count) }
                 AnalyticsStat {
                     label: "Avg latency",
@@ -407,6 +435,50 @@ fn Sparkline(points: Vec<f64>) -> Element {
             }
         }
     }
+}
+
+async fn export_analytics_table(rows: Vec<crate::stats::ApiEndpoint>) {
+    let dialog = rfd::AsyncFileDialog::new()
+        .add_filter("CSV", &["csv"])
+        .set_file_name("analytics-endpoints.csv");
+    let Some(handle) = dialog.save_file().await else {
+        return;
+    };
+    let mut body = String::from("endpoint,calls,avg_ms,p95_ms,error_rate_pct,min_ms,max_ms\n");
+    for row in rows {
+        let (_, stats) = compute_endpoint_candles(&row, AnalyticsRange::All);
+        body.push_str(&format!(
+            "\"{}\",{},{:.2},{:.2},{:.2},{:.2},{:.2}\n",
+            row.summary.key.replace('"', "\"\""),
+            stats.call_count,
+            stats.avg_ms,
+            stats.p95_ms,
+            stats.error_rate_pct,
+            stats.min_ms,
+            stats.max_ms
+        ));
+    }
+    let _ = std::fs::write(handle.path(), body);
+}
+
+async fn export_analytics_csv(key: String, stats: crate::stats::ApiEndpointRangeStats) {
+    let dialog = rfd::AsyncFileDialog::new()
+        .add_filter("CSV", &["csv"])
+        .set_file_name("analytics-endpoint.csv");
+    let Some(handle) = dialog.save_file().await else {
+        return;
+    };
+    let body = format!(
+        "endpoint,calls,avg_ms,p95_ms,error_rate_pct,min_ms,max_ms\n\"{}\",{},{:.2},{:.2},{:.2},{:.2},{:.2}\n",
+        key.replace('"', "\"\""),
+        stats.call_count,
+        stats.avg_ms,
+        stats.p95_ms,
+        stats.error_rate_pct,
+        stats.min_ms,
+        stats.max_ms
+    );
+    let _ = std::fs::write(handle.path(), body);
 }
 
 #[component]

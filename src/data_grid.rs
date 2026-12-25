@@ -189,6 +189,8 @@ pub fn GridCell(
     #[props(default)] style: String,
     #[props(default)] title: String,
     #[props(default)] pinned: bool,
+    #[props(default)] onclick: Option<EventHandler<MouseEvent>>,
+    #[props(default)] oncontextmenu: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let class = merge_class(
@@ -207,6 +209,16 @@ pub fn GridCell(
             class: "{class}",
             style: if style.is_empty() { None } else { Some(style) },
             title: title_attr,
+            onclick: move |evt| {
+                if let Some(handler) = onclick.as_ref() {
+                    handler.call(evt);
+                }
+            },
+            oncontextmenu: move |evt| {
+                if let Some(handler) = oncontextmenu.as_ref() {
+                    handler.call(evt);
+                }
+            },
             {children}
         }
     }

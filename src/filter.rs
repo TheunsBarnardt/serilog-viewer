@@ -1,5 +1,6 @@
 use crate::model::{LogEntry, LogLevel};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Offset, TimeZone};
+use crate::query::Query;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Offset, Timelike, TimeZone};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -44,6 +45,28 @@ pub struct LogFilters {
     pub time_to_ms: Option<i64>,
     /// Keep only HTTP calls (entries with a request path), matching the heatmap.
     pub http_calls: bool,
+    /// `2xx` / `4xx` / `5xx` / `failed`, or empty for any status.
+    pub status_family: String,
+    /// Inclusive `HH:MM` time-of-day lower bound.
+    pub tod_from: String,
+    /// Inclusive `HH:MM` time-of-day upper bound.
+    pub tod_to: String,
+    /// Restrict to one TraceId / RequestId.
+    pub correlation_id: String,
+    /// Seq-like query text.
+    pub query: String,
+    /// Cluster fingerprint drill-down.
+    pub cluster: String,
+    /// Show bookmarked events only.
+    pub bookmarked_only: bool,
+    /// Bookmark keys (`source:raw_line`) used when `bookmarked_only` is set.
+    pub bookmarks: HashSet<String>,
+    /// Minutes east of UTC used for date bounds. Default +02:00.
+    pub tz_offset_minutes: i32,
+    /// Blackbox collection name (`api_requests`, …). Empty = any.
+    pub collection: String,
+    pub tenant_id: String,
+    pub user_id: String,
 }
 
 impl Default for LogFilters {
@@ -64,6 +87,18 @@ impl Default for LogFilters {
             time_from_ms: None,
             time_to_ms: None,
             http_calls: false,
+            status_family: String::new(),
+            tod_from: String::new(),
+            tod_to: String::new(),
+            correlation_id: String::new(),
+            query: String::new(),
+            cluster: String::new(),
+            bookmarked_only: false,
+            bookmarks: HashSet::new(),
+            tz_offset_minutes: 120,
+            collection: String::new(),
+            tenant_id: String::new(),
+            user_id: String::new(),
         }
     }
 }
@@ -71,8 +106,7 @@ impl Default for LogFilters {
 impl LogFilters {
     /// True when every entry would match — skip per-row work.
     pub fn is_passthrough(&self) -> bool {
-        let all_levels = self.levels.is_empty()
-            || self.levels.len() >= LogLevel::all_known().len();
+        let all_levels = self.levels.len() >= LogLevel::all_known().len();
         all_levels
             && self.search.trim().is_empty()
             && self.source_context.trim().is_empty()
@@ -83,6 +117,16 @@ impl LogFilters {
             && self.time_from_ms.is_none()
             && self.time_to_ms.is_none()
             && !self.http_calls
+            && self.status_family.trim().is_empty()
+            && self.tod_from.trim().is_empty()
+            && self.tod_to.trim().is_empty()
+            && self.correlation_id.trim().is_empty()
+            && self.query.trim().is_empty()
+            && self.cluster.trim().is_empty()
+            && !self.bookmarked_only
+            && self.collection.trim().is_empty()
+            && self.tenant_id.trim().is_empty()
+            && self.user_id.trim().is_empty()
     }
 
     /// Drill-down from Summary: only the given level(s).
@@ -149,9 +193,9 @@ impl LogFilters {
     /// Short label for the Events “active filter” chip (None = only default levels).
     pub fn drill_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
-        let all_levels = self.levels.is_empty()
-            || self.levels.len() >= LogLevel::all_known().len();
-        if !all_levels {
+        if self.levels.is_empty() {
+            parts.push("Level: none".to_string());
+        } else if self.levels.len() < LogLevel::all_known().len() {
             let mut lv: Vec<_> = self.levels.iter().cloned().collect();
             lv.sort();
             parts.push(format!("Level: {}", lv.join(", ")));
@@ -167,6 +211,85 @@ impl LogFilters {
         }
         if !self.columns.path.trim().is_empty() {
             parts.push(format!("Path: {}", self.columns.path.trim()));
+        }
+        if !self.columns.sast.trim().is_empty() {
+            parts.push(format!("Time col: {}", self.columns.sast.trim()));
+        }
+        if !self.columns.ray_id.trim().is_empty() {
+            parts.push(format!("Ray: {}", self.columns.ray_id.trim()));
+        }
+        if !self.columns.source_ip.trim().is_empty() {
+            parts.push(format!("IP: {}", self.columns.source_ip.trim()));
+        }
+        if !self.columns.edge.trim().is_empty() {
+            parts.push(format!("Edge: {}", self.columns.edge.trim()));
+        }
+        if !self.columns.origin.trim().is_empty() {
+            parts.push(format!("Origin: {}", self.columns.origin.trim()));
+        }
+        if !self.columns.query.trim().is_empty() {
+            parts.push(format!("Query col: {}", self.columns.query.trim()));
+        }
+        if !self.date_from.trim().is_empty() || !self.date_to.trim().is_empty() {
+            parts.push(format!(
+                "Date: {} → {}",
+                if self.date_from.trim().is_empty() {
+                    "…"
+                } else {
+                    self.date_from.trim()
+                },
+                if self.date_to.trim().is_empty() {
+                    "…"
+                } else {
+                    self.date_to.trim()
+                }
+            ));
+        }
+        if !self.property_key.trim().is_empty() {
+            parts.push(format!(
+                "Property: {}={}",
+                self.property_key.trim(),
+                self.property_value.trim()
+            ));
+        }
+        if !self.status_family.trim().is_empty() {
+            parts.push(format!("Status: {}", self.status_family.trim()));
+        }
+        if !self.tod_from.trim().is_empty() || !self.tod_to.trim().is_empty() {
+            parts.push(format!(
+                "Time: {}–{}",
+                if self.tod_from.trim().is_empty() {
+                    "…"
+                } else {
+                    self.tod_from.trim()
+                },
+                if self.tod_to.trim().is_empty() {
+                    "…"
+                } else {
+                    self.tod_to.trim()
+                }
+            ));
+        }
+        if !self.correlation_id.trim().is_empty() {
+            parts.push(format!("Trace: {}", self.correlation_id.trim()));
+        }
+        if !self.query.trim().is_empty() {
+            parts.push(format!("Query: {}", self.query.trim()));
+        }
+        if !self.cluster.trim().is_empty() {
+            parts.push(format!("Cluster: {}", self.cluster.trim()));
+        }
+        if self.bookmarked_only {
+            parts.push("Bookmarks".to_string());
+        }
+        if !self.collection.trim().is_empty() {
+            parts.push(format!("Collection: {}", self.collection.trim()));
+        }
+        if !self.tenant_id.trim().is_empty() {
+            parts.push(format!("TenantId: {}", self.tenant_id.trim()));
+        }
+        if !self.user_id.trim().is_empty() {
+            parts.push(format!("UserId: {}", self.user_id.trim()));
         }
         if self.http_calls && self.columns.path.trim().is_empty() {
             parts.push("HTTP calls".to_string());
@@ -207,13 +330,24 @@ struct PreparedFilters<'a> {
     col_edge: Option<SearchPattern>,
     col_origin: Option<SearchPattern>,
     col_query: Option<SearchPattern>,
+    status_family: Option<String>,
+    tod_from: Option<(u32, u32)>,
+    tod_to: Option<(u32, u32)>,
+    correlation_id: Option<String>,
+    query: Option<Query>,
+    query_invalid: bool,
+    cluster: Option<String>,
+    bookmarked_only: bool,
+    bookmarks: &'a HashSet<String>,
+    tz_offset_minutes: i32,
+    collection: Option<String>,
+    tenant_id: Option<String>,
+    user_id: Option<String>,
 }
 
 impl<'a> PreparedFilters<'a> {
     fn from(filters: &'a LogFilters) -> Self {
-        let levels = if filters.levels.is_empty()
-            || filters.levels.len() >= LogLevel::all_known().len()
-        {
+        let levels = if filters.levels.len() >= LogLevel::all_known().len() {
             None
         } else {
             Some(&filters.levels)
@@ -246,8 +380,8 @@ impl<'a> PreparedFilters<'a> {
             levels,
             search,
             source_context,
-            date_from: parse_day_bound(&filters.date_from, false),
-            date_to: parse_day_bound(&filters.date_to, true),
+            date_from: parse_day_bound(&filters.date_from, false, filters.tz_offset_minutes),
+            date_to: parse_day_bound(&filters.date_to, true, filters.tz_offset_minutes),
             property_key,
             property_value,
             time_from_ms: filters.time_from_ms,
@@ -261,12 +395,55 @@ impl<'a> PreparedFilters<'a> {
             col_edge: SearchPattern::parse(&cols.edge),
             col_origin: SearchPattern::parse(&cols.origin),
             col_query: SearchPattern::parse(&cols.query),
+            status_family: {
+                let s = filters.status_family.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_ascii_lowercase())
+                }
+            },
+            tod_from: parse_tod(&filters.tod_from),
+            tod_to: parse_tod(&filters.tod_to),
+            correlation_id: {
+                let s = filters.correlation_id.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            },
+            query: match Query::parse(&filters.query) {
+                Ok(q) if !q.is_empty() => Some(q),
+                _ => None,
+            },
+            query_invalid: {
+                let q = filters.query.trim();
+                !q.is_empty() && Query::parse(q).is_err()
+            },
+            cluster: {
+                let s = filters.cluster.trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            },
+            bookmarked_only: filters.bookmarked_only,
+            bookmarks: &filters.bookmarks,
+            tz_offset_minutes: filters.tz_offset_minutes,
+            collection: nonempty_lower(&filters.collection),
+            tenant_id: nonempty_lower(&filters.tenant_id),
+            user_id: nonempty_lower(&filters.user_id),
         }
     }
 
     fn matches(&self, entry: &LogEntry) -> bool {
+        if self.query_invalid {
+            return false;
+        }
         if let Some(levels) = self.levels {
-            if !levels.contains(entry.level.as_str()) {
+            if levels.is_empty() || !levels.contains(entry.level.as_str()) {
                 return false;
             }
         }
@@ -344,54 +521,116 @@ impl<'a> PreparedFilters<'a> {
             }
         }
 
-        if !matches_column(self.col_sast.as_ref(), &entry.timestamp_sast_display()) {
+        if let Some(pattern) = self.col_sast.as_ref() {
+            if !pattern.is_match(&entry.timestamp_sast_label) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_ray_id.as_ref() {
+            if !pattern.is_match(display_or_dash(entry.ray_id())) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_source_ip.as_ref() {
+            if !pattern.is_match(display_or_dash(entry.source_ip())) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_method.as_ref() {
+            if !pattern.is_match(display_or_dash(entry.request_method())) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_path.as_ref() {
+            if !pattern.is_match(display_or_dash(entry.request_path_base())) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_edge.as_ref() {
+            if !pattern.is_match(&status_display(entry.edge_status(), true)) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_origin.as_ref() {
+            if !pattern.is_match(&status_display(entry.origin_status(), false)) {
+                return false;
+            }
+        }
+        if let Some(pattern) = self.col_query.as_ref() {
+            if !pattern.is_match(entry.query_string().as_deref().unwrap_or("")) {
+                return false;
+            }
+        }
+
+        if let Some(family) = self.status_family.as_deref() {
+            if !status_family_matches(entry, family) {
+                return false;
+            }
+        }
+
+        if self.tod_from.is_some() || self.tod_to.is_some() {
+            let Some(ts) = entry.timestamp else {
+                return false;
+            };
+            let local = ts.with_timezone(
+                &FixedOffset::east_opt(self.tz_offset_minutes * 60)
+                    .unwrap_or(FixedOffset::east_opt(0).unwrap()),
+            );
+            let minutes = local.hour() * 60 + local.minute();
+            if let Some((h, m)) = self.tod_from {
+                if minutes < h * 60 + m {
+                    return false;
+                }
+            }
+            if let Some((h, m)) = self.tod_to {
+                if minutes > h * 60 + m {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(corr) = self.correlation_id.as_deref() {
+            if entry.correlation_id() != Some(corr) {
+                return false;
+            }
+        }
+
+        if let Some(query) = self.query.as_ref() {
+            if !query.matches(entry) {
+                return false;
+            }
+        }
+
+        if let Some(cluster) = self.cluster.as_deref() {
+            if crate::clusters::cluster_fingerprint(entry) != cluster {
+                return false;
+            }
+        }
+
+        if self.bookmarked_only && !self.bookmarks.contains(&entry.bookmark_key()) {
             return false;
         }
-        if !matches_column(self.col_ray_id.as_ref(), display_or_dash(entry.ray_id())) {
-            return false;
+
+        if let Some(want) = self.collection.as_deref() {
+            let got = entry.collection_name().unwrap_or("").to_ascii_lowercase();
+            if got != want {
+                return false;
+            }
         }
-        if !matches_column(self.col_source_ip.as_ref(), display_or_dash(entry.source_ip())) {
-            return false;
+        if let Some(want) = self.tenant_id.as_deref() {
+            let got = entry.tenant_id().unwrap_or("").to_ascii_lowercase();
+            if got != want {
+                return false;
+            }
         }
-        if !matches_column(
-            self.col_method.as_ref(),
-            display_or_dash(entry.request_method()),
-        ) {
-            return false;
-        }
-        if !matches_column(
-            self.col_path.as_ref(),
-            display_or_dash(entry.request_path_base()),
-        ) {
-            return false;
-        }
-        if !matches_column(
-            self.col_edge.as_ref(),
-            &status_display(entry.edge_status(), true),
-        ) {
-            return false;
-        }
-        if !matches_column(
-            self.col_origin.as_ref(),
-            &status_display(entry.origin_status(), false),
-        ) {
-            return false;
-        }
-        if !matches_column(
-            self.col_query.as_ref(),
-            entry.query_string().as_deref().unwrap_or(""),
-        ) {
-            return false;
+        if let Some(want) = self.user_id.as_deref() {
+            let got = entry.user_id().unwrap_or("").to_ascii_lowercase();
+            if got != want {
+                return false;
+            }
         }
 
         true
-    }
-}
-
-fn matches_column(pattern: Option<&SearchPattern>, value: &str) -> bool {
-    match pattern {
-        None => true,
-        Some(p) => p.is_match(value),
     }
 }
 
@@ -407,11 +646,27 @@ fn status_display(code: Option<i64>, dash_when_missing: bool) -> String {
     }
 }
 
+/// Parsed column/UI text filter. Empty patterns match everything.
+#[derive(Debug, Clone)]
+pub struct TextPattern(Option<SearchPattern>);
+
+impl TextPattern {
+    pub fn parse(pattern: &str) -> Self {
+        Self(SearchPattern::parse(pattern))
+    }
+
+    pub fn is_match(&self, haystack: &str) -> bool {
+        match &self.0 {
+            Some(pattern) => pattern.is_match(haystack),
+            None => true,
+        }
+    }
+}
+
 /// Public helper for column / UI text filters (`*` / `?` wildcards, or plain contains).
+#[allow(dead_code)]
 pub fn matches_text(pattern: &str, haystack: &str) -> bool {
-    SearchPattern::parse(pattern)
-        .map(|p| p.is_match(haystack))
-        .unwrap_or(true)
+    TextPattern::parse(pattern).is_match(haystack)
 }
 
 const HTTP_METHODS: &[&str] = &[
@@ -440,14 +695,7 @@ fn matches_message_or_detail(entry: &LogEntry, pattern: &SearchPattern) -> bool 
             return true;
         }
     }
-    if let Some(path) = entry.source_file.to_str() {
-        if pattern.is_match(path) {
-            return true;
-        }
-    }
-    // Detail: full NDJSON event (properties, rendered fields, etc.)
-    let detail = entry.raw.to_string();
-    pattern.is_match(&detail)
+    pattern.is_match_lowered(&entry.search_blob)
 }
 
 /// Lowercased search pattern. Supports `*` (any run) and `?` (one char).
@@ -485,12 +733,86 @@ impl SearchPattern {
         if self.pattern.is_empty() {
             return true;
         }
-        let hay = haystack.to_lowercase();
-        if self.has_wildcards {
-            glob_match(&hay, &self.pattern)
-        } else {
-            hay.contains(&self.pattern)
+        if haystack.is_ascii() && self.pattern.is_ascii() {
+            return self.is_match_ascii(haystack);
         }
+        let hay = haystack.to_lowercase();
+        self.is_match_lowered(&hay)
+    }
+
+    fn is_match_lowered(&self, hay_lower: &str) -> bool {
+        if self.pattern.is_empty() {
+            return true;
+        }
+        if self.has_wildcards {
+            glob_match(hay_lower, &self.pattern)
+        } else {
+            hay_lower.contains(&self.pattern)
+        }
+    }
+
+    fn is_match_ascii(&self, haystack: &str) -> bool {
+        if self.has_wildcards {
+            glob_match_ascii_ignore_case(haystack, &self.pattern)
+        } else {
+            contains_ascii_ignore_case(haystack, &self.pattern)
+        }
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle.iter())
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+    })
+}
+
+fn glob_match_ascii_ignore_case(text: &str, pattern: &str) -> bool {
+    let text: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let pattern = pattern.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn nonempty_lower(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
     }
 }
 
@@ -498,6 +820,9 @@ impl SearchPattern {
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        return contains_ascii_ignore_case(haystack, needle_lower);
     }
     haystack.to_lowercase().contains(needle_lower)
 }
@@ -545,7 +870,7 @@ fn period_label(from_ms: Option<i64>, to_ms: Option<i64>) -> Option<String> {
     ))
 }
 
-fn parse_day_bound(s: &str, end_of_day: bool) -> Option<DateTime<FixedOffset>> {
+fn parse_day_bound(s: &str, end_of_day: bool, offset_minutes: i32) -> Option<DateTime<FixedOffset>> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -557,10 +882,31 @@ fn parse_day_bound(s: &str, end_of_day: bool) -> Option<DateTime<FixedOffset>> {
         NaiveTime::from_hms_opt(0, 0, 0).unwrap()
     };
     let naive = date.and_time(time);
-    // Assume +02:00 to match sample logs; still comparable if offsets differ via absolute instant.
-    FixedOffset::east_opt(2 * 3600)?
+    FixedOffset::east_opt(offset_minutes * 60)?
         .from_local_datetime(&naive)
         .single()
+}
+
+fn parse_tod(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let time = NaiveTime::parse_from_str(s, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M:%S"))
+        .ok()?;
+    Some((time.hour(), time.minute()))
+}
+
+fn status_family_matches(entry: &LogEntry, family: &str) -> bool {
+    let status = entry.effective_status();
+    match family {
+        "2xx" => status.is_some_and(|c| (200..300).contains(&c)),
+        "4xx" => status.is_some_and(|c| (400..500).contains(&c)),
+        "5xx" => status.is_some_and(|c| (500..600).contains(&c)),
+        "failed" => entry.is_http_failure(),
+        _ => true,
+    }
 }
 
 /// Returns indices into `entries` that match `filters` (no entry clones).
@@ -569,11 +915,20 @@ pub fn filter_indices(entries: &[LogEntry], filters: &LogFilters) -> Vec<usize> 
         return (0..entries.len()).collect();
     }
     let prepared = PreparedFilters::from(filters);
-    entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| prepared.matches(e).then_some(i))
-        .collect()
+    if entries.len() >= 2_000 {
+        use rayon::prelude::*;
+        entries
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, e)| prepared.matches(e).then_some(i))
+            .collect()
+    } else {
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| prepared.matches(e).then_some(i))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -581,23 +936,30 @@ mod tests {
     use super::*;
     use crate::model::LogLevel;
     use serde_json::json;
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     fn entry(id: usize, level: LogLevel, message: &str) -> LogEntry {
-        LogEntry {
-            id,
-            timestamp: None,
-            level,
-            message_template: message.to_string(),
-            message: message.to_string(),
-            exception: None,
-            properties: BTreeMap::new(),
-            trace_id: None,
-            span_id: None,
-            source_file: PathBuf::from("t.json"),
-            raw: json!({}),
-        }
+        LogEntry::test_entry(id, level, message)
+    }
+
+    #[test]
+    fn invalid_query_matches_nothing() {
+        let entries = vec![entry(0, LogLevel::Error, "boom")];
+        let mut filters = LogFilters::default();
+        filters.query = "Level Error".into();
+        assert!(!filters.is_passthrough());
+        assert!(filter_indices(&entries, &filters).is_empty());
+    }
+
+    #[test]
+    fn empty_levels_match_nothing() {
+        let entries = vec![
+            entry(0, LogLevel::Information, "a"),
+            entry(1, LogLevel::Error, "b"),
+        ];
+        let mut filters = LogFilters::default();
+        filters.levels.clear();
+        assert!(!filters.is_passthrough());
+        assert!(filter_indices(&entries, &filters).is_empty());
     }
 
     #[test]
@@ -638,13 +1000,20 @@ mod tests {
     #[test]
     fn wildcard_search_in_detail_raw_json() {
         let mut e = entry(0, LogLevel::Information, "HTTP POST responded 200");
-        e.raw = json!({
+        e.properties.insert(
+            "RequestPath".into(),
+            json!("/WealthApi/Auth/ChangePassword"),
+        );
+        e.properties.insert("Action".into(), json!("password-change"));
+        e.raw_line = json!({
             "MessageTemplate": "HTTP {RequestMethod} {RequestPath} responded {StatusCode}",
             "Properties": {
                 "RequestPath": "/WealthApi/Auth/ChangePassword",
                 "Action": "password-change"
             }
-        });
+        })
+        .to_string();
+        e.fill_cached_fields();
         let entries = vec![e, entry(1, LogLevel::Information, "unrelated")];
         let mut filters = LogFilters::default();
         filters.search = "*ChangePassword*".into();
@@ -667,9 +1036,15 @@ mod tests {
     #[test]
     fn leading_star_matches_contains_in_detail() {
         let mut e = entry(0, LogLevel::Information, "HTTP POST responded 200");
-        e.raw = json!({
+        e.properties
+            .insert("Code".into(), json!("UsernameExist"));
+        e.properties
+            .insert("Message".into(), json!("already taken"));
+        e.raw_line = json!({
             "Properties": { "Code": "UsernameExist", "Message": "already taken" }
-        });
+        })
+        .to_string();
+        e.fill_cached_fields();
         let entries = vec![e];
         let mut filters = LogFilters::default();
         // Same shape users type — without trailing * — must still hit mid-JSON text.
@@ -729,6 +1104,7 @@ mod tests {
         e.timestamp = DateTime::parse_from_rfc3339(timestamp).ok();
         e.properties.insert("RequestMethod".into(), json!(method));
         e.properties.insert("RequestPath".into(), json!(path));
+        e.fill_cached_fields();
         e
     }
 
@@ -744,6 +1120,7 @@ mod tests {
             {
                 let mut plain = entry(3, LogLevel::Information, "no path");
                 plain.timestamp = DateTime::parse_from_rfc3339("2026-12-15T12:05:00+02:00").ok();
+                plain.fill_cached_fields();
                 plain
             },
         ];

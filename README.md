@@ -18,10 +18,14 @@ cargo run --features desktop
 ## Use
 
 1. **Setup** — save each log folder once. The viewer loads the latest day (including rolled `_001` files) from every enabled path. Choose Today, Yesterday, a date, or the last N days. Auto-load on startup is optional.
-2. **Load presets** — reload those folders without picking files again. **Reload** re-scans the preset folders when the last load came from Setup.
-3. **Open files** — pick one or more `.json` Serilog NDJSON files (any filename).
-4. **Open folder** — load every `*.json` in a directory.
-5. Filter by level, search text, SourceContext, log Timestamp date range, and property key/value.
-6. Select a row to see the rendered message, exception, and pretty JSON with VS Code Dark+ colors.
+2. **Blackbox MongoDB** — in Setup, enable the read-only MongoDB source. Default URI `mongodb://localhost:27017`, database `BlackboxLogs`. The viewer queries `api_requests`, `api_exceptions`, `database_operations`, `security_events`, and `performance_metrics` for the selected period. Use **Test connection** before loading. Prefer a read-only MongoDB user. The connection string stays in local prefs (`%LOCALAPPDATA%\serilog-viewer\ui-prefs.json`), not in the repo.
+3. **Load presets** — reload folders and BlackboxLogs without picking files again. **Reload** re-scans the preset sources when the last load came from Setup.
+4. **Open files** — pick one or more `.json` / `.jsonl` Serilog files (any filename).
+5. **Open folder** — choose Today, Yesterday, a date, latest day, or last N days. Nested folders are scanned.
+6. Filter by level, search text, SourceContext, date range, time of day, property key/value, TenantId, UserId, Blackbox collection, status family, query bar, and saved views. `/` focuses search.
+7. Select a row to see the rendered message, exception, pretty JSON, and the RequestId/TraceId waterfall. For MongoDB loads, opening Event analysis also queries BlackboxLogs by TraceId so related request, security, database, and exception documents can be reconstructed. `j`/`k` move, Enter opens, `t` opens the trace, `b` bookmarks.
+8. Use **Errors** for exception clusters, **Analytics** for endpoint latency, and live tail to follow today’s files and rolls. Tail keeps already loaded Blackbox events; use **Reload** to pick up new MongoDB documents.
 
 Sample logs (optional): `C:\Logs\wealth-online`.
+
+The viewer never writes to MongoDB, never creates indexes, and does not treat other local databases such as `CentralLogs` as Blackbox.

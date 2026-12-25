@@ -1,6 +1,6 @@
 //! Configurable flagged API call Watch screens (additive — does not alter other views).
 
-use crate::filter::matches_text;
+use crate::filter::TextPattern;
 use crate::json_view::{highlight_json, token_class, JsonTokenKind};
 use crate::model::LogEntry;
 use crate::prefs::{
@@ -42,7 +42,7 @@ pub fn rule_matches(rule: &WatchRule, entry: &LogEntry) -> bool {
         let Some(path) = entry.request_path_base() else {
             return false;
         };
-        if !matches_text(path_pat, path) {
+        if !TextPattern::parse(path_pat).is_match(path) {
             return false;
         }
     }
@@ -63,14 +63,19 @@ pub fn compute_watch_matches(
     entries: &[LogEntry],
     rules: &[WatchRule],
 ) -> Vec<WatchRuleSummary> {
+    let http_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.request_path_base().is_some() || e.status_code().is_some())
+        .map(|(i, _)| i)
+        .collect();
     rules
         .iter()
         .map(|rule| {
-            let indices: Vec<usize> = entries
+            let indices: Vec<usize> = http_indices
                 .iter()
-                .enumerate()
-                .filter(|(_, e)| rule_matches(rule, e))
-                .map(|(i, _)| i)
+                .copied()
+                .filter(|&i| rule_matches(rule, &entries[i]))
                 .collect();
             summarize_rule(rule.clone(), entries, indices)
         })
@@ -201,7 +206,7 @@ fn from_hex(b: u8) -> Option<u8> {
 }
 
 /// Parse `?a=1&b=x%27` into decoded `(name, value)` pairs (order preserved).
-fn parse_query_params(query: &str) -> Vec<(String, String)> {
+pub fn parse_query_params(query: &str) -> Vec<(String, String)> {
     let q = query.trim().trim_start_matches('?');
     if q.is_empty() {
         return Vec::new();
@@ -228,10 +233,24 @@ pub fn WatchPage(entries: Arc<Vec<LogEntry>>) -> Element {
     let mut editing = use_signal(|| None::<WatchRule>);
     let mut is_new = use_signal(|| false);
 
-    let entries_for_summary = entries.clone();
-    let summaries = use_memo(move || {
-        let r = rules();
-        compute_watch_matches(&entries_for_summary, &r)
+    let mut summaries = use_signal(Vec::<WatchRuleSummary>::new);
+    let mut watch_gen = use_signal(|| 0u64);
+    let entries_for_watch = entries.clone();
+    use_effect(move || {
+        let entries_for_summary = entries_for_watch.clone();
+        let rules_now = rules();
+        let gen = watch_gen.peek().wrapping_add(1);
+        watch_gen.set(gen);
+        spawn(async move {
+            let computed = tokio::task::spawn_blocking(move || {
+                compute_watch_matches(&entries_for_summary, &rules_now)
+            })
+            .await
+            .unwrap_or_default();
+            if *watch_gen.peek() == gen {
+                summaries.set(computed);
+            }
+        });
     });
 
     let selected_summary = use_memo(move || {
@@ -745,7 +764,7 @@ fn WatchCallDetail(
     on_back: EventHandler<()>,
     on_navigate: EventHandler<usize>,
 ) -> Element {
-    let Some(entry) = entries.iter().find(|e| e.id == event_id).cloned() else {
+    let Some(entry) = entries.get(event_id).cloned() else {
         return rsx! {
             div { class: "watch-empty",
                 h2 { "Call not found" }
@@ -793,7 +812,7 @@ fn WatchCallDetail(
     let params = parse_query_params(&query_raw);
     let file = entry.source_file.display().to_string();
     let corr = entry.correlation_id().unwrap_or("—").to_string();
-    let tokens = highlight_json(&entry.raw);
+    let tokens = highlight_json(&entry.raw_value());
     let message = entry.message.clone();
     let has_params = !params.is_empty();
 

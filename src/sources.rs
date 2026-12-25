@@ -98,7 +98,7 @@ pub fn preview_source(source: &LogSource, setup: &LogSetup, today: NaiveDate) ->
             source_id: source.id.clone(),
             files: Vec::new(),
             day_label: "—".into(),
-            error: Some("No .json files in this folder.".into()),
+            error: Some("No .json or .jsonl files in this folder.".into()),
         };
     }
 

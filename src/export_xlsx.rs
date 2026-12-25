@@ -63,7 +63,10 @@ pub fn write_events_xlsx(
         };
         let excel_row = (row_idx + 1) as u32;
         for (col, column) in columns.iter().enumerate() {
-            let value = column.cell_value(entry);
+            let mut value = column.cell_value(entry);
+            if crate::prefs::load_ui_prefs().redact_secrets {
+                value = crate::redact::redact_text(&value);
+            }
             let excel_col = col as u16;
             if is_numeric_column(column) {
                 if let Ok(n) = value.trim().parse::<f64>() {

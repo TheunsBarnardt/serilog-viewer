@@ -1,4 +1,4 @@
-use crate::model::LogEntry;
+use crate::model::{path_template, LogEntry};
 use chrono::{FixedOffset, TimeZone, Timelike};
 use std::collections::{BTreeMap, HashMap};
 
@@ -39,11 +39,42 @@ pub struct NamedMs {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlowCall {
+    /// Slowest individual event in this averaged call group.
     pub entry_id: usize,
     pub label: String,
+    /// Average elapsed ms for this call.
     pub ms: f64,
     pub status: Option<i64>,
     pub level: String,
+    pub count: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatusCounts {
+    pub s2xx: usize,
+    pub s4xx: usize,
+    pub s5xx: usize,
+    pub other: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DayCompare {
+    pub today_label: String,
+    pub yesterday_label: String,
+    pub today_events: usize,
+    pub yesterday_events: usize,
+    pub today_errors: usize,
+    pub yesterday_errors: usize,
+    pub today_error_rate: f64,
+    pub yesterday_error_rate: f64,
+    pub today_p95_ms: f64,
+    pub yesterday_p95_ms: f64,
+    pub today_top_failing: String,
+    pub yesterday_top_failing: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,14 +104,16 @@ pub struct Aggregates {
     pub top_paths: Vec<NamedCount>,
     /// Average elapsed ms by path (paths with timing).
     pub slowest_paths: Vec<NamedMs>,
-    /// Individual slowest timed events.
+    /// Slowest calls averaged by method + path.
     pub slowest_calls: Vec<SlowCall>,
     /// Most common exception types / error templates.
     pub top_errors: Vec<NamedCount>,
-    /// Timed HTTP events for the execution-time chart (label, ms), newest-ish sample.
-    pub duration_samples: Vec<(String, f64)>,
+    /// Average elapsed ms by call for the execution-time list.
+    pub duration_samples: Vec<NamedMs>,
     /// All HTTP calls bucketed into quarter hours for the Summary heatmap.
     pub call_candles: Vec<LatencyCandle>,
+    pub status: StatusCounts,
+    pub day_compare: DayCompare,
 }
 
 pub fn compute(entries: &[&LogEntry]) -> Aggregates {
@@ -94,8 +127,16 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
     let mut path_elapsed: HashMap<&str, (f64, usize)> = HashMap::new();
     let mut error_keys: HashMap<String, usize> = HashMap::new();
     let mut hours: HashMap<String, (usize, usize, usize, usize, usize)> = HashMap::new();
-    let mut timed: Vec<SlowCall> = Vec::new();
+    let mut call_elapsed: HashMap<String, CallElapsed> = HashMap::new();
     let mut call_periods: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+    let mut status = StatusCounts::default();
+    let mut dates = std::collections::BTreeSet::new();
+    for entry in entries {
+        if let Some(ts) = entry.timestamp {
+            dates.insert(ts.date_naive());
+        }
+    }
+    let multi_day = dates.len() > 1;
 
     for entry in entries {
         match entry.level.as_str() {
@@ -126,12 +167,22 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
                 let start_ms = period_start_ms(ts.timestamp_millis());
                 let slot = call_periods.entry(start_ms).or_default();
                 slot.0 += 1;
-                let failed = matches!(entry.level.as_str(), "Error" | "Fatal")
-                    || entry.status_code().is_some_and(|c| c >= 400);
-                if failed {
+                if entry.is_http_failure() {
                     slot.1 += 1;
                 }
             }
+        }
+
+        if let Some(code) = entry.effective_status() {
+            match code {
+                200..=299 => status.s2xx += 1,
+                400..=499 => status.s4xx += 1,
+                500..=599 => status.s5xx += 1,
+                _ => status.other += 1,
+            }
+        }
+        if entry.is_http_failure() {
+            status.failed += 1;
         }
 
         if matches!(entry.level.as_str(), "Error" | "Fatal") {
@@ -139,17 +190,23 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
         }
 
         if let Some(ms) = entry.elapsed_ms() {
-            timed.push(SlowCall {
-                entry_id: entry.id,
-                label: entry.http_label(),
-                ms,
-                status: entry.status_code(),
-                level: entry.level.as_str().to_string(),
-            });
+            let slot = call_elapsed.entry(entry.http_label()).or_default();
+            slot.sum += ms;
+            slot.count += 1;
+            slot.samples.push(ms);
+            if ms >= slot.slowest_ms {
+                slot.slowest_ms = ms;
+                slot.slowest_id = entry.id;
+                slot.level = entry.level.as_str().to_string();
+            }
         }
 
         if let Some(ts) = &entry.timestamp {
-            let label = ts.format("%H:00").to_string();
+            let label = if multi_day {
+                ts.format("%m-%d %H:00").to_string()
+            } else {
+                ts.format("%H:00").to_string()
+            };
             let slot = hours.entry(label).or_insert((0, 0, 0, 0, 0));
             match entry.level.as_str() {
                 "Information" => slot.0 += 1,
@@ -161,18 +218,46 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
         }
     }
 
-    timed.sort_by(|a, b| {
+    let mut averaged_calls: Vec<SlowCall> = call_elapsed
+        .into_iter()
+        .map(|(label, mut slot)| {
+            let p50 = percentile_of(&mut slot.samples, 0.50);
+            let p95 = percentile_of(&mut slot.samples, 0.95);
+            let p99 = percentile_of(&mut slot.samples, 0.99);
+            SlowCall {
+                entry_id: slot.slowest_id,
+                label,
+                ms: if slot.count > 0 {
+                    slot.sum / slot.count as f64
+                } else {
+                    0.0
+                },
+                status: None,
+                level: slot.level,
+                count: slot.count,
+                p50_ms: p50,
+                p95_ms: p95,
+                p99_ms: p99,
+            }
+        })
+        .collect();
+    averaged_calls.sort_by(|a, b| {
         b.ms
             .partial_cmp(&a.ms)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.label.cmp(&b.label))
     });
-    let slowest_calls: Vec<_> = timed.iter().take(12).cloned().collect();
+    let slowest_calls: Vec<_> = averaged_calls.iter().take(12).cloned().collect();
 
-    // Sample for overview execution chart: top 20 by duration (readable bars).
-    let duration_samples: Vec<(String, f64)> = timed
+    // Overview execution times: top 20 calls by average duration.
+    let duration_samples: Vec<NamedMs> = averaged_calls
         .iter()
         .take(20)
-        .map(|c| (truncate(&c.label, 42), c.ms))
+        .map(|c| NamedMs {
+            name: c.label.clone(),
+            ms: c.ms,
+            count: c.count,
+        })
         .collect();
 
     let mut slowest_paths: Vec<NamedMs> = path_elapsed
@@ -217,6 +302,8 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
         slowest_calls,
         top_errors: top_n_owned(error_keys, 10),
         duration_samples,
+        status,
+        day_compare: compare_days(entries),
         call_candles: call_periods
             .into_iter()
             .map(|(start_ms, (volume, errors))| LatencyCandle {
@@ -232,29 +319,143 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
     }
 }
 
+pub fn build_corr_index(entries: &[LogEntry]) -> HashMap<String, Vec<usize>> {
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if let Some(corr) = entry.correlation_id() {
+            index.entry(corr.to_string()).or_default().push(i);
+        }
+    }
+    index
+}
+
 /// Events sharing the same TraceId / RequestId (no RequestPath filter).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn related_indices(entries: &[LogEntry], focus: &LogEntry) -> Vec<usize> {
+    related_indices_with_index(entries, focus, None)
+}
+
+pub fn related_indices_with_index(
+    entries: &[LogEntry],
+    focus: &LogEntry,
+    index: Option<&HashMap<String, Vec<usize>>>,
+) -> Vec<usize> {
     let focus_idx = focus.id.min(entries.len().saturating_sub(1));
     let mut idxs: Vec<usize> = if let Some(corr) = focus.correlation_id() {
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.correlation_id() == Some(corr))
-            .map(|(i, _)| i)
-            .collect()
+        if let Some(index) = index {
+            index.get(corr).cloned().unwrap_or_default()
+        } else {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.correlation_id() == Some(corr))
+                .map(|(i, _)| i)
+                .collect()
+        }
     } else {
         vec![focus_idx]
     };
     idxs.sort_by(|&a, &b| {
-        entries[a]
-            .timestamp
-            .cmp(&entries[b].timestamp)
+        crate::mongo::blackbox_stage(&entries[a])
+            .cmp(&crate::mongo::blackbox_stage(&entries[b]))
+            .then_with(|| entries[a].timestamp.cmp(&entries[b].timestamp))
             .then_with(|| entries[a].id.cmp(&entries[b].id))
     });
     if idxs.is_empty() {
         idxs.push(focus_idx);
     }
     idxs
+}
+
+#[derive(Default)]
+struct CallElapsed {
+    sum: f64,
+    count: usize,
+    slowest_ms: f64,
+    slowest_id: usize,
+    level: String,
+    samples: Vec<f64>,
+}
+
+fn percentile_of(samples: &mut [f64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let idx = ((samples.len() - 1) as f64 * q).round() as usize;
+    let (_, value, _) = samples.select_nth_unstable_by(idx, f64::total_cmp);
+    *value
+}
+
+fn compare_days(entries: &[&LogEntry]) -> DayCompare {
+    let today = chrono::Local::now().date_naive();
+    let yesterday = today.pred_opt().unwrap_or(today);
+    let mut today_events = 0usize;
+    let mut yesterday_events = 0usize;
+    let mut today_errors = 0usize;
+    let mut yesterday_errors = 0usize;
+    let mut today_samples = Vec::new();
+    let mut yesterday_samples = Vec::new();
+    let mut today_fail: HashMap<String, usize> = HashMap::new();
+    let mut yesterday_fail: HashMap<String, usize> = HashMap::new();
+
+    for entry in entries {
+        let Some(ts) = entry.timestamp else { continue };
+        let day = ts.date_naive();
+        let failed = entry.is_http_failure();
+        if day == today {
+            today_events += 1;
+            if matches!(entry.level.as_str(), "Error" | "Fatal") {
+                today_errors += 1;
+            }
+            if let Some(ms) = entry.elapsed_ms() {
+                today_samples.push(ms);
+            }
+            if failed {
+                *today_fail.entry(entry.http_label()).or_default() += 1;
+            }
+        } else if day == yesterday {
+            yesterday_events += 1;
+            if matches!(entry.level.as_str(), "Error" | "Fatal") {
+                yesterday_errors += 1;
+            }
+            if let Some(ms) = entry.elapsed_ms() {
+                yesterday_samples.push(ms);
+            }
+            if failed {
+                *yesterday_fail.entry(entry.http_label()).or_default() += 1;
+            }
+        }
+    }
+
+    DayCompare {
+        today_label: today.format("%Y-%m-%d").to_string(),
+        yesterday_label: yesterday.format("%Y-%m-%d").to_string(),
+        today_events,
+        yesterday_events,
+        today_errors,
+        yesterday_errors,
+        today_error_rate: rate(today_errors, today_events),
+        yesterday_error_rate: rate(yesterday_errors, yesterday_events),
+        today_p95_ms: percentile_of(&mut today_samples, 0.95),
+        yesterday_p95_ms: percentile_of(&mut yesterday_samples, 0.95),
+        today_top_failing: top_fail(&today_fail),
+        yesterday_top_failing: top_fail(&yesterday_fail),
+    }
+}
+
+fn rate(part: usize, total: usize) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (part as f64 / total as f64) * 100.0
+    }
+}
+
+fn top_fail(map: &HashMap<String, usize>) -> String {
+    map.iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(k, _)| k.clone())
+        .unwrap_or_else(|| "—".into())
 }
 
 fn top_n(map: HashMap<&str, usize>, n: usize) -> Vec<NamedCount> {
@@ -278,15 +479,6 @@ fn top_n_owned(map: HashMap<String, usize>, n: usize) -> Vec<NamedCount> {
     items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     items.truncate(n);
     items
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let t: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{t}…")
-    }
 }
 
 pub const ANALYTICS_PERIOD_MINUTES: i64 = 15;
@@ -382,6 +574,7 @@ pub struct ApiAnalytics {
     pub endpoints: Vec<ApiEndpoint>,
 }
 
+#[derive(Clone)]
 pub struct ApiEndpoint {
     pub summary: ApiEndpointSummary,
     periods: Vec<PeriodAgg>,
@@ -389,6 +582,7 @@ pub struct ApiEndpoint {
     samples: Vec<f64>,
 }
 
+#[derive(Clone)]
 struct PeriodAgg {
     start_ms: i64,
     sum: f64,
@@ -442,11 +636,13 @@ pub fn compute_api_analytics<'a>(entries: impl IntoIterator<Item = &'a LogEntry>
         let (Some(path), Some(ts)) = (entry.request_path_base(), entry.timestamp) else {
             continue;
         };
+        let templated = path_template(path);
         // Borrow method/path during indexing; format the label once per endpoint.
-        let series = by_endpoint.entry((entry.request_method(), path)).or_default();
+        let series = by_endpoint
+            .entry((entry.request_method(), templated))
+            .or_default();
         let start_ms = period_start_ms(ts.timestamp_millis());
-        let is_error = matches!(entry.level.as_str(), "Error" | "Fatal")
-            || entry.status_code().is_some_and(|c| c >= 400);
+        let is_error = entry.is_http_failure();
         match series.periods.last_mut() {
             Some(p) if p.start_ms == start_ms => p.push(ms, is_error),
             _ => series.periods.push(PeriodAgg::new(start_ms, ms, is_error)),
@@ -459,7 +655,7 @@ pub fn compute_api_analytics<'a>(entries: impl IntoIterator<Item = &'a LogEntry>
         .map(|((method, path), Series { periods, samples })| {
             let key = match method {
                 Some(method) => format!("{method} {path}"),
-                None => path.to_string(),
+                None => path.clone(),
             };
             let call_count = samples.len();
             let avg_ms = periods.iter().map(|p| p.sum).sum::<f64>() / call_count as f64;
@@ -531,20 +727,39 @@ pub fn compute_endpoint_candles(
         range_max = range_max.max(a.max);
     }
 
+    if range_count == 0 {
+        return (candles, ApiEndpointRangeStats::default());
+    }
     // Every range ends at the latest period, so its calls are a contiguous suffix.
-    let mut samples = endpoint.samples[endpoint.samples.len() - range_count..].to_vec();
-    let idx = ((range_count - 1) as f64 * 0.95).round() as usize;
-    let (_, p95, _) = samples.select_nth_unstable_by(idx, f64::total_cmp);
+    // Reuse a thread-local buffer so select_nth does not reorder stored samples.
+    let p95_ms = percentile_p95(&endpoint.samples[endpoint.samples.len() - range_count..]);
     let stats = ApiEndpointRangeStats {
         call_count: range_count,
         avg_ms: range_sum / range_count as f64,
-        p95_ms: *p95,
+        p95_ms,
         error_rate_pct: (range_errors as f64 / range_count as f64) * 100.0,
         min_ms: range_min,
         max_ms: range_max,
     };
 
     (candles, stats)
+}
+
+fn percentile_p95(samples: &[f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<f64>> = std::cell::RefCell::new(Vec::new());
+    }
+    SCRATCH.with(|scratch| {
+        let mut buf = scratch.borrow_mut();
+        buf.clear();
+        buf.extend_from_slice(samples);
+        let idx = ((buf.len() - 1) as f64 * 0.95).round() as usize;
+        let (_, p95, _) = buf.select_nth_unstable_by(idx, f64::total_cmp);
+        *p95
+    })
 }
 
 /// One 15-minute call-volume cell in the analytics heatmap.
@@ -919,6 +1134,38 @@ mod analytics_tests {
         assert_eq!(heatmap.cell(0, 1).unwrap().volume, 0);
         assert_eq!(heatmap.cell(1, 0).unwrap().volume, 1);
         assert_eq!(heatmap.cell(1, 1).unwrap().volume, 1);
+    }
+
+    #[test]
+    fn slowest_calls_average_repeated_endpoints() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-15T12:00:00+02:00","Properties":{"Method":"GET","Path":"/WealthApi/Portfolio/Dashboard","Elapsed":10000,"StatusCode":200}}
+{"Timestamp":"2026-12-15T12:01:00+02:00","Properties":{"Method":"GET","Path":"/WealthApi/Portfolio/Dashboard","Elapsed":20000,"StatusCode":200}}
+{"Timestamp":"2026-12-15T12:02:00+02:00","Properties":{"Method":"GET","Path":"/WealthApi/Portfolio/GetSasfinLinkedAccounts","Elapsed":24000,"StatusCode":200}}
+{"Timestamp":"2026-12-15T12:03:00+02:00","Properties":{"Method":"GET","Path":"/fast","Elapsed":10,"StatusCode":200}}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let refs: Vec<_> = logs.entries.iter().collect();
+        let agg = compute(&refs);
+        assert_eq!(agg.slowest_calls.len(), 3);
+        assert_eq!(
+            agg.slowest_calls[0].label,
+            "GET /WealthApi/Portfolio/GetSasfinLinkedAccounts"
+        );
+        assert_eq!(agg.slowest_calls[0].count, 1);
+        assert_eq!(
+            agg.slowest_calls[1].label,
+            "GET /WealthApi/Portfolio/Dashboard"
+        );
+        assert_eq!(agg.slowest_calls[1].count, 2);
+        assert!((agg.slowest_calls[1].ms - 15000.0).abs() < 0.01);
+        assert_eq!(agg.slowest_calls[1].entry_id, logs.entries[1].id);
+        assert_eq!(agg.duration_samples.len(), 3);
+        assert_eq!(
+            agg.duration_samples[1].name,
+            "GET /WealthApi/Portfolio/Dashboard"
+        );
     }
 
     #[test]

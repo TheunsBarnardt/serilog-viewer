@@ -6,11 +6,15 @@ use crate::data_grid::{
     GridWrapper, SortDirection,
 };
 use crate::export_xlsx::{default_events_xlsx_name, write_events_xlsx};
-use crate::filter::{matches_text, LogFilters};
+use crate::filter::{LogFilters, TextPattern};
 use crate::model::{LogEntry, LogLevel};
+use crate::json_view::split_search_hits;
 use crate::prefs::{
-    load_ui_prefs, reorder_columns, resolve_column_order, save_grid_prefs, swap_columns,
+    load_ui_prefs, reorder_columns, resolve_column_order, save_grid_prefs, swap_columns, SavedFilters,
+    SavedView,
 };
+use crate::query::Query;
+use crate::redact::redact_text;
 use dioxus::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -121,6 +125,32 @@ impl SerilogColumn {
         )
     }
 
+    pub fn cmp_entries(&self, left: &LogEntry, right: &LogEntry) -> std::cmp::Ordering {
+        match self {
+            Self::Timestamp => left.timestamp.cmp(&right.timestamp),
+            Self::Level => left.level.rank().cmp(&right.level.rank()),
+            Self::Message => left.message.cmp(&right.message),
+            Self::MessageTemplate => left.message_template.cmp(&right.message_template),
+            Self::Exception => left
+                .exception
+                .as_deref()
+                .unwrap_or("")
+                .cmp(right.exception.as_deref().unwrap_or("")),
+            Self::TraceId => left
+                .trace_id
+                .as_deref()
+                .unwrap_or("")
+                .cmp(right.trace_id.as_deref().unwrap_or("")),
+            Self::SpanId => left
+                .span_id
+                .as_deref()
+                .unwrap_or("")
+                .cmp(right.span_id.as_deref().unwrap_or("")),
+            Self::SourceFile => left.source_path().cmp(right.source_path()),
+            Self::Property(name) => cmp_property(left, right, name),
+        }
+    }
+
     pub fn cell_value(&self, entry: &LogEntry) -> String {
         match self {
             Self::Timestamp => entry.timestamp_display(),
@@ -130,12 +160,7 @@ impl SerilogColumn {
             Self::Exception => entry.exception.clone().unwrap_or_default(),
             Self::TraceId => entry.trace_id.clone().unwrap_or_default(),
             Self::SpanId => entry.span_id.clone().unwrap_or_default(),
-            Self::SourceFile => entry
-                .source_file
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_else(|| entry.source_file.to_str().unwrap_or(""))
-                .to_string(),
+            Self::SourceFile => entry.source_label(),
             Self::Property(name) => entry
                 .properties
                 .get(name)
@@ -220,7 +245,32 @@ fn columns_in_order(all: &[SerilogColumn], order: &[String]) -> Vec<SerilogColum
         .collect()
 }
 
-fn sort_indices(
+fn cmp_property(left: &LogEntry, right: &LogEntry, name: &str) -> std::cmp::Ordering {
+    let lv = left.properties.get(name);
+    let rv = right.properties.get(name);
+    match (lv, rv) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(a), Some(b)) => {
+            if let (Some(na), Some(nb)) = (json_f64(a), json_f64(b)) {
+                na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                format_json_value(a).cmp(&format_json_value(b))
+            }
+        }
+    }
+}
+
+fn json_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn sort_indices(
     entries: &[LogEntry],
     indices: &[usize],
     column: &SerilogColumn,
@@ -231,9 +281,7 @@ fn sort_indices(
     }
     let mut sorted = indices.to_vec();
     sorted.sort_by(|&a, &b| {
-        let left = column.cell_value(&entries[a]);
-        let right = column.cell_value(&entries[b]);
-        let ord = left.cmp(&right);
+        let ord = column.cmp_entries(&entries[a], &entries[b]);
         match direction {
             SortDirection::Asc => ord,
             SortDirection::Desc => ord.reverse(),
@@ -243,7 +291,7 @@ fn sort_indices(
     sorted
 }
 
-fn apply_row_filters(
+pub(crate) fn apply_row_filters(
     entries: &[LogEntry],
     indices: &[usize],
     columns: &[SerilogColumn],
@@ -252,20 +300,25 @@ fn apply_row_filters(
     if row_filters.values().all(|v| v.trim().is_empty()) {
         return indices.to_vec();
     }
+    let prepared: Vec<(SerilogColumn, TextPattern)> = columns
+        .iter()
+        .filter_map(|col| {
+            let pattern = row_filters.get(&col.id())?;
+            if pattern.trim().is_empty() {
+                None
+            } else {
+                Some((col.clone(), TextPattern::parse(pattern)))
+            }
+        })
+        .collect();
     indices
         .iter()
         .copied()
         .filter(|&idx| {
             let entry = &entries[idx];
-            columns.iter().all(|col| {
-                let Some(pattern) = row_filters.get(&col.id()) else {
-                    return true;
-                };
-                if pattern.trim().is_empty() {
-                    return true;
-                }
-                matches_text(pattern, &col.cell_value(entry))
-            })
+            prepared
+                .iter()
+                .all(|(col, pattern)| pattern.is_match(&col.cell_value(entry)))
         })
         .collect()
 }
@@ -311,26 +364,29 @@ fn cell_style(col: &SerilogColumn, visible: &[SerilogColumn], widths: &HashMap<S
 #[component]
 pub fn SerilogDataGridPanel(
     entries: Arc<Vec<LogEntry>>,
+    columns: Arc<Vec<SerilogColumn>>,
     indices: Arc<Vec<usize>>,
     loaded_count: usize,
     selected_id: Option<usize>,
     filters: LogFilters,
+    redact: bool,
+    saved_views: Vec<SavedView>,
     on_filters: EventHandler<LogFilters>,
     on_select: EventHandler<usize>,
+    on_open_trace: EventHandler<usize>,
+    on_save_view: EventHandler<String>,
+    on_toggle_bookmark: EventHandler<usize>,
     on_status: EventHandler<String>,
+    follow_tick: u32,
 ) -> Element {
     let initial_prefs = use_hook(|| Arc::new(load_ui_prefs()));
 
-    let all_columns = use_memo({
-        let entries = entries.clone();
-        move || Arc::new(discover_serilog_columns(&entries))
-    });
+    let all_columns = use_memo(move || columns.clone());
 
     let mut column_order = use_signal({
-        let entries = entries.clone();
+        let cols = all_columns();
         let prefs = initial_prefs.clone();
         move || {
-            let cols = discover_serilog_columns(&entries);
             let available: HashSet<String> = cols.iter().map(SerilogColumn::id).collect();
             resolve_column_order(
                 &available,
@@ -342,13 +398,23 @@ pub fn SerilogDataGridPanel(
     let mut sort_col = use_signal(|| None::<SerilogColumn>);
     let mut sort_dir = use_signal(SortDirection::default);
     let mut show_column_picker = use_signal(|| false);
+    let mut row_filters_input = use_signal(HashMap::<String, String>::new);
     let mut row_filters = use_signal(HashMap::<String, String>::new);
+    use_effect(move || {
+        let pending = row_filters_input();
+        spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            if row_filters_input() == pending {
+                row_filters.set(pending);
+            }
+        });
+    });
     let mut col_widths = use_signal({
         let prefs = initial_prefs.clone();
         move || prefs.column_widths.clone()
     });
     // (column id, start client X, start width px)
-    let mut resize_drag = use_signal(|| None::<(String, f64, i32)>);
+    let mut resize_drag = use_signal(|| None::<(String, f64, i32, i32)>);
     let mut column_drag = use_signal(|| None::<String>);
     // Suppress the synthetic click that often follows an HTML5 drag so sort
     // does not toggle after a reorder.
@@ -358,6 +424,8 @@ pub fn SerilogDataGridPanel(
         move || prefs.page_size
     }); // None = all
     let mut page = use_signal(|| 0usize);
+    let mut cell_menu = use_signal(|| None::<(usize, String, String)>);
+    let view_name = use_signal(String::new);
 
     // Keep remembered order when new property columns appear; append unknowns,
     // reset only if nothing currently selected is available in this dataset.
@@ -380,21 +448,51 @@ pub fn SerilogDataGridPanel(
         });
     });
 
-    let widths = col_widths();
+    let widths = {
+        let mut widths = col_widths();
+        if let Some((id, _, _, preview_w)) = resize_drag() {
+            widths.insert(id, preview_w);
+        }
+        widths
+    };
 
     let visible_columns = columns_in_order(&all_columns(), &column_order());
 
-    // Recompute every render from current props — do not capture indices in a memo
-    // (that froze the first unfiltered set and made level filters appear broken).
-    let display_indices = {
-        let filtered = apply_row_filters(&entries, &indices, &visible_columns, &row_filters());
-        match (sort_col(), sort_dir()) {
-            (Some(ref c), dir) if dir != SortDirection::None => {
-                Arc::new(sort_indices(&entries, &filtered, c, dir))
-            }
-            _ => Arc::new(filtered),
+    let mut display_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
+    let mut display_key = use_signal(String::new);
+    let display_now = {
+        let filters_now = row_filters();
+        let sort_now = sort_col();
+        let dir_now = sort_dir();
+        let key = format!(
+            "{:p}:{}:{}:{:?}:{:?}:{}",
+            Arc::as_ptr(&indices),
+            indices.len(),
+            visible_columns.len(),
+            sort_now,
+            dir_now,
+            filters_now
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        );
+        if display_key.peek().as_str() != key {
+            let filtered = apply_row_filters(&entries, &indices, &visible_columns, &filters_now);
+            let next = match (sort_now, dir_now) {
+                (Some(ref c), dir) if dir != SortDirection::None => {
+                    Arc::new(sort_indices(&entries, &filtered, c, dir))
+                }
+                _ => Arc::new(filtered),
+            };
+            display_indices.set(next.clone());
+            display_key.set(key);
+            next
+        } else {
+            display_indices()
         }
     };
+    let display_indices = display_now;
 
     let matching = display_indices.len();
     let size_opt = page_size();
@@ -412,6 +510,58 @@ pub fn SerilogDataGridPanel(
     } else {
         &display_indices[page_start..page_end]
     };
+
+    const ROW_PX: f64 = 34.4;
+    let mut scroll_top = use_signal(|| 0.0f64);
+    use_effect(move || {
+        if follow_tick == 0 {
+            return;
+        }
+        let last = page_count.saturating_sub(1);
+        if *page.peek() != last {
+            page.set(last);
+        }
+        let rows_on_page = if page_size.peek().is_none() {
+            matching
+        } else {
+            page_size.peek().unwrap_or(matching).min(matching)
+        };
+        scroll_top.set((rows_on_page as f64 * ROW_PX).max(0.0));
+        let _ = document::eval(
+            "const el = document.querySelector('.dg-events'); if (el) el.scrollTop = el.scrollHeight;",
+        );
+    });
+    let virtualize = page_size().is_none() && page_indices.len() > 80;
+    let virt_start = if virtualize {
+        ((scroll_top() / ROW_PX) as usize).saturating_sub(10)
+    } else {
+        0
+    };
+    let virt_count = if virtualize { 40 } else { page_indices.len() };
+    let virt_end = (virt_start + virt_count).min(page_indices.len());
+    let visible_rows = if page_indices.is_empty() {
+        &[][..]
+    } else {
+        &page_indices[virt_start.min(page_indices.len())..virt_end]
+    };
+    let pad_top = virt_start as f64 * ROW_PX;
+    let pad_bottom = page_indices.len().saturating_sub(virt_end) as f64 * ROW_PX;
+    let page_cells: Vec<Vec<String>> = visible_rows
+        .iter()
+        .map(|&idx| {
+            visible_columns
+                .iter()
+                .map(|col| {
+                    let value = col.cell_value(&entries[idx]);
+                    if redact {
+                        redact_text(&value)
+                    } else {
+                        value
+                    }
+                })
+                .collect()
+        })
+        .collect();
     let range_label = if matching == 0 {
         "0–0".to_string()
     } else {
@@ -455,20 +605,40 @@ pub fn SerilogDataGridPanel(
                 }
             }
 
-            if let Some(summary) = drill_summary.clone() {
+            if drill_summary.is_some() || row_filters_active {
                 div { class: "events-drill-filter",
                     span { class: "events-drill-label", "Active filter" }
-                    span { class: "events-drill-summary", title: "{summary}", "{summary}" }
+                    FilterChips {
+                        filters: filters.clone(),
+                        row_filters: row_filters(),
+                        on_filters,
+                        on_clear_row: move |id: String| {
+                            row_filters.with_mut(|m| { m.remove(&id); });
+                            row_filters_input.with_mut(|m| { m.remove(&id); });
+                        },
+                    }
+                    span { class: "events-drill-summary", title: "{drill_summary.clone().unwrap_or_default()}", "{drill_summary.clone().unwrap_or_default()}" }
                     button {
                         class: "btn btn-grid",
                         onclick: move |_| {
                             page.set(0);
                             row_filters.set(HashMap::new());
+                            row_filters_input.set(HashMap::new());
                             on_filters.call(LogFilters::default());
                         },
                         "Clear filter"
                     }
                 }
+            }
+
+            EventsInvestigateBar {
+                filters: filters.clone(),
+                saved_views: saved_views.clone(),
+                selected_id,
+                view_name,
+                on_filters,
+                on_save_view,
+                on_toggle_bookmark,
             }
 
             div { class: "events-filter dg-level-filter",
@@ -534,6 +704,7 @@ pub fn SerilogDataGridPanel(
                         button {
                             class: "btn btn-grid",
                             onclick: move |_| {
+                                row_filters_input.set(HashMap::new());
                                 row_filters.set(HashMap::new());
                                 page.set(0);
                             },
@@ -719,25 +890,32 @@ pub fn SerilogDataGridPanel(
 
             div {
                 class: "{wrapper_class}",
+                onscroll: move |e| {
+                    scroll_top.set(e.scroll_top());
+                },
                 onmousemove: move |e| {
-                    let Some((id, start_x, start_w)) = resize_drag() else {
+                    let Some((id, start_x, start_w, _)) = resize_drag() else {
                         return;
                     };
                     let dx = e.client_coordinates().x - start_x;
                     let new_w = (start_w as f64 + dx).round() as i32;
                     let new_w = new_w.clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
-                    col_widths.with_mut(|map| {
-                        map.insert(id, new_w);
-                    });
+                    resize_drag.set(Some((id, start_x, start_w, new_w)));
                 },
                 onmouseup: move |_| {
-                    if resize_drag().is_some() {
+                    if let Some((id, _, _, width)) = resize_drag() {
+                        col_widths.with_mut(|map| {
+                            map.insert(id, width);
+                        });
                         resize_drag.set(None);
                         save_grid_prefs(&column_order(), page_size(), &col_widths());
                     }
                 },
                 onmouseleave: move |_| {
-                    if resize_drag().is_some() {
+                    if let Some((id, _, _, width)) = resize_drag() {
+                        col_widths.with_mut(|map| {
+                            map.insert(id, width);
+                        });
                         resize_drag.set(None);
                         save_grid_prefs(&column_order(), page_size(), &col_widths());
                     }
@@ -844,7 +1022,7 @@ pub fn SerilogDataGridPanel(
                                                 onmousedown: move |e| {
                                                     e.stop_propagation();
                                                     let x = e.client_coordinates().x;
-                                                    resize_drag.set(Some((resize_id.clone(), x, width)));
+                                                    resize_drag.set(Some((resize_id.clone(), x, width, width)));
                                                 },
                                                 ondoubleclick: move |e| {
                                                     e.stop_propagation();
@@ -872,7 +1050,7 @@ pub fn SerilogDataGridPanel(
                                     let id = col.id();
                                     let pinned = col.pinned();
                                     let style = cell_style(&col, &visible_columns, &widths);
-                                    let value = row_filters()
+                                    let value = row_filters_input()
                                         .get(&id)
                                         .cloned()
                                         .unwrap_or_default();
@@ -889,7 +1067,7 @@ pub fn SerilogDataGridPanel(
                                                 value: "{value}",
                                                 oninput: move |e| {
                                                     let text = e.value();
-                                                    row_filters.with_mut(|map| {
+                                                    row_filters_input.with_mut(|map| {
                                                         if text.trim().is_empty() {
                                                             map.remove(&id_key);
                                                         } else {
@@ -909,7 +1087,10 @@ pub fn SerilogDataGridPanel(
                             if matching == 0 {
                                 div { class: "dg-empty", "No events match this filter." }
                             } else {
-                                for &idx in page_indices.iter() {
+                                if pad_top > 0.0 {
+                                    div { class: "dg-virt-pad", style: "height: {pad_top}px;" }
+                                }
+                                for (row_i, &idx) in visible_rows.iter().enumerate() {
                                     {
                                         let entry = &entries[idx];
                                         let id = entry.id;
@@ -920,14 +1101,15 @@ pub fn SerilogDataGridPanel(
                                             String::new()
                                         };
                                         let cols = visible_columns.clone();
+                                        let cells = page_cells[row_i].clone();
                                         rsx! {
                                             GridRow {
                                                 data_state,
                                                 onclick: move |_| on_select.call(id),
-                                                for col in cols.into_iter() {
+                                                for (col_i, col) in cols.into_iter().enumerate() {
                                                     {
                                                         let pinned = col.pinned();
-                                                        let value = col.cell_value(entry);
+                                                        let value = cells[col_i].clone();
                                                         let title = value.clone();
                                                         let style = cell_style(&col, &visible_columns, &widths);
                                                         let level_badge = matches!(col, SerilogColumn::Level);
@@ -954,15 +1136,32 @@ pub fn SerilogDataGridPanel(
                                                         } else {
                                                             String::new()
                                                         };
+                                                        let search = filters.search.clone();
+                                                        let col_id = col.id();
+                                                        let menu_value = value.clone();
+                                                        let trace_click = matches!(col, SerilogColumn::TraceId)
+                                                            || matches!(&col, SerilogColumn::Property(name) if name == "RequestId" || name == "TraceId");
                                                         rsx! {
                                                             GridCell {
                                                                 pinned,
                                                                 style,
                                                                 title,
+                                                                oncontextmenu: move |evt: MouseEvent| {
+                                                                    evt.prevent_default();
+                                                                    cell_menu.set(Some((id, col_id.clone(), menu_value.clone())));
+                                                                },
+                                                                onclick: move |evt: MouseEvent| {
+                                                                    if trace_click {
+                                                                        evt.stop_propagation();
+                                                                        on_open_trace.call(id);
+                                                                    }
+                                                                },
                                                                 if level_badge || method_badge || status_badge {
                                                                     span { class: "{badge_class}", "{badge_text}" }
                                                                 } else {
-                                                                    GridCellContent { "{value}" }
+                                                                    GridCellContent {
+                                                                        HighlightText { text: value.clone(), needle: search }
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -972,8 +1171,45 @@ pub fn SerilogDataGridPanel(
                                         }
                                     }
                                 }
+                                if pad_bottom > 0.0 {
+                                    div { class: "dg-virt-pad", style: "height: {pad_bottom}px;" }
+                                }
                             }
                         }
+                    }
+                }
+            }
+
+            if let Some((row_id, col_id, value)) = cell_menu() {
+                div { class: "cell-menu card",
+                    p { class: "muted", "Filter to this value" }
+                    button {
+                        class: "btn btn-grid",
+                        onclick: {
+                            let col_id = col_id.clone();
+                            let value = value.clone();
+                            let current = filters.clone();
+                            move |_| {
+                                let mut next = current.clone();
+                                apply_cell_filter(&mut next, &col_id, &value);
+                                on_filters.call(next);
+                                cell_menu.set(None);
+                            }
+                        },
+                        "Filter Events"
+                    }
+                    button {
+                        class: "btn btn-grid",
+                        onclick: move |_| {
+                            on_toggle_bookmark.call(row_id);
+                            cell_menu.set(None);
+                        },
+                        "Bookmark event"
+                    }
+                    button {
+                        class: "btn btn-grid",
+                        onclick: move |_| cell_menu.set(None),
+                        "Close"
                     }
                 }
             }
@@ -1043,6 +1279,431 @@ pub fn SerilogDataGridPanel(
     }
 }
 
+fn apply_cell_filter(filters: &mut LogFilters, col_id: &str, value: &str) {
+    match col_id {
+        "Level" => {
+            filters.levels.clear();
+            filters.levels.insert(value.to_string());
+        }
+        "Message" | "MessageTemplate" | "Exception" => filters.search = value.to_string(),
+        "TraceId" | "SpanId" => filters.correlation_id = value.to_string(),
+        "prop:SourceContext" => filters.source_context = value.to_string(),
+        "prop:RequestPath" | "prop:Path" => filters.columns.path = value.to_string(),
+        "prop:RequestMethod" | "prop:Method" => filters.columns.method = value.to_string(),
+        "prop:StatusCode" => filters.columns.edge = value.to_string(),
+        other if other.starts_with("prop:") => {
+            filters.property_key = other.trim_start_matches("prop:").to_string();
+            filters.property_value = value.to_string();
+        }
+        _ => filters.search = value.to_string(),
+    }
+}
+
+#[component]
+pub fn HighlightText(text: String, needle: String) -> Element {
+    let parts = split_search_hits(&text, &needle);
+    if parts.iter().all(|(hit, _)| !hit) {
+        return rsx! { "{text}" };
+    }
+    rsx! {
+        span {
+            for (hit, slice) in parts {
+                if hit {
+                    mark { class: "hit", "{slice}" }
+                } else {
+                    "{slice}"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn FilterChips(
+    filters: LogFilters,
+    row_filters: HashMap<String, String>,
+    on_filters: EventHandler<LogFilters>,
+    on_clear_row: EventHandler<String>,
+) -> Element {
+    rsx! {
+        div { class: "filter-chips",
+            if filters.levels.is_empty() {
+                Chip { label: "Level: none".to_string(), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| {
+                        next.levels = LogFilters::default().levels;
+                        on_filters.call(next.clone());
+                    }
+                }}
+            } else if filters.levels.len() < crate::model::LogLevel::all_known().len() {
+                Chip { label: format!("Level: {}", {
+                    let mut lv: Vec<_> = filters.levels.iter().cloned().collect();
+                    lv.sort();
+                    lv.join(", ")
+                }), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| {
+                        next.levels = LogFilters::default().levels;
+                        on_filters.call(next.clone());
+                    }
+                }}
+            }
+            if !filters.search.trim().is_empty() {
+                Chip { label: format!("Search: {}", filters.search), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.search.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.source_context.trim().is_empty() {
+                Chip { label: format!("Source: {}", filters.source_context), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.source_context.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.date_from.trim().is_empty() || !filters.date_to.trim().is_empty() {
+                Chip { label: format!("Date: {} → {}",
+                    if filters.date_from.trim().is_empty() { "…" } else { filters.date_from.trim() },
+                    if filters.date_to.trim().is_empty() { "…" } else { filters.date_to.trim() }
+                ), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.date_from.clear(); next.date_to.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.property_key.trim().is_empty() {
+                Chip { label: format!("Property: {}={}", filters.property_key, filters.property_value), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.property_key.clear(); next.property_value.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.tod_from.trim().is_empty() || !filters.tod_to.trim().is_empty() {
+                Chip { label: format!("Time: {}–{}",
+                    if filters.tod_from.trim().is_empty() { "…" } else { filters.tod_from.trim() },
+                    if filters.tod_to.trim().is_empty() { "…" } else { filters.tod_to.trim() }
+                ), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.tod_from.clear(); next.tod_to.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.query.trim().is_empty() {
+                Chip { label: format!("Query: {}", filters.query), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.query.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.status_family.trim().is_empty() {
+                Chip { label: format!("Status: {}", filters.status_family), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.status_family.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.correlation_id.trim().is_empty() {
+                Chip { label: format!("Trace: {}", filters.correlation_id), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.correlation_id.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.collection.trim().is_empty() {
+                Chip { label: format!("Collection: {}", filters.collection), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.collection.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.tenant_id.trim().is_empty() {
+                Chip { label: format!("TenantId: {}", filters.tenant_id), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.tenant_id.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.user_id.trim().is_empty() {
+                Chip { label: format!("UserId: {}", filters.user_id), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.user_id.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.cluster.trim().is_empty() {
+                Chip { label: format!("Cluster: {}", filters.cluster), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.cluster.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if filters.bookmarked_only {
+                Chip { label: "Bookmarks".to_string(), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.bookmarked_only = false; on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.columns.method.trim().is_empty() {
+                Chip { label: format!("Method: {}", filters.columns.method), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.columns.method.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.columns.path.trim().is_empty() {
+                Chip { label: format!("Path: {}", filters.columns.path), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.columns.path.clear(); on_filters.call(next.clone()); }
+                }}
+            }
+            if filters.http_calls {
+                Chip { label: "HTTP calls".to_string(), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.http_calls = false; on_filters.call(next.clone()); }
+                }}
+            }
+            for (id, value) in row_filters.into_iter().filter(|(_, v)| !v.trim().is_empty()) {
+                Chip { label: format!("{id}: {value}"), on_remove: {
+                    let id = id.clone();
+                    move |_| on_clear_row.call(id.clone())
+                }}
+            }
+        }
+    }
+}
+
+#[component]
+fn Chip(label: String, on_remove: EventHandler<()>) -> Element {
+    rsx! {
+        button { class: "filter-chip", onclick: move |_| on_remove.call(()),
+            "{label} ×"
+        }
+    }
+}
+
+#[component]
+fn EventsInvestigateBar(
+    filters: LogFilters,
+    saved_views: Vec<SavedView>,
+    selected_id: Option<usize>,
+    mut view_name: Signal<String>,
+    on_filters: EventHandler<LogFilters>,
+    on_save_view: EventHandler<String>,
+    on_toggle_bookmark: EventHandler<usize>,
+) -> Element {
+    let current = filters.clone();
+    let query_error = Query::parse(&filters.query).err();
+    rsx! {
+        div { class: "events-investigate",
+            input {
+                id: "events-search",
+                class: "input input-search",
+                r#type: "search",
+                placeholder: "Search message, properties, exception  (* ? wildcards)",
+                value: "{filters.search}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.search = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                placeholder: "SourceContext",
+                value: "{filters.source_context}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.source_context = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                r#type: "date",
+                value: "{filters.date_from}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.date_from = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                r#type: "date",
+                value: "{filters.date_to}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.date_to = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                placeholder: "Property",
+                value: "{filters.property_key}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.property_key = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                placeholder: "Value",
+                value: "{filters.property_value}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.property_value = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                placeholder: "TenantId",
+                value: "{filters.tenant_id}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.tenant_id = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                placeholder: "UserId",
+                value: "{filters.user_id}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.user_id = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                r#type: "time",
+                value: "{filters.tod_from}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.tod_from = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input",
+                r#type: "time",
+                value: "{filters.tod_to}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.tod_to = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            input {
+                class: "input input-search",
+                placeholder: "Query: Level = Error and Elapsed > 1000",
+                value: "{filters.query}",
+                oninput: {
+                    let mut next = current.clone();
+                    move |e| { next.query = e.value(); on_filters.call(next.clone()); }
+                },
+            }
+            div { class: "status-chips",
+                for name in crate::prefs::BLACKBOX_COLLECTIONS.iter().copied() {
+                    {
+                        let active = filters.collection == name;
+                        let mut next = current.clone();
+                        rsx! {
+                            button {
+                                class: if active { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                onclick: move |_| {
+                                    if next.collection == name {
+                                        next.collection.clear();
+                                    } else {
+                                        next.collection = name.to_string();
+                                    }
+                                    on_filters.call(next.clone());
+                                },
+                                "{name}"
+                            }
+                        }
+                    }
+                }
+                for family in ["2xx", "4xx", "5xx", "failed"] {
+                    {
+                        let active = filters.status_family == family;
+                        let mut next = current.clone();
+                        rsx! {
+                            button {
+                                class: if active { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                onclick: move |_| {
+                                    if next.status_family == family {
+                                        next.status_family.clear();
+                                    } else {
+                                        next.status_family = family.to_string();
+                                    }
+                                    on_filters.call(next.clone());
+                                },
+                                "{family}"
+                            }
+                        }
+                    }
+                }
+                button {
+                    class: if filters.bookmarked_only { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                    onclick: {
+                        let mut next = current.clone();
+                        move |_| {
+                            next.bookmarked_only = !next.bookmarked_only;
+                            on_filters.call(next.clone());
+                        }
+                    },
+                    "Bookmarks"
+                }
+                button {
+                    class: "btn btn-grid",
+                    disabled: selected_id.is_none(),
+                    onclick: move |_| {
+                        if let Some(id) = selected_id {
+                            on_toggle_bookmark.call(id);
+                        }
+                    },
+                    "Bookmark selected"
+                }
+            }
+            if let Some(err) = query_error {
+                span { class: "muted", "{err}" }
+            }
+            div { class: "saved-views",
+                input {
+                    class: "input",
+                    placeholder: "Save view as…",
+                    value: "{view_name}",
+                    oninput: move |e| view_name.set(e.value()),
+                }
+                button {
+                    class: "btn btn-grid",
+                    onclick: move |_| {
+                        let name = view_name().trim().to_string();
+                        if !name.is_empty() {
+                            on_save_view.call(name);
+                        }
+                    },
+                    "Save view"
+                }
+                for view in saved_views {
+                    {
+                        let saved = view.clone();
+                        let mut next = current.clone();
+                        rsx! {
+                            button {
+                                class: "btn btn-grid",
+                                onclick: move |_| {
+                                    apply_saved_filters(&mut next, &saved.filters);
+                                    on_filters.call(next.clone());
+                                },
+                                "{view.name}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_saved_filters(filters: &mut LogFilters, saved: &SavedFilters) {
+    filters.search = saved.search.clone();
+    filters.source_context = saved.source_context.clone();
+    filters.date_from = saved.date_from.clone();
+    filters.date_to = saved.date_to.clone();
+    filters.property_key = saved.property_key.clone();
+    filters.property_value = saved.property_value.clone();
+    filters.query = saved.query.clone();
+    filters.status_family = saved.status_family.clone();
+    filters.tod_from = saved.tod_from.clone();
+    filters.tod_to = saved.tod_to.clone();
+    if !saved.levels.is_empty() {
+        filters.levels = saved.levels.iter().cloned().collect();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,19 +1713,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn entry_with_props(props: BTreeMap<String, Value>) -> LogEntry {
-        LogEntry {
-            id: 0,
-            timestamp: None,
-            level: LogLevel::Information,
-            message_template: "t".into(),
-            message: "m".into(),
-            exception: None,
-            properties: props,
-            trace_id: None,
-            span_id: None,
-            source_file: PathBuf::from("a.json"),
-            raw: json!({}),
-        }
+        let mut entry = LogEntry::test_entry(0, LogLevel::Information, "m");
+        entry.message_template = "t".into();
+        entry.properties = props;
+        entry.source_file = std::sync::Arc::new(PathBuf::from("a.json"));
+        entry.fill_cached_fields();
+        entry
     }
 
     #[test]
