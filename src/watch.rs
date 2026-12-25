@@ -1,6 +1,7 @@
 //! Configurable flagged API call Watch screens (additive — does not alter other views).
 
 use crate::filter::TextPattern;
+use crate::grid_view::{http_method_css_class, http_status_css_class};
 use crate::json_view::{highlight_json, token_class, JsonTokenKind};
 use crate::model::LogEntry;
 use crate::prefs::{
@@ -565,7 +566,7 @@ fn WatchRulePanel(
                                             .unwrap_or_else(|| "—".into());
                                         let elapsed = e
                                             .elapsed_ms()
-                                            .map(|ms| format!("{ms:.1}"))
+                                            .map(|ms| format!("{ms:.1} ms"))
                                             .unwrap_or_else(|| "—".into());
                                         let file = e
                                             .source_file
@@ -573,21 +574,17 @@ fn WatchRulePanel(
                                             .and_then(|n| n.to_str())
                                             .unwrap_or("—")
                                             .to_string();
-                                        let status_class = match e.status_code() {
-                                            Some(c) if c >= 500 => "watch-status err",
-                                            Some(c) if c >= 400 => "watch-status warn",
-                                            Some(_) => "watch-status ok",
-                                            None => "watch-status",
-                                        };
+                                        let method_class = format!("badge method {}", http_method_css_class(&method));
+                                        let status_class = format!("badge status {}", http_status_css_class(&status));
                                         rsx! {
                                             tr {
                                                 key: "{id}",
                                                 class: "watch-call-row",
                                                 onclick: move |_| on_open_call.call(id),
                                                 td { "{time}" }
-                                                td { "{method}" }
+                                                td { span { class: "{method_class}", "{method}" } }
                                                 td { class: "watch-path-cell", title: "{path}", "{path}" }
-                                                td { class: "{status_class}", "{status}" }
+                                                td { span { class: "{status_class}", "{status}" } }
                                                 td { class: "watch-num", "{elapsed}" }
                                                 td { class: "muted", "{file}" }
                                             }
@@ -605,7 +602,7 @@ fn WatchRulePanel(
                                     let selected = page_size() == size_opt;
                                     rsx! {
                                         button {
-                                            class: if selected { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                            class: if selected { "btn btn-grid is-on" } else { "btn btn-grid" },
                                             onclick: move |_| {
                                                 page_size.set(size_opt);
                                                 page.set(0);

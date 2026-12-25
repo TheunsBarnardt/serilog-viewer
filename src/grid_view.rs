@@ -15,6 +15,7 @@ use crate::prefs::{
 };
 use crate::query::Query;
 use crate::redact::redact_text;
+use crate::ui::{format_count, Icon};
 use dioxus::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -195,7 +196,7 @@ fn format_json_value(value: &Value) -> String {
 }
 
 /// Postman-style HTTP method color class (`method-get`, `method-post`, …).
-fn http_method_css_class(method: &str) -> &'static str {
+pub(crate) fn http_method_css_class(method: &str) -> &'static str {
     match method.trim().to_ascii_uppercase().as_str() {
         "GET" => "method-get",
         "POST" => "method-post",
@@ -209,7 +210,7 @@ fn http_method_css_class(method: &str) -> &'static str {
 }
 
 /// HTTP status color class by family (`status-2xx`, `status-4xx`, …).
-fn http_status_css_class(status: &str) -> &'static str {
+pub(crate) fn http_status_css_class(status: &str) -> &'static str {
     let code = status
         .trim()
         .parse::<i64>()
@@ -426,6 +427,7 @@ pub fn SerilogDataGridPanel(
     let mut page = use_signal(|| 0usize);
     let mut cell_menu = use_signal(|| None::<(usize, String, String)>);
     let view_name = use_signal(String::new);
+    let mut show_filters = use_signal(|| false);
 
     // Keep remembered order when new property columns appear; append unknowns,
     // reset only if nothing currently selected is available in this dataset.
@@ -570,11 +572,6 @@ pub fn SerilogDataGridPanel(
 
     let colcount = visible_columns.len() as i32;
     let rowcount = page_indices.len() as i32 + 2; // header + filter row
-    let property_count = all_columns()
-        .iter()
-        .filter(|c| matches!(c, SerilogColumn::Property(_)))
-        .count();
-
     let grid_template = visible_columns
         .iter()
         .map(|c| format!("{}px", resolved_width(c, &widths)))
@@ -584,7 +581,9 @@ pub fn SerilogDataGridPanel(
     let row_filters_active = row_filters()
         .values()
         .any(|v| !v.trim().is_empty());
-    let drill_summary = filters.drill_summary();
+    let filtered = filters.drill_summary().is_some() || row_filters_active;
+    let advanced_count = advanced_filter_count(&filters);
+    let query_error = Query::parse(&filters.query).err();
     let resizing = resize_drag().is_some();
     let wrapper_class = if resizing {
         "dg-events dg-col-resizing".to_string()
@@ -598,51 +597,24 @@ pub fn SerilogDataGridPanel(
 
     rsx! {
         div { class: "panel card events-panel dg-panel",
-            div { class: "panel-header",
-                span { "Events" }
-                span { class: "muted",
-                    "{range_label} of {matching} · {loaded_count} loaded · {property_count} property column(s)"
-                }
-            }
-
-            if drill_summary.is_some() || row_filters_active {
-                div { class: "events-drill-filter",
-                    span { class: "events-drill-label", "Active filter" }
-                    FilterChips {
-                        filters: filters.clone(),
-                        row_filters: row_filters(),
-                        on_filters,
-                        on_clear_row: move |id: String| {
-                            row_filters.with_mut(|m| { m.remove(&id); });
-                            row_filters_input.with_mut(|m| { m.remove(&id); });
+            div { class: "events-toolbar",
+                div { class: "search-box",
+                    Icon { name: "search" }
+                    input {
+                        id: "events-search",
+                        class: "input",
+                        r#type: "search",
+                        placeholder: "Search message, properties, exception",
+                        title: "Supports * and ? wildcards. Press / to focus",
+                        "aria-label": "Search events",
+                        value: "{filters.search}",
+                        oninput: {
+                            let mut next = filters.clone();
+                            move |e: FormEvent| { next.search = e.value(); on_filters.call(next.clone()); }
                         },
                     }
-                    span { class: "events-drill-summary", title: "{drill_summary.clone().unwrap_or_default()}", "{drill_summary.clone().unwrap_or_default()}" }
-                    button {
-                        class: "btn btn-grid",
-                        onclick: move |_| {
-                            page.set(0);
-                            row_filters.set(HashMap::new());
-                            row_filters_input.set(HashMap::new());
-                            on_filters.call(LogFilters::default());
-                        },
-                        "Clear filter"
-                    }
                 }
-            }
-
-            EventsInvestigateBar {
-                filters: filters.clone(),
-                saved_views: saved_views.clone(),
-                selected_id,
-                view_name,
-                on_filters,
-                on_save_view,
-                on_toggle_bookmark,
-            }
-
-            div { class: "events-filter dg-level-filter",
-                div { class: "level-toggles",
+                div { class: "level-toggles", role: "group", "aria-label": "Levels",
                     for level in LogLevel::all_known() {
                         {
                             let name = level.as_str().to_string();
@@ -657,6 +629,8 @@ pub fn SerilogDataGridPanel(
                             rsx! {
                                 button {
                                     class: "{class}",
+                                    title: if active { "Hide {name}" } else { "Show {name}" },
+                                    "aria-pressed": if active { "true" } else { "false" },
                                     onclick: move |_| {
                                         let mut next = current.clone();
                                         if next.levels.contains(&name_click) {
@@ -675,44 +649,24 @@ pub fn SerilogDataGridPanel(
                 }
                 DataGridToolbar { class: "dg-toolbar-inline".to_string(),
                     button {
-                        class: "btn btn-grid",
-                        onclick: move |_| {
-                            let next = default_column_order(&all_columns());
-                            column_order.set(next.clone());
-                            save_grid_prefs(&next, page_size(), &col_widths());
-                        },
-                        "Show all"
-                    }
-                    button {
-                        class: "btn btn-grid",
-                        onclick: move |_| {
-                            let next: Vec<String> =
-                                CORE_COLUMNS.iter().map(SerilogColumn::id).collect();
-                            column_order.set(next.clone());
-                            save_grid_prefs(&next, page_size(), &col_widths());
-                        },
-                        "Core only"
-                    }
-                    button {
-                        class: if show_column_picker() { "btn btn-grid btn-primary" } else { "btn btn-grid" },
-                        onclick: move |_| {
-                            show_column_picker.with_mut(|v| *v = !*v);
-                        },
-                        "Columns ({colcount})"
-                    }
-                    if row_filters_active {
-                        button {
-                            class: "btn btn-grid",
-                            onclick: move |_| {
-                                row_filters_input.set(HashMap::new());
-                                row_filters.set(HashMap::new());
-                                page.set(0);
-                            },
-                            "Clear row filters"
+                        class: if show_filters() { "btn btn-grid is-on" } else { "btn btn-grid" },
+                        "aria-expanded": if show_filters() { "true" } else { "false" },
+                        onclick: move |_| show_filters.toggle(),
+                        Icon { name: "filter" }
+                        "More filters"
+                        if advanced_count > 0 {
+                            span { class: "btn-count", "{advanced_count}" }
                         }
                     }
                     button {
-                        class: "btn btn-grid btn-primary",
+                        class: if show_column_picker() { "btn btn-grid is-on" } else { "btn btn-grid" },
+                        "aria-expanded": if show_column_picker() { "true" } else { "false" },
+                        onclick: move |_| show_column_picker.toggle(),
+                        Icon { name: "columns" }
+                        "Columns ({colcount})"
+                    }
+                    button {
+                        class: "btn btn-grid",
                         title: "Export the current Events rows and visible columns to Excel",
                         disabled: matching == 0,
                         onclick: move |_| {
@@ -751,7 +705,54 @@ pub fn SerilogDataGridPanel(
                                 }
                             });
                         },
+                        Icon { name: "download" }
                         "Export Excel"
+                    }
+                }
+            }
+
+            if show_filters() {
+                AdvancedFilters {
+                    filters: filters.clone(),
+                    view_name,
+                    on_filters,
+                    on_save_view,
+                }
+            }
+
+            EventsQuickBar {
+                filters: filters.clone(),
+                saved_views: saved_views.clone(),
+                selected_id,
+                on_filters,
+                on_toggle_bookmark,
+            }
+
+            if let Some(err) = query_error {
+                div { class: "events-query-error", role: "alert", "Check the query: {err}" }
+            }
+
+            if filtered {
+                div { class: "events-drill-filter",
+                    span { class: "events-drill-label", "{format_count(matching)} of {format_count(loaded_count)}" }
+                    FilterChips {
+                        filters: filters.clone(),
+                        row_filters: row_filters(),
+                        on_filters,
+                        on_clear_row: move |id: String| {
+                            row_filters.with_mut(|m| { m.remove(&id); });
+                            row_filters_input.with_mut(|m| { m.remove(&id); });
+                        },
+                    }
+                    button {
+                        class: "btn btn-grid",
+                        onclick: move |_| {
+                            page.set(0);
+                            row_filters.set(HashMap::new());
+                            row_filters_input.set(HashMap::new());
+                            on_filters.call(LogFilters::default());
+                        },
+                        "Clear all"
                     }
                 }
             }
@@ -768,8 +769,27 @@ pub fn SerilogDataGridPanel(
                     let ordered_cols = columns_in_order(&all_columns(), &order);
                     rsx! {
                         div { class: "dg-column-picker",
-                            p { class: "dg-column-picker-hint muted",
-                                "Drag headers to reorder · use ← → here, or toggle visibility"
+                            div { class: "dg-column-picker-hint muted",
+                                span { "Tick to show. Use the arrows here or drag a header to reorder." }
+                                button {
+                                    class: "btn btn-grid",
+                                    onclick: move |_| {
+                                        let next = default_column_order(&all_columns());
+                                        column_order.set(next.clone());
+                                        save_grid_prefs(&next, page_size(), &col_widths());
+                                    },
+                                    "Show all"
+                                }
+                                button {
+                                    class: "btn btn-grid",
+                                    onclick: move |_| {
+                                        let next: Vec<String> =
+                                            CORE_COLUMNS.iter().map(SerilogColumn::id).collect();
+                                        column_order.set(next.clone());
+                                        save_grid_prefs(&next, page_size(), &col_widths());
+                                    },
+                                    "Core only"
+                                }
                             }
                             for (idx, col) in ordered_cols.iter().enumerate() {
                                 {
@@ -1085,7 +1105,10 @@ pub fn SerilogDataGridPanel(
 
                         GridBody {
                             if matching == 0 {
-                                div { class: "dg-empty", "No events match this filter." }
+                                div { class: "dg-empty",
+                                    strong { "No events match these filters" }
+                                    span { "Remove a filter above, or clear them all." }
+                                }
                             } else {
                                 if pad_top > 0.0 {
                                     div { class: "dg-virt-pad", style: "height: {pad_top}px;" }
@@ -1104,6 +1127,7 @@ pub fn SerilogDataGridPanel(
                                         let cells = page_cells[row_i].clone();
                                         rsx! {
                                             GridRow {
+                                                class: format!("lvl-{}", entry.level.css_class()),
                                                 data_state,
                                                 onclick: move |_| on_select.call(id),
                                                 for (col_i, col) in cols.into_iter().enumerate() {
@@ -1182,7 +1206,7 @@ pub fn SerilogDataGridPanel(
 
             if let Some((row_id, col_id, value)) = cell_menu() {
                 div { class: "cell-menu card",
-                    p { class: "muted", "Filter to this value" }
+                    p { class: "cell-menu-value", title: "{value}", "{value}" }
                     button {
                         class: "btn btn-grid",
                         onclick: {
@@ -1196,7 +1220,7 @@ pub fn SerilogDataGridPanel(
                                 cell_menu.set(None);
                             }
                         },
-                        "Filter Events"
+                        "Filter to this value"
                     }
                     button {
                         class: "btn btn-grid",
@@ -1222,7 +1246,7 @@ pub fn SerilogDataGridPanel(
                             let selected = page_size() == Some(size);
                             rsx! {
                                 button {
-                                    class: if selected { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                    class: if selected { "btn btn-grid is-on" } else { "btn btn-grid" },
                                     onclick: move |_| {
                                         page_size.set(Some(size));
                                         page.set(0);
@@ -1237,7 +1261,7 @@ pub fn SerilogDataGridPanel(
                         let selected = page_size().is_none();
                         rsx! {
                             button {
-                                class: if selected { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                class: if selected { "btn btn-grid is-on" } else { "btn btn-grid" },
                                 onclick: move |_| {
                                     page_size.set(None);
                                     page.set(0);
@@ -1249,7 +1273,7 @@ pub fn SerilogDataGridPanel(
                     }
                 }
                 div { class: "dg-pager-nav",
-                    span { class: "muted", "{range_label} of {matching}" }
+                    span { class: "muted", "{range_label} of {format_count(matching)}" }
                     button {
                         class: "btn btn-grid",
                         disabled: current_page == 0,
@@ -1444,6 +1468,18 @@ fn FilterChips(
                     move |_| { next.columns.path.clear(); on_filters.call(next.clone()); }
                 }}
             }
+            if let Some(label) = crate::filter::period_label(filters.time_from_ms, filters.time_to_ms) {
+                Chip { label, on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.time_from_ms = None; next.time_to_ms = None; on_filters.call(next.clone()); }
+                }}
+            }
+            if !filters.columns.edge.trim().is_empty() {
+                Chip { label: format!("Status: {}", filters.columns.edge), on_remove: {
+                    let mut next = filters.clone();
+                    move |_| { next.columns.edge.clear(); on_filters.call(next.clone()); }
+                }}
+            }
             if filters.http_calls {
                 Chip { label: "HTTP calls".to_string(), on_remove: {
                     let mut next = filters.clone();
@@ -1463,135 +1499,159 @@ fn FilterChips(
 #[component]
 fn Chip(label: String, on_remove: EventHandler<()>) -> Element {
     rsx! {
-        button { class: "filter-chip", onclick: move |_| on_remove.call(()),
-            "{label} ×"
+        button {
+            class: "filter-chip",
+            title: "Remove filter: {label}",
+            onclick: move |_| on_remove.call(()),
+            span { class: "filter-chip-text", "{label}" }
+            span { "aria-hidden": "true", "×" }
+        }
+    }
+}
+
+/// Filters hidden behind "More filters", so its button can show how many are set.
+fn advanced_filter_count(filters: &LogFilters) -> usize {
+    [
+        &filters.query,
+        &filters.date_from,
+        &filters.date_to,
+        &filters.tod_from,
+        &filters.tod_to,
+        &filters.source_context,
+        &filters.property_key,
+        &filters.tenant_id,
+        &filters.user_id,
+        &filters.collection,
+    ]
+    .iter()
+    .filter(|value| !value.trim().is_empty())
+    .count()
+}
+
+#[component]
+fn FilterField(
+    label: &'static str,
+    kind: &'static str,
+    placeholder: &'static str,
+    class: &'static str,
+    value: String,
+    on_input: EventHandler<String>,
+) -> Element {
+    rsx! {
+        label { class: "filter-field {class}",
+            span { "{label}" }
+            input {
+                class: "input",
+                r#type: "{kind}",
+                placeholder: "{placeholder}",
+                value: "{value}",
+                oninput: move |e| on_input.call(e.value()),
+            }
         }
     }
 }
 
 #[component]
-fn EventsInvestigateBar(
+fn AdvancedFilters(
     filters: LogFilters,
-    saved_views: Vec<SavedView>,
-    selected_id: Option<usize>,
     mut view_name: Signal<String>,
     on_filters: EventHandler<LogFilters>,
     on_save_view: EventHandler<String>,
-    on_toggle_bookmark: EventHandler<usize>,
 ) -> Element {
-    let current = filters.clone();
-    let query_error = Query::parse(&filters.query).err();
     rsx! {
-        div { class: "events-investigate",
-            input {
-                id: "events-search",
-                class: "input input-search",
-                r#type: "search",
-                placeholder: "Search message, properties, exception  (* ? wildcards)",
-                value: "{filters.search}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.search = e.value(); on_filters.call(next.clone()); }
-                },
+        div { class: "events-advanced",
+            div { class: "filter-grid",
+                FilterField {
+                    label: "Query", kind: "text", placeholder: "Level = Error and Elapsed > 1000", class: "wide",
+                    value: filters.query.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.query = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "From date", kind: "date", placeholder: "", class: "",
+                    value: filters.date_from.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.date_from = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "To date", kind: "date", placeholder: "", class: "",
+                    value: filters.date_to.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.date_to = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "From time", kind: "time", placeholder: "", class: "",
+                    value: filters.tod_from.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.tod_from = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "To time", kind: "time", placeholder: "", class: "",
+                    value: filters.tod_to.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.tod_to = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "Source context", kind: "text", placeholder: "Wealth.Api", class: "",
+                    value: filters.source_context.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.source_context = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "Property name", kind: "text", placeholder: "MachineName", class: "",
+                    value: filters.property_key.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.property_key = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "Property value", kind: "text", placeholder: "WEB-01", class: "",
+                    value: filters.property_value.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.property_value = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "Tenant ID", kind: "text", placeholder: "", class: "",
+                    value: filters.tenant_id.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.tenant_id = v; on_filters.call(next.clone()); }
+                    },
+                }
+                FilterField {
+                    label: "User ID", kind: "text", placeholder: "", class: "",
+                    value: filters.user_id.clone(),
+                    on_input: {
+                        let mut next = filters.clone();
+                        move |v: String| { next.user_id = v; on_filters.call(next.clone()); }
+                    },
+                }
             }
-            input {
-                class: "input",
-                placeholder: "SourceContext",
-                value: "{filters.source_context}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.source_context = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                r#type: "date",
-                value: "{filters.date_from}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.date_from = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                r#type: "date",
-                value: "{filters.date_to}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.date_to = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                placeholder: "Property",
-                value: "{filters.property_key}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.property_key = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                placeholder: "Value",
-                value: "{filters.property_value}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.property_value = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                placeholder: "TenantId",
-                value: "{filters.tenant_id}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.tenant_id = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                placeholder: "UserId",
-                value: "{filters.user_id}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.user_id = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                r#type: "time",
-                value: "{filters.tod_from}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.tod_from = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input",
-                r#type: "time",
-                value: "{filters.tod_to}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.tod_to = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            input {
-                class: "input input-search",
-                placeholder: "Query: Level = Error and Elapsed > 1000",
-                value: "{filters.query}",
-                oninput: {
-                    let mut next = current.clone();
-                    move |e| { next.query = e.value(); on_filters.call(next.clone()); }
-                },
-            }
-            div { class: "status-chips",
+            div { class: "filter-row",
+                span { class: "filter-row-label", "Blackbox collection" }
                 for name in crate::prefs::BLACKBOX_COLLECTIONS.iter().copied() {
                     {
                         let active = filters.collection == name;
-                        let mut next = current.clone();
+                        let mut next = filters.clone();
                         rsx! {
                             button {
-                                class: if active { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                class: if active { "btn btn-grid is-on" } else { "btn btn-grid" },
+                                "aria-pressed": if active { "true" } else { "false" },
                                 onclick: move |_| {
                                     if next.collection == name {
                                         next.collection.clear();
@@ -1605,68 +1665,91 @@ fn EventsInvestigateBar(
                         }
                     }
                 }
-                for family in ["2xx", "4xx", "5xx", "failed"] {
-                    {
-                        let active = filters.status_family == family;
-                        let mut next = current.clone();
-                        rsx! {
-                            button {
-                                class: if active { "btn btn-grid btn-primary" } else { "btn btn-grid" },
-                                onclick: move |_| {
-                                    if next.status_family == family {
-                                        next.status_family.clear();
-                                    } else {
-                                        next.status_family = family.to_string();
-                                    }
-                                    on_filters.call(next.clone());
-                                },
-                                "{family}"
-                            }
-                        }
-                    }
-                }
-                button {
-                    class: if filters.bookmarked_only { "btn btn-grid btn-primary" } else { "btn btn-grid" },
-                    onclick: {
-                        let mut next = current.clone();
-                        move |_| {
-                            next.bookmarked_only = !next.bookmarked_only;
-                            on_filters.call(next.clone());
-                        }
-                    },
-                    "Bookmarks"
-                }
-                button {
-                    class: "btn btn-grid",
-                    disabled: selected_id.is_none(),
-                    onclick: move |_| {
-                        if let Some(id) = selected_id {
-                            on_toggle_bookmark.call(id);
-                        }
-                    },
-                    "Bookmark selected"
-                }
             }
-            if let Some(err) = query_error {
-                span { class: "muted", "{err}" }
-            }
-            div { class: "saved-views",
+            div { class: "filter-row",
+                span { class: "filter-row-label", "Save as view" }
                 input {
                     class: "input",
-                    placeholder: "Save view as…",
+                    placeholder: "View name",
+                    "aria-label": "View name",
                     value: "{view_name}",
                     oninput: move |e| view_name.set(e.value()),
                 }
                 button {
                     class: "btn btn-grid",
+                    disabled: view_name().trim().is_empty(),
                     onclick: move |_| {
                         let name = view_name().trim().to_string();
                         if !name.is_empty() {
                             on_save_view.call(name);
+                            view_name.set(String::new());
                         }
                     },
                     "Save view"
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn EventsQuickBar(
+    filters: LogFilters,
+    saved_views: Vec<SavedView>,
+    selected_id: Option<usize>,
+    on_filters: EventHandler<LogFilters>,
+    on_toggle_bookmark: EventHandler<usize>,
+) -> Element {
+    let current = filters.clone();
+    rsx! {
+        div { class: "events-quick",
+            span { class: "filter-row-label", "HTTP status" }
+            for family in ["2xx", "4xx", "5xx", "failed"] {
+                {
+                    let active = filters.status_family == family;
+                    let mut next = current.clone();
+                    rsx! {
+                        button {
+                            class: if active { "btn btn-grid is-on" } else { "btn btn-grid" },
+                            "aria-pressed": if active { "true" } else { "false" },
+                            onclick: move |_| {
+                                if next.status_family == family {
+                                    next.status_family.clear();
+                                } else {
+                                    next.status_family = family.to_string();
+                                }
+                                on_filters.call(next.clone());
+                            },
+                            "{family}"
+                        }
+                    }
+                }
+            }
+            span { class: "quick-sep" }
+            button {
+                class: if filters.bookmarked_only { "btn btn-grid is-on" } else { "btn btn-grid" },
+                "aria-pressed": if filters.bookmarked_only { "true" } else { "false" },
+                onclick: {
+                    let mut next = current.clone();
+                    move |_| {
+                        next.bookmarked_only = !next.bookmarked_only;
+                        on_filters.call(next.clone());
+                    }
+                },
+                Icon { name: "bookmark" }
+                "Bookmarks"
+            }
+            if let Some(id) = selected_id {
+                button {
+                    class: "btn btn-grid",
+                    title: "Add or remove a bookmark on the selected event (B)",
+                    onclick: move |_| on_toggle_bookmark.call(id),
+                    "Bookmark selected"
+                }
+            }
+            if !saved_views.is_empty() {
+                span { class: "quick-sep" }
+                span { class: "filter-row-label", "Views" }
                 for view in saved_views {
                     {
                         let saved = view.clone();
@@ -1674,6 +1757,7 @@ fn EventsInvestigateBar(
                         rsx! {
                             button {
                                 class: "btn btn-grid",
+                                title: "Apply saved view",
                                 onclick: move |_| {
                                     apply_saved_filters(&mut next, &saved.filters);
                                     on_filters.call(next.clone());

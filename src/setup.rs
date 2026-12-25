@@ -67,6 +67,155 @@ pub fn SetupPage(
                 }
             }
 
+            if setup().sources.is_empty() && !setup().mongo.enabled {
+                div { class: "card empty-hero setup-empty",
+                    h2 { "No preset folders yet" }
+                    p { "Add each service log folder. After that, Load preset logs picks the latest day automatically." }
+                    span { class: "empty-path", "Example: C:\\Logs\\wealth-online" }
+                }
+            } else {
+                div { class: "setup-list",
+                    for source in setup().sources.iter().cloned() {
+                        {
+                            let id = source.id.clone();
+                            let preview_row = preview
+                                .previews
+                                .iter()
+                                .find(|row| row.source_id == source.id)
+                                .cloned()
+                                .unwrap_or_else(|| SourcePreview {
+                                    source_id: source.id.clone(),
+                                    files: Vec::new(),
+                                    day_label: if source.enabled {
+                                        "Scanning…".into()
+                                    } else {
+                                        "Disabled".into()
+                                    },
+                                    error: None,
+                                });
+                            let files_label = if !source.enabled {
+                                "Disabled".to_string()
+                            } else if let Some(err) = &preview_row.error {
+                                err.clone()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    preview_row.day_label,
+                                    file_names(&preview_row.files)
+                                )
+                            };
+                            let enabled = source.enabled;
+                            let name = source.name.clone();
+                            let path = source.path.clone();
+                            let id_toggle = id.clone();
+                            let id_name = id.clone();
+                            let id_remove = id.clone();
+                            rsx! {
+                                div {
+                                    key: "{id}",
+                                    class: if enabled { "card setup-row" } else { "card setup-row disabled" },
+                                    label { class: "watch-check setup-enable",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked: enabled,
+                                            onchange: move |e| {
+                                                let checked = e.checked();
+                                                setup.with_mut(|s| {
+                                                    if let Some(item) = s.sources.iter_mut().find(|x| x.id == id_toggle) {
+                                                        item.enabled = checked;
+                                                    }
+                                                });
+                                                save_log_setup(&setup());
+                                                on_changed.call(());
+                                                on_load.call(());
+                                            },
+                                        }
+                                    }
+                                    div { class: "setup-row-main",
+                                        input {
+                                            class: "input setup-name",
+                                            value: "{name}",
+                                            onchange: move |e| {
+                                                let value = e.value();
+                                                setup.with_mut(|s| {
+                                                    if let Some(item) = s.sources.iter_mut().find(|x| x.id == id_name) {
+                                                        item.name = value;
+                                                    }
+                                                });
+                                                save_log_setup(&setup());
+                                            },
+                                        }
+                                        div { class: "setup-path", title: "{path}", "{path}" }
+                                        div {
+                                            class: if preview_row.error.is_some() && enabled {
+                                                "setup-files error"
+                                            } else {
+                                                "setup-files"
+                                            },
+                                            "{files_label}"
+                                        }
+                                    }
+                                    button {
+                                        class: "btn watch-danger",
+                                        onclick: move |_| {
+                                            setup.with_mut(|s| s.sources.retain(|x| x.id != id_remove));
+                                            save_log_setup(&setup());
+                                            on_changed.call(());
+                                            on_load.call(());
+                                        },
+                                        "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "setup-toolbar",
+                button {
+                    class: "btn",
+                    disabled: loading,
+                    onclick: move |_| {
+                        spawn(async move {
+                            on_status.call("Choose a log folder…".into());
+                            let dir = last_dir();
+                            let mut dialog = rfd::AsyncFileDialog::new()
+                                .set_title("Add preset log folder");
+                            if dir.exists() {
+                                dialog = dialog.set_directory(&dir);
+                            }
+                            if let Some(handle) = dialog.pick_folder().await {
+                                let path = handle.path().to_path_buf();
+                                last_dir.set(path.clone());
+                                add_source(&mut setup, path);
+                                on_changed.call(());
+                                on_status.call("Preset folder saved.".into());
+                            } else {
+                                on_status.call("Add folder cancelled.".into());
+                            }
+                        });
+                    },
+                    "Add folder"
+                }
+                button {
+                    class: "btn",
+                    disabled: loading,
+                    title: "Add each folder under C:\\Logs that contains JSON logs",
+                    onclick: move |_| {
+                        let added = add_detected(&mut setup, PathBuf::from(DETECT_ROOT).as_path());
+                        if added == 0 {
+                            on_status.call(format!("No new log folders found under {DETECT_ROOT}."));
+                        } else {
+                            on_changed.call(());
+                            on_status.call(format!("Added {added} folder(s) from {DETECT_ROOT}."));
+                        }
+                    },
+                    "Detect C:\\Logs folders"
+                }
+            }
+
+            h2 { class: "section-title setup-heading", "What to load" }
             div { class: "card setup-options",
                 label { class: "watch-check",
                     input {
@@ -143,60 +292,17 @@ pub fn SetupPage(
                     "{preview.summary}"
                 }
                 p { class: "muted",
-                    "Timezone and secret redaction live in the toolbar. Tail follows loaded files every 1.5s."
+                    "Timezone and secret redaction are under Options in the toolbar. Tail follows loaded files every 1.5s. A newer Blackbox document id refreshes the loaded data."
                 }
             }
 
-            div { class: "setup-toolbar",
-                button {
-                    class: "btn btn-primary",
-                    disabled: loading,
-                    onclick: move |_| {
-                        spawn(async move {
-                            on_status.call("Choose a log folder…".into());
-                            let dir = last_dir();
-                            let mut dialog = rfd::AsyncFileDialog::new()
-                                .set_title("Add preset log folder");
-                            if dir.exists() {
-                                dialog = dialog.set_directory(&dir);
-                            }
-                            if let Some(handle) = dialog.pick_folder().await {
-                                let path = handle.path().to_path_buf();
-                                last_dir.set(path.clone());
-                                add_source(&mut setup, path);
-                                on_changed.call(());
-                                on_status.call("Preset folder saved.".into());
-                            } else {
-                                on_status.call("Add folder cancelled.".into());
-                            }
-                        });
-                    },
-                    "Add folder"
-                }
-                button {
-                    class: "btn",
-                    disabled: loading,
-                    title: "Add each folder under C:\\Logs that contains JSON logs",
-                    onclick: move |_| {
-                        let added = add_detected(&mut setup, PathBuf::from(DETECT_ROOT).as_path());
-                        if added == 0 {
-                            on_status.call(format!("No new log folders found under {DETECT_ROOT}."));
-                        } else {
-                            on_changed.call(());
-                            on_status.call(format!("Added {added} folder(s) from {DETECT_ROOT}."));
-                        }
-                    },
-                    "Detect C:\\Logs folders"
-                }
-            }
-
-            div { class: "card setup-options setup-mongo",
-                div { class: "section-head",
-                    h2 { class: "section-title", "Blackbox MongoDB" }
-                    p { class: "section-sub",
+            div {
+                h2 { class: "section-title setup-heading", "Blackbox MongoDB" }
+                p { class: "section-sub",
                         "Read-only. The viewer queries BlackboxLogs by the period above and never writes to MongoDB. Payloads are encrypted; paste the same Base64 key as Blackbox__Encryption__Key. Store credentials in this local Setup form only."
-                    }
                 }
+            }
+            div { class: "card setup-options setup-mongo",
                 label { class: "watch-check",
                     input {
                         r#type: "checkbox",
@@ -313,7 +419,8 @@ pub fn SetupPage(
                             let enabled = mongo.collections.iter().any(|c| c == name);
                             rsx! {
                                 button {
-                                    class: if enabled { "btn btn-grid btn-primary" } else { "btn btn-grid" },
+                                    class: if enabled { "btn btn-grid is-on" } else { "btn btn-grid" },
+                                    "aria-pressed": if enabled { "true" } else { "false" },
                                     onclick: move |_| {
                                         setup.with_mut(|s| {
                                             if let Some(pos) = s.mongo.collections.iter().position(|c| c == name) {
@@ -356,110 +463,6 @@ pub fn SetupPage(
                 }
             }
 
-            if setup().sources.is_empty() && !setup().mongo.enabled {
-                div { class: "card empty-hero setup-empty",
-                    h2 { "No preset folders yet" }
-                    p { "Add each service log folder. After that, Load preset logs picks the latest day automatically." }
-                    span { class: "empty-path", "Example: C:\\Logs\\wealth-online" }
-                }
-            } else {
-                div { class: "setup-list",
-                    for source in setup().sources.iter().cloned() {
-                        {
-                            let id = source.id.clone();
-                            let preview_row = preview
-                                .previews
-                                .iter()
-                                .find(|row| row.source_id == source.id)
-                                .cloned()
-                                .unwrap_or_else(|| SourcePreview {
-                                    source_id: source.id.clone(),
-                                    files: Vec::new(),
-                                    day_label: if source.enabled {
-                                        "Scanning…".into()
-                                    } else {
-                                        "Disabled".into()
-                                    },
-                                    error: None,
-                                });
-                            let files_label = if !source.enabled {
-                                "Disabled".to_string()
-                            } else if let Some(err) = &preview_row.error {
-                                err.clone()
-                            } else {
-                                format!(
-                                    "{} · {}",
-                                    preview_row.day_label,
-                                    file_names(&preview_row.files)
-                                )
-                            };
-                            let enabled = source.enabled;
-                            let name = source.name.clone();
-                            let path = source.path.clone();
-                            let id_toggle = id.clone();
-                            let id_name = id.clone();
-                            let id_remove = id.clone();
-                            rsx! {
-                                div {
-                                    key: "{id}",
-                                    class: if enabled { "card setup-row" } else { "card setup-row disabled" },
-                                    label { class: "watch-check setup-enable",
-                                        input {
-                                            r#type: "checkbox",
-                                            checked: enabled,
-                                            onchange: move |e| {
-                                                let checked = e.checked();
-                                                setup.with_mut(|s| {
-                                                    if let Some(item) = s.sources.iter_mut().find(|x| x.id == id_toggle) {
-                                                        item.enabled = checked;
-                                                    }
-                                                });
-                                                save_log_setup(&setup());
-                                                on_changed.call(());
-                                                on_load.call(());
-                                            },
-                                        }
-                                    }
-                                    div { class: "setup-row-main",
-                                        input {
-                                            class: "input setup-name",
-                                            value: "{name}",
-                                            onchange: move |e| {
-                                                let value = e.value();
-                                                setup.with_mut(|s| {
-                                                    if let Some(item) = s.sources.iter_mut().find(|x| x.id == id_name) {
-                                                        item.name = value;
-                                                    }
-                                                });
-                                                save_log_setup(&setup());
-                                            },
-                                        }
-                                        div { class: "setup-path", title: "{path}", "{path}" }
-                                        div {
-                                            class: if preview_row.error.is_some() && enabled {
-                                                "setup-files error"
-                                            } else {
-                                                "setup-files"
-                                            },
-                                            "{files_label}"
-                                        }
-                                    }
-                                    button {
-                                        class: "btn watch-danger",
-                                        onclick: move |_| {
-                                            setup.with_mut(|s| s.sources.retain(|x| x.id != id_remove));
-                                            save_log_setup(&setup());
-                                            on_changed.call(());
-                                            on_load.call(());
-                                        },
-                                        "Remove"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

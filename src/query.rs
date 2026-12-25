@@ -65,7 +65,7 @@ fn split_top(input: &str, keyword: &str) -> Vec<String> {
     let mut i = 0usize;
     let bytes = lower.as_bytes();
     while i < bytes.len() {
-        if lower[i..].starts_with(&needle) {
+        if bytes[i..].starts_with(needle.as_bytes()) {
             parts.push(input[start..i].trim().to_string());
             i += needle.len();
             start = i;
@@ -88,27 +88,35 @@ fn parse_clause(raw: &str) -> Result<Clause, String> {
     ];
     let lower = raw.to_ascii_lowercase();
     if let Some(idx) = lower.find(" like ") {
-        return Ok(Clause {
-            field: raw[..idx].trim().to_string(),
-            cmp: Cmp::Like,
-            value: unquote(raw[idx + 6..].trim()),
-        });
+        return build_clause(&raw[..idx], Cmp::Like, &raw[idx + 6..]);
     }
     for (token, cmp) in ops {
         if let Some(idx) = raw.find(token) {
-            return Ok(Clause {
-                field: raw[..idx].trim().to_string(),
-                cmp,
-                value: unquote(raw[idx + token.len()..].trim()),
-            });
+            return build_clause(&raw[..idx], cmp, &raw[idx + token.len()..]);
         }
     }
-    Err(format!("Could not parse query clause: {raw}"))
+    Err(format!("\"{raw}\" needs a comparison such as = or like"))
+}
+
+fn build_clause(field: &str, cmp: Cmp, value: &str) -> Result<Clause, String> {
+    let (field, value) = (field.trim(), value.trim());
+    if field.is_empty() {
+        return Err("add a field name before the comparison".into());
+    }
+    if value.is_empty() {
+        return Err(format!("add a value for {field}"));
+    }
+    Ok(Clause {
+        field: field.to_string(),
+        cmp,
+        value: unquote(value),
+    })
 }
 
 fn unquote(value: &str) -> String {
     let v = value.trim();
-    if (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"')) {
+    let quoted = (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"'));
+    if quoted && v.len() >= 2 {
         v[1..v.len() - 1].to_string()
     } else {
         v.to_string()
@@ -187,5 +195,19 @@ mod tests {
         assert!(q.matches(&entry));
         let miss = Query::parse("Level = Information").unwrap();
         assert!(!miss.matches(&entry));
+    }
+
+    #[test]
+    fn half_typed_query_does_not_panic() {
+        for input in ["Level = '", "Level = \"", "Message = café and Level = Error", "é"] {
+            let _ = Query::parse(input);
+        }
+    }
+
+    #[test]
+    fn clause_without_field_or_value_is_an_error() {
+        assert!(Query::parse("Level = ").is_err());
+        assert!(Query::parse("= Error").is_err());
+        assert!(Query::parse("Exception = ''").is_ok());
     }
 }

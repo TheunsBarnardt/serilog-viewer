@@ -7,6 +7,7 @@ use crate::stats::{
     compute_endpoint_candles, AnalyticsRange, ApiAnalytics, ApiEndpointSummary,
     ANALYTICS_PERIOD_MINUTES,
 };
+use crate::ui::{format_count, Icon};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 
@@ -99,7 +100,8 @@ pub fn AnalyticsPage(
                     span { class: "api-list-title", "API endpoints" }
                     span { class: "api-list-count", "{endpoints.len()}" }
                     button {
-                        class: "btn",
+                        class: "btn btn-grid",
+                        title: "Export every endpoint to CSV",
                         disabled: endpoints.is_empty(),
                         onclick: {
                             let rows = endpoints.to_vec();
@@ -110,12 +112,13 @@ pub fn AnalyticsPage(
                                 });
                             }
                         },
-                        "Export table"
+                        Icon { name: "download" }
+                        "Export"
                     }
                 }
                 if endpoints.is_empty() {
                     div { class: "api-list-empty",
-                        "No timed HTTP calls in the current filter. Load logs that include RequestPath and Elapsed."
+                        "No timed HTTP calls in the loaded logs. Load logs that include RequestPath and Elapsed."
                     }
                 } else {
                     div { class: "api-list-scroll",
@@ -195,6 +198,7 @@ fn EndpointChart(
             div { class: "analytics-header",
                 div { class: "analytics-title-block",
                     h2 { class: "analytics-title", title: "{key}", "{key}" }
+                    div { class: "analytics-actions",
                     button {
                         class: "btn api-filter-cta",
                         title: "Open Events filtered to this endpoint",
@@ -203,6 +207,23 @@ fn EndpointChart(
                         },
                         FilterIcon {}
                         "View in Events"
+                    }
+                        button {
+                            class: "btn api-filter-cta",
+                            onclick: {
+                                let key = key.clone();
+                                let stats = stats.clone();
+                                move |_| {
+                                    let key = key.clone();
+                                    let stats = stats.clone();
+                                    spawn(async move {
+                                        export_analytics_csv(key, stats).await;
+                                    });
+                                }
+                            },
+                            Icon { name: "download" }
+                            "Export endpoint"
+                        }
                     }
                 }
                 div { class: "analytics-price",
@@ -249,22 +270,7 @@ fn EndpointChart(
                 }
             }
             div { class: "analytics-stats",
-                button {
-                    class: "btn",
-                    onclick: {
-                        let key = key.clone();
-                        let stats = stats.clone();
-                        move |_| {
-                            let key = key.clone();
-                            let stats = stats.clone();
-                            spawn(async move {
-                                export_analytics_csv(key, stats).await;
-                            });
-                        }
-                    },
-                    "Export endpoint"
-                }
-                AnalyticsStat { label: "Calls", value: format!("{}", stats.call_count) }
+                AnalyticsStat { label: "Calls", value: format_count(stats.call_count) }
                 AnalyticsStat {
                     label: "Avg latency",
                     value: format!("{:.1} ms", stats.avg_ms),
@@ -313,11 +319,11 @@ fn ApiListRow(
                 },
                 div { class: "api-row-top",
                     span { class: "api-row-key", "{endpoint.key}" }
-                    span { class: "api-row-avg", "{endpoint.avg_ms:.1}" }
+                    span { class: "api-row-avg", "{endpoint.avg_ms:.1} ms" }
                 }
                 div { class: "api-row-bottom",
                     Sparkline { points: endpoint.sparkline.clone() }
-                    span { class: "api-row-vol", "{endpoint.call_count}" }
+                    span { class: "api-row-vol", "{format_count(endpoint.call_count)} calls" }
                 }
             }
             div { class: "api-row-actions",

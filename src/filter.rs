@@ -858,7 +858,7 @@ fn glob_match(text: &str, pattern: &str) -> bool {
     pi == pattern.len()
 }
 
-fn period_label(from_ms: Option<i64>, to_ms: Option<i64>) -> Option<String> {
+pub(crate) fn period_label(from_ms: Option<i64>, to_ms: Option<i64>) -> Option<String> {
     let (from_ms, to_ms) = (from_ms?, to_ms?);
     let offset = chrono::Local::now().offset().fix();
     let from = offset.timestamp_millis_opt(from_ms).single()?;

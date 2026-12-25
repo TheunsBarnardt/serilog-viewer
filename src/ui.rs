@@ -1,0 +1,150 @@
+//! Small shared UI pieces: inline icons, dropdown menu, clipboard.
+
+use dioxus::prelude::*;
+
+/// Stroke icon on a 24px grid. Unknown names render an empty icon.
+#[component]
+pub fn Icon(name: &'static str) -> Element {
+    let d = match name {
+        "summary" => "M4 4h6v8H4zM14 4h6v4h-6zM14 12h6v8h-6zM4 16h6v4H4z",
+        "events" => "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
+        "errors" => "M12 4 2.5 20h19zM12 10v4M12 17h.01",
+        "analytics" => "M4 4v16h16M8 15l4-5 3 3 5-7",
+        "watch" => "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+        "setup" => "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.5v5M8 14.5v5",
+        "detail" => "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4.5 4.5M11 8v6M8 11h6",
+        "search" => "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4.5 4.5",
+        "refresh" => "M20 11a8 8 0 0 0-14.5-4L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14.5 4l1.5-1.5M20 20v-4.5h-4.5",
+        "folder" => "M3 6h6l2 2.5h10V19H3z",
+        "filter" => "M3 5h18l-7 8.5V20l-4-2v-4.5z",
+        "columns" => "M4 5h16v14H4zM9.5 5v14M14.5 5v14",
+        "download" => "M12 4v11M7 10.5l5 5 5-5M4 20h16",
+        "latest" => "M12 4v11M7 10.5l5 5 5-5M6 20h12",
+        "copy" => "M9 9h11v11H9zM5 15H4V4h11v1",
+        "bookmark" => "M6 4h12v16l-6-4.5L6 20z",
+        "chevron-down" => "M6 9l6 6 6-6",
+        "chevron-left" => "M15 6l-6 6 6 6",
+        "chevron-right" => "M9 6l6 6-6 6",
+        _ => "",
+    };
+    rsx! {
+        svg {
+            class: "icon",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.8",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+            "aria-hidden": "true",
+            path { d: "{d}" }
+        }
+    }
+}
+
+/// Button that opens a panel. Any click inside the panel closes it, unless the
+/// child stops propagation (see [`MenuStay`]).
+#[component]
+pub fn Menu(
+    label: String,
+    icon: &'static str,
+    #[props(default)] title: String,
+    #[props(default)] disabled: bool,
+    children: Element,
+) -> Element {
+    let mut open = use_signal(|| false);
+    rsx! {
+        div {
+            class: "menu",
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    open.set(false);
+                }
+            },
+            button {
+                r#type: "button",
+                class: if open() { "btn is-on" } else { "btn" },
+                title: "{title}",
+                disabled,
+                "aria-haspopup": "true",
+                "aria-expanded": if open() { "true" } else { "false" },
+                onclick: move |_| open.toggle(),
+                Icon { name: icon }
+                "{label}"
+                Icon { name: "chevron-down" }
+            }
+            if open() {
+                div { class: "menu-backdrop", onclick: move |_| open.set(false) }
+                div { class: "menu-panel", onclick: move |_| open.set(false), {children} }
+            }
+        }
+    }
+}
+
+/// Menu row that keeps the panel open when used (toggles, selects).
+#[component]
+pub fn MenuStay(children: Element) -> Element {
+    rsx! {
+        div { class: "menu-stay", onclick: move |e| e.stop_propagation(), {children} }
+    }
+}
+
+/// Copy text to the clipboard.
+///
+/// The WebView origin is not a secure context, so `navigator.clipboard` is
+/// undefined there. Fall back to a temporary textarea and `execCommand`.
+pub fn copy_text(text: &str) {
+    let literal = js_string(text);
+    let _ = document::eval(&format!(
+        r#"
+        const text = {literal};
+        const legacy = () => {{
+          const el = document.createElement('textarea');
+          el.value = text;
+          el.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+          document.body.appendChild(el);
+          el.select();
+          document.execCommand('copy');
+          el.remove();
+        }};
+        if (navigator.clipboard) navigator.clipboard.writeText(text).catch(legacy); else legacy();
+        "#
+    ));
+}
+
+/// JSON strings are valid JS string literals, including newlines and quotes.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// `1234567` → `1,234,567`.
+pub fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut grouped = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    grouped.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_string_escapes_newlines_and_quotes() {
+        let out = js_string("Boom: 'x' \"y\"\r\n   at C:\\app");
+        assert!(!out.contains('\n') && !out.contains('\r'));
+        assert_eq!(out, r#""Boom: 'x' \"y\"\r\n   at C:\\app""#);
+    }
+
+    #[test]
+    fn format_count_groups_thousands() {
+        assert_eq!(format_count(7), "7");
+        assert_eq!(format_count(3845), "3,845");
+        assert_eq!(format_count(1234567), "1,234,567");
+    }
+}

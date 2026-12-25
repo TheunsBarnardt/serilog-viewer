@@ -5,7 +5,7 @@ use crate::format::render_message;
 use crate::model::{LogEntry, LogLevel};
 use crate::prefs::{LoadPeriod, LogSetup, MongoSource};
 use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
-use mongodb::bson::{doc, Bson, Document};
+use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
 use mongodb::options::ClientOptions;
 use mongodb::sync::Client;
 use serde_json::{json, Map, Value};
@@ -126,11 +126,23 @@ pub fn test_connection(source: &MongoSource) -> Result<String, String> {
 }
 
 pub fn load_blackbox(setup: &LogSetup, tz_offset_minutes: i32) -> MongoLoadResult {
+    load_blackbox_since(setup, tz_offset_minutes, None)
+}
+
+/// Seconds of overlap so slightly late Blackbox inserts are not missed.
+pub const TAIL_OVERLAP_SECS: i64 = 5;
+
+/// Re-query BlackboxLogs from `since` (minus a short overlap) through the period window.
+pub fn load_blackbox_since(
+    setup: &LogSetup,
+    tz_offset_minutes: i32,
+    since: Option<DateTime<Utc>>,
+) -> MongoLoadResult {
     let source = &setup.mongo;
     if !source.enabled {
         return MongoLoadResult::default();
     }
-    match load_blackbox_inner(source, setup, tz_offset_minutes) {
+    match load_blackbox_inner(source, setup, tz_offset_minutes, since) {
         Ok(result) => result,
         Err(err) => MongoLoadResult {
             errors: vec![err],
@@ -140,10 +152,152 @@ pub fn load_blackbox(setup: &LogSetup, tz_offset_minutes: i32) -> MongoLoadResul
     }
 }
 
+pub fn mongo_document_id(entry: &crate::model::LogEntry) -> Option<String> {
+    let value = entry.raw_value();
+    value
+        .get("_id")
+        .and_then(|id| {
+            id.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| id.get("$oid").and_then(|oid| oid.as_str()).map(|s| s.to_string()))
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// Latest ObjectId hex per Blackbox collection from already loaded entries.
+pub fn latest_mongo_ids(entries: &[crate::model::LogEntry]) -> BTreeMap<String, String> {
+    let mut latest = BTreeMap::new();
+    for entry in entries.iter().filter(|e| is_mongo_entry(e)) {
+        let Some(collection) = entry.collection_name().map(|s| s.to_string()).or_else(|| {
+            entry
+                .source_path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        }) else {
+            continue;
+        };
+        let Some(id) = mongo_document_id(entry) else {
+            continue;
+        };
+        latest
+            .entry(collection)
+            .and_modify(|current: &mut String| {
+                if id > *current {
+                    *current = id.clone();
+                }
+            })
+            .or_insert(id);
+    }
+    latest
+}
+
+/// Pull Blackbox inserts newer than the loaded ObjectIds. Empty collections are
+/// re-queried for the current period so the first document can trigger a refresh.
+pub fn tail_blackbox(
+    setup: &LogSetup,
+    tz_offset_minutes: i32,
+    existing: &[crate::model::LogEntry],
+) -> MongoLoadResult {
+    let source = &setup.mongo;
+    if !source.enabled {
+        return MongoLoadResult::default();
+    }
+    match tail_blackbox_inner(source, setup, tz_offset_minutes, existing) {
+        Ok(result) => result,
+        Err(err) => MongoLoadResult {
+            errors: vec![err],
+            summary: "MongoDB tail failed.".into(),
+            ..Default::default()
+        },
+    }
+}
+
+fn tail_blackbox_inner(
+    source: &MongoSource,
+    setup: &LogSetup,
+    tz_offset_minutes: i32,
+    existing: &[crate::model::LogEntry],
+) -> Result<MongoLoadResult, String> {
+    let client = connect(source)?;
+    let db = client.database(&source.database);
+    let latest_day = if setup.period == LoadPeriod::LatestDay {
+        latest_document_day(&db, source, tz_offset_minutes)?
+    } else {
+        None
+    };
+    let window = period_window(setup, tz_offset_minutes, latest_day);
+    let last_ids = latest_mongo_ids(existing);
+    let cap = source.max_docs_per_collection.max(1);
+    let mut entries = Vec::new();
+    let mut sources = Vec::new();
+    let mut errors = Vec::new();
+
+    for collection in source.enabled_collections() {
+        let after_id = last_ids.get(collection).map(String::as_str);
+        match query_collection_tail(&db, source, collection, &window, after_id, cap) {
+            Ok(mut part) => {
+                part.retain(|entry| entry_in_window(entry, &window));
+                if !part.is_empty() {
+                    sources.push(mongo_source_path(&source.database, collection));
+                }
+                entries.append(&mut part);
+            }
+            Err(err) => errors.push(format!("{collection}: {err}")),
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a.timestamp
+            .cmp(&b.timestamp)
+            .then_with(|| a.source_file.cmp(&b.source_file))
+    });
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.id = i;
+    }
+
+    Ok(MongoLoadResult {
+        summary: if entries.is_empty() {
+            String::new()
+        } else {
+            format!("{} new Blackbox event(s)", entries.len())
+        },
+        entries,
+        sources,
+        errors,
+    })
+}
+
+fn entry_in_window(entry: &crate::model::LogEntry, window: &TimeWindow) -> bool {
+    match entry.timestamp {
+        Some(ts) => {
+            let utc = ts.with_timezone(&Utc);
+            utc >= window.start && utc < window.end
+        }
+        None => true,
+    }
+}
+
+/// Tighten a period window so tail only asks for documents near the last seen timestamp.
+pub fn tail_since_window(
+    mut window: TimeWindow,
+    since: Option<DateTime<Utc>>,
+    overlap_secs: i64,
+) -> TimeWindow {
+    if let Some(since) = since {
+        let start = since - Duration::seconds(overlap_secs);
+        if start > window.start && start < window.end {
+            window.start = start;
+        }
+    }
+    window
+}
+
 fn load_blackbox_inner(
     source: &MongoSource,
     setup: &LogSetup,
     tz_offset_minutes: i32,
+    since: Option<DateTime<Utc>>,
 ) -> Result<MongoLoadResult, String> {
     let client = connect(source)?;
     let db = client.database(&source.database);
@@ -152,7 +306,11 @@ fn load_blackbox_inner(
     } else {
         None
     };
-    let window = period_window(setup, tz_offset_minutes, latest);
+    let window = tail_since_window(
+        period_window(setup, tz_offset_minutes, latest),
+        since,
+        TAIL_OVERLAP_SECS,
+    );
     let mut entries = Vec::new();
     let mut sources = Vec::new();
     let mut errors = Vec::new();
@@ -291,6 +449,41 @@ fn latest_document_day(
     }))
 }
 
+fn query_collection_tail(
+    db: &mongodb::sync::Database,
+    source: &MongoSource,
+    collection: &str,
+    window: &TimeWindow,
+    after_id: Option<&str>,
+    cap: usize,
+) -> Result<Vec<LogEntry>, String> {
+    let coll = db.collection::<Document>(collection);
+    let filter = if let Some(after_id) = after_id {
+        match ObjectId::parse_str(after_id) {
+            Ok(oid) => {
+                let id_clause = doc! { "_id": { "$gt": oid } };
+                let extra = build_filter(None, None, source);
+                if extra.is_empty() {
+                    id_clause
+                } else {
+                    doc! { "$and": [id_clause, extra] }
+                }
+            }
+            Err(_) => build_filter(Some(window), None, source),
+        }
+    } else {
+        build_filter(Some(window), None, source)
+    };
+    let cursor = coll
+        .find(filter)
+        .sort(doc! { "_id": 1 })
+        .limit(cap as i64)
+        .run()
+        .map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
+
+    map_cursor(cursor, source, collection)
+}
+
 fn query_collection(
     db: &mongodb::sync::Database,
     source: &MongoSource,
@@ -307,6 +500,15 @@ fn query_collection(
         .limit(cap as i64)
         .run()
         .map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
+
+    map_cursor(cursor, source, collection)
+}
+
+fn map_cursor(
+    cursor: mongodb::sync::Cursor<Document>,
+    source: &MongoSource,
+    collection: &str,
+) -> Result<Vec<LogEntry>, String> {
 
     let origin = Arc::new(mongo_source_path(&source.database, collection));
     let mut entries = Vec::new();
@@ -1155,5 +1357,53 @@ mod tests {
         assert!(rendered.contains("Timestamp"));
         assert!(rendered.contains("TimestampUtc"));
         assert!(rendered.contains("trace-1"));
+    }
+
+    #[test]
+    fn tail_window_starts_near_last_seen_timestamp() {
+        let setup = LogSetup {
+            period: LoadPeriod::Today,
+            ..LogSetup::default()
+        };
+        let window = period_window(&setup, 120, None);
+        let since = window.start + Duration::hours(3);
+        let tailored = tail_since_window(window.clone(), Some(since), TAIL_OVERLAP_SECS);
+        assert_eq!(tailored.start, since - Duration::seconds(TAIL_OVERLAP_SECS));
+        assert_eq!(tailored.end, window.end);
+        let unchanged = tail_since_window(window.clone(), None, TAIL_OVERLAP_SECS);
+        assert_eq!(unchanged.start, window.start);
+    }
+
+    #[test]
+    fn latest_mongo_ids_tracks_newest_object_id_per_collection() {
+        let older = map_document(
+            "api_requests",
+            "BlackboxLogs",
+            &json!({
+                "_id": "6b2de326080b713503bb847a",
+                "TimestampUtc": "2026-12-25T03:29:41Z",
+                "RequestPath": "/a"
+            }),
+            origin("api_requests"),
+            0,
+        )
+        .unwrap();
+        let newer = map_document(
+            "api_requests",
+            "BlackboxLogs",
+            &json!({
+                "_id": "6b2de335080b713503bb847f",
+                "TimestampUtc": "2026-12-25T03:29:56Z",
+                "RequestPath": "/b"
+            }),
+            origin("api_requests"),
+            1,
+        )
+        .unwrap();
+        let ids = latest_mongo_ids(&[older, newer]);
+        assert_eq!(
+            ids.get("api_requests").map(String::as_str),
+            Some("6b2de335080b713503bb847f")
+        );
     }
 }

@@ -24,6 +24,7 @@ mod prefs;
 mod setup;
 mod sources;
 mod stats;
+mod ui;
 mod watch;
 
 use crate::analytics::AnalyticsPage;
@@ -36,7 +37,8 @@ use serde_json::Value as JsonValue;
 use crate::grid_view::SerilogDataGridPanel;
 use crate::load::{expand_loaded_files, load_paths_incremental, IncrementalPrev, LoadResult};
 use crate::mongo::{
-    append_missing_trace_events, fetch_trace, is_mongo_entry, load_blackbox, merge_entries,
+    append_missing_trace_events, fetch_trace, is_mongo_entry, is_mongo_path, load_blackbox,
+    merge_entries, tail_blackbox,
 };
 use crate::model::LogEntry;
 use crate::prefs::{
@@ -46,6 +48,7 @@ use crate::setup::SetupPage;
 use crate::sources::{preview_source, resolve_log_setup};
 use crate::watch::compute_watch_matches;
 use crate::stats::{compute, Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
+use crate::ui::{format_count, Icon, Menu, MenuStay};
 use crate::watch::WatchPage;
 use dioxus::prelude::*;
 use std::path::PathBuf;
@@ -121,6 +124,7 @@ fn App() -> Element {
     let mut redact = use_signal(|| load_ui_prefs().redact_secrets);
     let mut tz_offset = use_signal(|| load_ui_prefs().tz_offset_minutes);
     let mut fetched_trace = use_signal(|| None::<String>);
+    let mut last_updated = use_signal(|| None::<chrono::DateTime<chrono::Utc>>);
 
     use_effect(move || {
         if startup_done() {
@@ -139,6 +143,7 @@ fn App() -> Element {
                     &mut loaded_from_setup,
                     &mut folder_tail,
                     &mut fetched_trace,
+                    &mut last_updated,
                 )
                 .await;
             });
@@ -152,34 +157,25 @@ fn App() -> Element {
                 if tail_paused() || !load_ui_prefs().tail_enabled || loading() {
                     continue;
                 }
-                let Some(app) = data() else { continue };
-                if last_watch_matches() == 0 {
-                    last_watch_matches.set(watch_match_total(&app.entries));
-                }
-                let paths = resolve_tail_paths(&app, loaded_from_setup(), folder_tail());
-                if paths.is_empty() {
+                if data().is_none() {
                     continue;
                 }
-                let outcome = apply_tail_refresh(
-                    paths,
+                run_live_refresh(
+                    false,
+                    loaded_from_setup(),
+                    folder_tail(),
+                    follow_tail(),
+                    view(),
                     &mut data,
                     &mut status,
+                    &mut selected_id,
                     &mut new_errors,
                     &mut last_error_count,
                     &mut last_watch_matches,
+                    &mut follow_tick,
+                    &mut last_updated,
                 )
                 .await;
-                if outcome.grew && follow_tail() {
-                    if let Some(app) = data() {
-                        if let Some(last) = app.entries.last() {
-                            selected_id.set(Some(last.id));
-                        }
-                    }
-                    follow_tick.set(follow_tick().wrapping_add(1));
-                    if view() == AppView::Events {
-                        status.set("Following new events.".into());
-                    }
-                }
             }
         });
     });
@@ -236,11 +232,26 @@ fn App() -> Element {
         });
     });
 
+    use_effect(move || {
+        if view() == AppView::Errors && new_errors() > 0 {
+            new_errors.set(0);
+        }
+    });
+
     // Indices only — never clone LogEntry for the filtered set.
+    // Events filters stay on Events / Event analysis. Other screens use every loaded event.
     let mut filtered_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
+    let mut all_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
     let mut aggregates = use_signal(|| Arc::new(Aggregates::default()));
     let mut filter_gen = use_signal(|| 0u64);
-    let mut stats_key = use_signal(|| None::<(usize, usize, LogFilters)>);
+    let mut stats_key = use_signal(|| None::<(usize, usize)>);
+
+    use_effect(move || {
+        match data() {
+            Some(app) => all_indices.set(Arc::new((0..app.entries.len()).collect())),
+            None => all_indices.set(Arc::new(Vec::new())),
+        }
+    });
 
     use_effect(move || {
         let mut eval = document::eval(
@@ -252,6 +263,9 @@ fn App() -> Element {
                 if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
                   if (e.key !== 'Escape') return;
                 }
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+                if (e.key === 'Enter' && tag === 'BUTTON') return;
+                if (e.key === 'Escape' && document.querySelector('.menu-panel')) return;
                 try { dioxus.send({ key: e.key }); } catch (_) {}
               });
             }
@@ -274,17 +288,16 @@ fn App() -> Element {
                     "j" | "k" => {
                         let ids = filtered_indices();
                         if ids.is_empty() { continue; }
-                        let current = selected_id().unwrap_or(ids[0]);
-                        let pos = ids.iter().position(|&i| i == current).unwrap_or(0);
-                        let next = if key == "j" {
-                            ids.get(pos + 1).copied().unwrap_or(current)
-                        } else {
-                            pos.checked_sub(1).and_then(|p| ids.get(p).copied()).unwrap_or(current)
+                        let pos = selected_id().and_then(|id| ids.iter().position(|&i| i == id));
+                        let next = match pos {
+                            Some(p) if key == "j" => (p + 1).min(ids.len() - 1),
+                            Some(p) => p.saturating_sub(1),
+                            None => 0,
                         };
-                        selected_id.set(Some(next));
+                        selected_id.set(Some(ids[next]));
                     }
                     "Enter" => {
-                        if selected_id().is_some() {
+                        if selected_id().is_some_and(|id| filtered_indices().contains(&id)) {
                             view.set(AppView::EventDetail);
                         }
                     }
@@ -346,18 +359,7 @@ fn App() -> Element {
             if *filter_gen.peek() != gen {
                 return;
             }
-            filtered_indices.set(indices.clone());
-            if *view.peek() != AppView::Overview {
-                return;
-            }
-            compute_overview_stats(
-                entries,
-                indices,
-                next_filters,
-                stats_key,
-                aggregates,
-            )
-            .await;
+            filtered_indices.set(indices);
         });
     });
 
@@ -369,24 +371,24 @@ fn App() -> Element {
             return;
         };
         let entries = app.entries.clone();
-        let indices = filtered_indices();
-        let mut next_filters = filters();
-        next_filters.tz_offset_minutes = tz_offset();
+        let indices = all_indices();
+        if indices.len() != entries.len() {
+            return;
+        }
         spawn(async move {
-            compute_overview_stats(entries, indices, next_filters, stats_key, aggregates).await;
+            compute_overview_stats(entries, indices, stats_key, aggregates).await;
         });
     });
 
-    // Warm the full index in the background after loading files. Don't re-index
-    // on every keystroke in Events; build a filtered index when Analytics opens.
+    // Warm Analytics from every loaded event. Events filters do not apply here.
     let analytics = use_resource(move || {
         let entries = data.read().as_ref().map(|app| app.entries.clone());
-        let indices = filtered_indices();
+        let indices = all_indices();
         async move {
             let Some(entries) = entries else {
                 return Ok(stats::ApiAnalytics::default());
             };
-            if indices.len() != entries.len() && view() != AppView::Analytics {
+            if indices.len() != entries.len() {
                 return Ok(stats::ApiAnalytics::default());
             }
             tokio::task::spawn_blocking(move || {
@@ -469,7 +471,14 @@ fn App() -> Element {
 
     let file_count = data().map(|d| d.files.len()).unwrap_or(0);
     let event_count = data().map(|d| d.entries.len()).unwrap_or(0);
-    let filtered_count = filtered_indices().len();
+    let last_updated_label = last_updated()
+        .map(|ts| format_last_updated(ts, tz_offset()))
+        .unwrap_or_default();
+    // The skipped-lines panel covers every page, so navigation also closes it.
+    let mut go = move |next: AppView| {
+        show_skipped.set(false);
+        view.set(next);
+    };
 
     rsx! {
         document::Style { { MAIN_CSS } }
@@ -485,68 +494,39 @@ fn App() -> Element {
                         span { class: "brand-sub", "errors · slow calls · traces" }
                     }
                 }
-                div { class: "nav-label", "Workspace" }
-                button {
-                    class: if view() == AppView::Overview { "nav-item active" } else { "nav-item" },
-                    onclick: move |_| view.set(AppView::Overview),
-                    span { class: "nav-dot" }
-                    if new_errors() > 0 {
-                        "Summary ({new_errors()})"
-                    } else {
-                        "Summary"
+                nav { class: "nav-list", "aria-label": "Workspace",
+                    NavItem { icon: "summary", label: "Summary", active: view() == AppView::Overview, on_click: move |_| go(AppView::Overview) }
+                    NavItem { icon: "events", label: "Events", active: view() == AppView::Events, on_click: move |_| go(AppView::Events) }
+                    NavItem {
+                        icon: "detail",
+                        label: "Event analysis",
+                        active: view() == AppView::EventDetail,
+                        disabled: selected_id().is_none(),
+                        on_click: move |_| go(AppView::EventDetail),
                     }
-                }
-                button {
-                    class: if view() == AppView::Events { "nav-item active" } else { "nav-item" },
-                    onclick: move |_| view.set(AppView::Events),
-                    span { class: "nav-dot" }
-                    "Events"
-                }
-                button {
-                    class: if view() == AppView::Errors { "nav-item active" } else { "nav-item" },
-                    onclick: move |_| view.set(AppView::Errors),
-                    span { class: "nav-dot" }
-                    if new_errors() > 0 {
-                        "Errors ({new_errors()})"
-                    } else {
-                        "Errors"
+                    NavItem {
+                        icon: "errors",
+                        label: "Errors",
+                        active: view() == AppView::Errors,
+                        badge: new_errors(),
+                        on_click: move |_| go(AppView::Errors),
                     }
+                    NavItem { icon: "analytics", label: "Analytics", active: view() == AppView::Analytics, on_click: move |_| go(AppView::Analytics) }
+                    NavItem { icon: "watch", label: "Watch", active: view() == AppView::Watch, on_click: move |_| go(AppView::Watch) }
+                    NavItem { icon: "setup", label: "Setup", active: view() == AppView::Setup, on_click: move |_| go(AppView::Setup) }
                 }
-                button {
-                    class: if view() == AppView::Analytics { "nav-item active" } else { "nav-item" },
-                    onclick: move |_| view.set(AppView::Analytics),
-                    span { class: "nav-dot" }
-                    "Analytics"
-                }
-                button {
-                    class: if view() == AppView::Watch { "nav-item active" } else { "nav-item" },
-                    onclick: move |_| view.set(AppView::Watch),
-                    span { class: "nav-dot" }
-                    if new_errors() > 0 {
-                        "Watch ({new_errors()})"
-                    } else {
-                        "Watch"
-                    }
-                }
-                button {
-                    class: if view() == AppView::Setup { "nav-item active" } else { "nav-item" },
-                    onclick: move |_| view.set(AppView::Setup),
-                    span { class: "nav-dot" }
-                    "Setup"
-                }
-                button {
-                    class: if view() == AppView::EventDetail { "nav-item active" } else { "nav-item" },
-                    disabled: selected_id().is_none(),
-                    onclick: move |_| {
-                        if selected_id().is_some() {
-                            view.set(AppView::EventDetail);
-                        }
-                    },
-                    span { class: "nav-dot" }
-                    "Event analysis"
+                div { class: "sidebar-keys",
+                    span { kbd { "/" } "Search" }
+                    span { kbd { "J" } kbd { "K" } "Move" }
+                    span { kbd { "Enter" } "Open" }
+                    span { kbd { "B" } "Bookmark" }
                 }
                 div { class: "sidebar-foot",
-                    "Local files and MongoDB · no upload"
+                    if event_count > 0 {
+                        strong { "{format_count(event_count)} events" }
+                        span { "from {file_count} source(s)" }
+                    }
+                    span { "Local only, nothing is uploaded" }
                 }
             }
 
@@ -554,9 +534,8 @@ fn App() -> Element {
                 Toolbar {
                     loading: loading(),
                     status: status(),
+                    last_updated: last_updated_label,
                     file_count,
-                    event_count,
-                    filtered_count,
                     page_title: match view() {
                         AppView::EventDetail => "Event analysis".to_string(),
                         AppView::Events => "Events".to_string(),
@@ -581,6 +560,7 @@ fn App() -> Element {
                                 &mut loaded_from_setup,
                                 &mut folder_tail,
                                 &mut fetched_trace,
+                                &mut last_updated,
                             )
                             .await;
                         });
@@ -603,7 +583,7 @@ fn App() -> Element {
                                 }
                                 loaded_from_setup.set(false);
                                 folder_tail.set(None);
-                                apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace).await;
+                                apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
                             } else {
                                 loading.set(false);
                                 status.set("Open cancelled.".into());
@@ -632,6 +612,31 @@ fn App() -> Element {
                             }
                         });
                     },
+                    on_refresh: move |_| {
+                        spawn(async move {
+                            if loading() {
+                                return;
+                            }
+                            loading.set(true);
+                            run_live_refresh(
+                                true,
+                                loaded_from_setup(),
+                                folder_tail(),
+                                follow_tail(),
+                                view(),
+                                &mut data,
+                                &mut status,
+                                &mut selected_id,
+                                &mut new_errors,
+                                &mut last_error_count,
+                                &mut last_watch_matches,
+                                &mut follow_tick,
+                                &mut last_updated,
+                            )
+                            .await;
+                            loading.set(false);
+                        });
+                    },
                     on_reload: move |_| {
                         if loaded_from_setup() {
                             spawn(async move {
@@ -644,6 +649,7 @@ fn App() -> Element {
                                     &mut loaded_from_setup,
                                     &mut folder_tail,
                                     &mut fetched_trace,
+                                    &mut last_updated,
                                 )
                                 .await;
                             });
@@ -660,71 +666,85 @@ fn App() -> Element {
                         }
                         spawn(async move {
                             loading.set(true);
-                            apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace).await;
+                            apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
                         });
                     },
-                }
-
-                div { class: "tools-row",
-                    button {
-                        class: if tail_paused() { "btn" } else { "btn btn-primary" },
-                        onclick: move |_| tail_paused.set(!tail_paused()),
-                        if tail_paused() { "Resume tail" } else { "Pause tail" }
+                    div { class: "btn-group", role: "group", "aria-label": "Live tail",
+                        button {
+                            class: if tail_paused() { "btn live-btn" } else { "btn live-btn live" },
+                            title: if tail_paused() { "Live updates are paused. Click to resume" } else { "Checking for new events every 1.5s. Click to pause" },
+                            "aria-pressed": if tail_paused() { "false" } else { "true" },
+                            onclick: move |_| tail_paused.set(!tail_paused()),
+                            span { class: "live-dot" }
+                            if tail_paused() { "Paused" } else { "Live" }
+                        }
+                        button {
+                            class: if follow_tail() { "btn is-on" } else { "btn" },
+                            title: "Select and scroll to new events as they arrive",
+                            "aria-pressed": if follow_tail() { "true" } else { "false" },
+                            onclick: move |_| follow_tail.set(!follow_tail()),
+                            "Follow"
+                        }
+                        button {
+                            class: "btn",
+                            title: "Jump to the latest event",
+                            "aria-label": "Jump to the latest event",
+                            onclick: move |_| {
+                                if let Some(app) = data() {
+                                    if let Some(last) = app.entries.last() {
+                                        selected_id.set(Some(last.id));
+                                    }
+                                }
+                                go(AppView::Events);
+                                follow_tick.set(follow_tick().wrapping_add(1));
+                            },
+                            Icon { name: "latest" }
+                        }
                     }
-                    button {
-                        class: if follow_tail() { "btn btn-primary" } else { "btn" },
-                        onclick: move |_| follow_tail.set(!follow_tail()),
-                        if follow_tail() { "Following latest" } else { "Follow latest" }
-                    }
-                    button {
-                        class: "btn",
-                        onclick: move |_| {
-                            if let Some(app) = data() {
-                                if let Some(last) = app.entries.last() {
-                                    selected_id.set(Some(last.id));
+                    Menu { label: "Options", icon: "setup", title: "Timezone, redaction, skipped lines",
+                        MenuStay {
+                            label { class: "menu-field",
+                                span { "Timezone" }
+                                select {
+                                    class: "select",
+                                    value: "{tz_offset}",
+                                    onchange: move |e| {
+                                        if let Ok(v) = e.value().parse::<i32>() {
+                                            tz_offset.set(v);
+                                            let mut prefs = load_ui_prefs();
+                                            prefs.tz_offset_minutes = v;
+                                            save_ui_prefs(&prefs);
+                                        }
+                                    },
+                                    option { value: "0", selected: tz_offset() == 0, "UTC" }
+                                    option { value: "60", selected: tz_offset() == 60, "UTC+1" }
+                                    option { value: "120", selected: tz_offset() == 120, "UTC+2" }
+                                    option { value: "-300", selected: tz_offset() == -300, "UTC-5" }
                                 }
                             }
-                            view.set(AppView::Events);
-                            follow_tick.set(follow_tick().wrapping_add(1));
-                        },
-                        "Jump to latest"
-                    }
-                    button {
-                        class: if redact() { "btn btn-primary" } else { "btn" },
-                        onclick: move |_| {
-                            let next = !redact();
-                            redact.set(next);
-                            let mut prefs = load_ui_prefs();
-                            prefs.redact_secrets = next;
-                            save_ui_prefs(&prefs);
-                        },
-                        if redact() { "Redacting secrets" } else { "Redact secrets" }
-                    }
-                    select {
-                        class: "select",
-                        title: "Timezone",
-                        "aria-label": "Timezone",
-                        value: "{tz_offset}",
-                        onchange: move |e| {
-                            if let Ok(v) = e.value().parse::<i32>() {
-                                tz_offset.set(v);
-                                let mut prefs = load_ui_prefs();
-                                prefs.tz_offset_minutes = v;
-                                save_ui_prefs(&prefs);
+                            label { class: "menu-field",
+                                span { "Redact secrets" }
+                                input {
+                                    r#type: "checkbox",
+                                    checked: redact(),
+                                    onchange: move |e| {
+                                        let next = e.checked();
+                                        redact.set(next);
+                                        let mut prefs = load_ui_prefs();
+                                        prefs.redact_secrets = next;
+                                        save_ui_prefs(&prefs);
+                                    },
+                                }
                             }
-                        },
-                        option { value: "0", "UTC" }
-                        option { value: "120", "UTC+2" }
-                        option { value: "60", "UTC+1" }
-                        option { value: "-300", "UTC-5" }
+                        }
+                        button {
+                            class: "menu-item",
+                            onclick: move |_| show_skipped.set(true),
+                            "Show skipped lines"
+                        }
                     }
-                    button {
-                        class: "btn",
-                        onclick: move |_| show_skipped.set(true),
-                        "Skipped lines"
-                    }
-                    if new_errors() > 0 {
-                        span { class: "stat-pill", "new errors {new_errors()}" }
+                    if redact() {
+                        span { class: "stat-pill on", title: "Secrets are masked. Change this in Options", "Redacted" }
                     }
                 }
 
@@ -753,7 +773,7 @@ fn App() -> Element {
                                 }
                                 spawn(async move {
                                     loading.set(true);
-                                    apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace).await;
+                                    apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
                                 });
                             },
                         }
@@ -777,6 +797,7 @@ fn App() -> Element {
                                         &mut loaded_from_setup,
                                         &mut folder_tail,
                                         &mut fetched_trace,
+                                        &mut last_updated,
                                     )
                                     .await;
                                 });
@@ -793,7 +814,7 @@ fn App() -> Element {
                             AppView::Errors => rsx! {
                                 ErrorsPage {
                                     entries: app.entries.clone(),
-                                    indices: filtered_indices(),
+                                    indices: all_indices(),
                                     on_filter: move |f: LogFilters| {
                                         filters.set(f);
                                         view.set(AppView::Events);
@@ -931,17 +952,17 @@ fn App() -> Element {
                                 };
                                 let export_entries = app.entries.clone();
                                 let export_files = app.files.clone();
-                                let export_indices = filtered_indices();
+                                let export_indices = all_indices();
                                 let export_agg = aggregates();
                                 let overview_agg = aggregates();
                                 rsx! {
                                     div { class: "section-head summary-head",
                                         div {
-                                            h2 { class: "section-title", "Level summary" }
-                                            p { class: "section-sub", "Click a card to open Events filtered by that level" }
+                                            h2 { class: "section-title", "Events by level" }
+                                            p { class: "section-sub", "Click any number to see those events" }
                                         }
                                         button {
-                                            class: "btn btn-primary",
+                                            class: "btn",
                                             disabled: loading(),
                                             title: "Save a formatted PDF of this Summary",
                                             onclick: move |_| {
@@ -984,6 +1005,7 @@ fn App() -> Element {
                                                     }
                                                 });
                                             },
+                                            Icon { name: "download" }
                                             "Export PDF"
                                         }
                                     }
@@ -1050,6 +1072,7 @@ fn App() -> Element {
                                                 &mut loaded_from_setup,
                                                 &mut folder_tail,
                                                 &mut fetched_trace,
+                                                &mut last_updated,
                                             )
                                             .await;
                                         });
@@ -1058,7 +1081,7 @@ fn App() -> Element {
                                 }
                             } else {
                                 button {
-                                    class: "btn",
+                                    class: "btn btn-primary",
                                     onclick: move |_| view.set(AppView::Setup),
                                     "Open Setup"
                                 }
@@ -1074,14 +1097,12 @@ fn App() -> Element {
 async fn compute_overview_stats(
     entries: Arc<Vec<LogEntry>>,
     indices: Arc<Vec<usize>>,
-    next_filters: LogFilters,
-    mut stats_key: Signal<Option<(usize, usize, LogFilters)>>,
+    mut stats_key: Signal<Option<(usize, usize)>>,
     mut aggregates: Signal<Arc<Aggregates>>,
 ) {
     let key = (
         Arc::as_ptr(&entries) as usize,
         Arc::as_ptr(&indices) as usize,
-        next_filters,
     );
     if stats_key.peek().as_ref() == Some(&key) {
         return;
@@ -1106,6 +1127,7 @@ async fn apply_load(
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
     fetched_trace: &mut Signal<Option<String>>,
+    last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     status.set("Reading and parsing logs…".into());
     let roots = paths.clone();
@@ -1154,11 +1176,66 @@ async fn apply_load(
         include_mongo: false,
     }));
     fetched_trace.set(None);
+    last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
 }
 
 struct TailOutcome {
     grew: bool,
+}
+
+async fn run_live_refresh(
+    announce: bool,
+    loaded_from_setup: bool,
+    folder_tail: Option<(PathBuf, LogSetup)>,
+    follow_tail: bool,
+    view: AppView,
+    data: &mut Signal<Option<AppData>>,
+    status: &mut Signal<String>,
+    selected_id: &mut Signal<Option<usize>>,
+    new_errors: &mut Signal<usize>,
+    last_error_count: &mut Signal<usize>,
+    last_watch_matches: &mut Signal<usize>,
+    follow_tick: &mut Signal<u32>,
+    last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
+) {
+    let Some(app) = data() else { return };
+    if last_watch_matches() == 0 {
+        last_watch_matches.set(watch_match_total(&app.entries));
+    }
+    let paths = resolve_tail_paths(&app, loaded_from_setup, folder_tail);
+    if paths.is_empty() && !app.include_mongo {
+        if announce {
+            status.set("Nothing to refresh.".into());
+        }
+        return;
+    }
+    if announce {
+        status.set("Refreshing…".into());
+    }
+    let outcome = apply_tail_refresh(
+        paths,
+        data,
+        status,
+        new_errors,
+        last_error_count,
+        last_watch_matches,
+        last_updated,
+    )
+    .await;
+    if outcome.grew && follow_tail {
+        if let Some(app) = data() {
+            if let Some(last) = app.entries.last() {
+                selected_id.set(Some(last.id));
+            }
+        }
+        follow_tick.set(follow_tick().wrapping_add(1));
+        if view == AppView::Events {
+            status.set("Following new events.".into());
+        }
+    } else if announce && !outcome.grew {
+        status.set("No new events.".into());
+    }
 }
 
 fn resolve_tail_paths(
@@ -1179,6 +1256,9 @@ fn resolve_tail_paths(
         return preview_source(&source, &setup, chrono::Local::now().date_naive()).files;
     }
     expand_loaded_files(&app.files)
+        .into_iter()
+        .filter(|path| !is_mongo_path(path))
+        .collect()
 }
 
 fn watch_match_total(entries: &[LogEntry]) -> usize {
@@ -1195,6 +1275,7 @@ async fn apply_tail_refresh(
     new_errors: &mut Signal<usize>,
     last_error_count: &mut Signal<usize>,
     last_watch_matches: &mut Signal<usize>,
+    last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) -> TailOutcome {
     let Some(app) = data() else {
         return TailOutcome { grew: false };
@@ -1221,21 +1302,79 @@ async fn apply_tail_refresh(
     let mongo_files: Vec<PathBuf> = app
         .files
         .iter()
-        .filter(|p| crate::mongo::is_mongo_path(p))
+        .filter(|p| is_mongo_path(p))
         .cloned()
         .collect();
-    let mut result = tokio::task::spawn_blocking(move || load_paths_incremental(&paths, Some(&previous)))
-        .await
-        .unwrap_or_default();
+    let file_entries: Vec<LogEntry> = app
+        .entries
+        .iter()
+        .filter(|e| !is_mongo_entry(e))
+        .cloned()
+        .collect();
+    let disk_files: Vec<PathBuf> = app
+        .files
+        .iter()
+        .filter(|p| !is_mongo_path(p))
+        .cloned()
+        .collect();
+    let stamps = app.stamps.clone();
+    let skipped_lines = app.skipped_lines;
+    let skipped_samples = app.skipped_samples.clone();
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| !is_mongo_path(path))
+        .collect();
+    let mut result = if paths.is_empty() {
+        LoadResult {
+            entries: file_entries,
+            files: disk_files,
+            skipped_lines,
+            skipped_samples,
+            errors: Vec::new(),
+            stamps,
+        }
+    } else {
+        tokio::task::spawn_blocking(move || load_paths_incremental(&paths, Some(&previous)))
+            .await
+            .unwrap_or_default()
+    };
+    let mut mongo_ok = true;
+    let mut mongo_added = 0usize;
     if include_mongo {
-        result.entries = merge_entries(result.entries, mongo_entries);
+        let setup = load_log_setup();
+        let tz = load_ui_prefs().tz_offset_minutes;
+        let existing_for_tail = mongo_entries.clone();
+        let mongo = tokio::task::spawn_blocking(move || tail_blackbox(&setup, tz, &existing_for_tail))
+            .await
+            .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
+                errors: vec![format!("MongoDB tail task failed: {e}")],
+                ..Default::default()
+            });
+        mongo_ok = mongo.errors.is_empty() || !mongo.entries.is_empty();
+        let mut merged_mongo = mongo_entries;
+        if !mongo.entries.is_empty() {
+            mongo_added = append_missing_trace_events(&mut merged_mongo, mongo.entries);
+            for path in mongo.sources {
+                if !result.files.iter().any(|p| p == &path) {
+                    result.files.push(path);
+                }
+            }
+        }
+        result.entries = merge_entries(result.entries, merged_mongo);
         for path in mongo_files {
             if !result.files.iter().any(|p| p == &path) {
                 result.files.push(path);
             }
         }
     }
-    if result.entries.len() == before && result.files == app.files {
+    if mongo_ok {
+        last_updated.set(Some(chrono::Utc::now()));
+    }
+    let mut next_files = result.files.clone();
+    let mut prev_files = app.files.clone();
+    next_files.sort();
+    prev_files.sort();
+    if result.entries.len() == before && next_files == prev_files {
         return TailOutcome { grew: false };
     }
     let after_errors = result
@@ -1244,7 +1383,7 @@ async fn apply_tail_refresh(
         .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
         .count();
     if after_errors > before_errors {
-        new_errors.set(after_errors.saturating_sub(before_errors));
+        new_errors.with_mut(|n| *n += after_errors - before_errors);
         status.set(format!(
             "Tail: {} new error(s), {} event(s) loaded.",
             after_errors - before_errors,
@@ -1262,7 +1401,21 @@ async fn apply_tail_refresh(
     last_error_count.set(after_errors);
     let corr_index = Arc::new(stats::build_corr_index(&result.entries));
     let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
-    let grew = result.entries.len() > before || result.files != app.files;
+    let grew = result.entries.len() > before || next_files != prev_files;
+    if mongo_added > 0 && after_errors <= before_errors && after_watch <= before_watch {
+        status.set(format!(
+            "Blackbox data changed: {} new event(s), {} loaded.",
+            mongo_added,
+            result.entries.len()
+        ));
+    } else if grew && after_errors <= before_errors && after_watch <= before_watch {
+        status.set(format!(
+            "Loaded {} event(s) from {} source(s) ({} skipped line(s)).",
+            result.entries.len(),
+            result.files.len(),
+            result.skipped_lines
+        ));
+    }
     data.set(Some(AppData {
         entries: Arc::new(result.entries),
         files: result.files,
@@ -1275,6 +1428,14 @@ async fn apply_tail_refresh(
         include_mongo,
     }));
     TailOutcome { grew }
+}
+
+fn format_last_updated(ts: chrono::DateTime<chrono::Utc>, tz_offset_minutes: i32) -> String {
+    let offset = chrono::FixedOffset::east_opt(tz_offset_minutes * 60)
+        .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap());
+    ts.with_timezone(&offset)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 fn maybe_redact(value: &str) -> String {
@@ -1354,8 +1515,8 @@ fn FolderPeriodPicker(
     let last_n = setup().last_n_days_clamped();
     rsx! {
         div { class: "card folder-period",
-            h2 { "Load folder" }
-            p { class: "muted", "{folder.display()}" }
+            h2 { class: "section-title", "Which days should be loaded?" }
+            p { class: "setup-path", "{folder.display()}" }
             select {
                 class: "select",
                 value: "{period.as_str()}",
@@ -1423,11 +1584,11 @@ fn SkippedInspector(
     rsx! {
         div { class: "card",
             div { class: "section-head",
-                h2 { "Skipped / malformed lines" }
+                h2 { class: "section-title", "Skipped lines" }
                 button { class: "btn", onclick: move |_| on_close.call(()), "Close" }
             }
             if samples.is_empty() {
-                p { class: "muted", "No skipped line samples were kept for this load." }
+                p { class: "muted", "Every line in this load was read, or no samples were kept." }
             } else {
                 ul { class: "skipped-list",
                     for sample in samples {
@@ -1451,6 +1612,7 @@ async fn apply_setup_load(
     loaded_from_setup: &mut Signal<bool>,
     folder_tail: &mut Signal<Option<(PathBuf, LogSetup)>>,
     fetched_trace: &mut Signal<Option<String>>,
+    last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     loading.set(true);
     status.set("Finding the latest logs in preset folders…".into());
@@ -1470,6 +1632,7 @@ async fn apply_setup_load(
         loaded_from_setup.set(false);
         folder_tail.set(None);
         fetched_trace.set(None);
+        last_updated.set(None);
         loading.set(false);
         status.set(if resolved.summary.is_empty() {
             "No preset logs loaded.".into()
@@ -1553,6 +1716,7 @@ async fn apply_setup_load(
         skipped_samples: result.skipped_samples,
         include_mongo: mongo_enabled,
     }));
+    last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
 }
 
@@ -1560,39 +1724,85 @@ async fn apply_setup_load(
 fn Toolbar(
     loading: bool,
     status: String,
+    last_updated: String,
     file_count: usize,
-    event_count: usize,
-    filtered_count: usize,
     page_title: String,
     has_presets: bool,
     on_open_files: EventHandler<()>,
     on_open_folder: EventHandler<()>,
     on_load_presets: EventHandler<()>,
     on_reload: EventHandler<()>,
+    on_refresh: EventHandler<()>,
+    children: Element,
 ) -> Element {
     rsx! {
-        header { class: "topbar",
+        header { class: if loading { "topbar loading" } else { "topbar" },
             div { class: "page-heading",
                 h1 { class: "page-title", "{page_title}" }
-                p { class: "page-desc", "{status}" }
+                p { class: "page-desc", role: "status", title: "{status}",
+                    span { class: "page-status", "{status}" }
+                    if !last_updated.is_empty() {
+                        span { class: "last-updated", "Updated {last_updated}" }
+                    }
+                }
             }
-            div { class: "stat-pills",
-                span { class: "stat-pill", "files {file_count}" }
-                span { class: "stat-pill", "events {event_count}" }
-                span { class: "stat-pill", "filtered {filtered_count}" }
-            }
+            {children}
             button {
-                class: "btn btn-primary",
-                disabled: loading || !has_presets,
-                title: "Load the latest day or period from Setup folders",
-                onclick: move |_| on_load_presets.call(()),
-                "Load presets"
+                class: "btn",
+                disabled: loading || file_count == 0,
+                title: "Check files and BlackboxLogs for new events now",
+                onclick: move |_| on_refresh.call(()),
+                Icon { name: "refresh" }
+                "Refresh"
             }
-            button { class: "btn", disabled: loading, onclick: move |_| on_open_files.call(()), "Open files" }
-            button { class: "btn", disabled: loading, onclick: move |_| on_open_folder.call(()), "Open folder" }
-            button { class: "btn", disabled: loading || file_count == 0, onclick: move |_| on_reload.call(()), "Reload" }
-            if loading {
-                span { class: "spinner", "" }
+            Menu { label: "Open logs", icon: "folder", disabled: loading,
+                button {
+                    class: "menu-item",
+                    disabled: !has_presets,
+                    onclick: move |_| on_load_presets.call(()),
+                    strong { "Load presets" }
+                    span { "Folders and MongoDB saved in Setup" }
+                }
+                button { class: "menu-item", onclick: move |_| on_open_files.call(()),
+                    strong { "Open files…" }
+                    span { "Pick .json or .jsonl logs" }
+                }
+                button { class: "menu-item", onclick: move |_| on_open_folder.call(()),
+                    strong { "Open folder…" }
+                    span { "Choose a folder, then a period" }
+                }
+                button {
+                    class: "menu-item",
+                    disabled: file_count == 0,
+                    onclick: move |_| on_reload.call(()),
+                    strong { "Reload from source" }
+                    span { "Read the current logs again" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn NavItem(
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+    #[props(default)] disabled: bool,
+    #[props(default)] badge: usize,
+    on_click: EventHandler<()>,
+) -> Element {
+    rsx! {
+        button {
+            class: if active { "nav-item active" } else { "nav-item" },
+            title: "{label}",
+            disabled,
+            "aria-current": if active { "page" } else { "false" },
+            onclick: move |_| on_click.call(()),
+            Icon { name: icon }
+            span { class: "nav-text", "{label}" }
+            if badge > 0 {
+                span { class: "nav-badge", title: "New errors since you last opened this page", "{format_count(badge)}" }
             }
         }
     }
@@ -1620,12 +1830,14 @@ fn StatusAndCompare(
 ) -> Element {
     let status = aggregates.status.clone();
     let cmp = aggregates.day_compare.clone();
+    let has_yesterday = cmp.yesterday_events > 0;
     rsx! {
-        div { class: "kpi-row",
+        div { class: "summary-split",
+        div { class: "kpi-row kpi-status",
             KpiCard {
-                label: "2xx".to_string(),
-                value: status.s2xx.to_string(),
-                class_name: "info".to_string(),
+                label: "2xx success".to_string(),
+                value: format_count(status.s2xx),
+                class_name: "success".to_string(),
                 title: "Filter Events to 2xx".to_string(),
                 on_click: move |_| {
                     let mut f = LogFilters::default();
@@ -1634,8 +1846,8 @@ fn StatusAndCompare(
                 },
             }
             KpiCard {
-                label: "4xx".to_string(),
-                value: status.s4xx.to_string(),
+                label: "4xx client errors".to_string(),
+                value: format_count(status.s4xx),
                 class_name: "warning".to_string(),
                 title: "Filter Events to 4xx".to_string(),
                 on_click: move |_| {
@@ -1645,8 +1857,8 @@ fn StatusAndCompare(
                 },
             }
             KpiCard {
-                label: "5xx".to_string(),
-                value: status.s5xx.to_string(),
+                label: "5xx server errors".to_string(),
+                value: format_count(status.s5xx),
                 class_name: "error".to_string(),
                 title: "Filter Events to 5xx".to_string(),
                 on_click: move |_| {
@@ -1656,8 +1868,8 @@ fn StatusAndCompare(
                 },
             }
             KpiCard {
-                label: "Failed".to_string(),
-                value: status.failed.to_string(),
+                label: "Failed calls".to_string(),
+                value: format_count(status.failed),
                 class_name: "fatal".to_string(),
                 title: "Filter Events to failed calls".to_string(),
                 on_click: move |_| {
@@ -1669,13 +1881,74 @@ fn StatusAndCompare(
         }
         div { class: "card compare-card",
             h3 { class: "chart-title", "Today vs yesterday" }
-            p { class: "muted",
-                "{cmp.today_label}: {cmp.today_events} events · {cmp.today_error_rate:.1}% errors · p95 {cmp.today_p95_ms:.0} ms · {cmp.today_top_failing}"
-            }
-            p { class: "muted",
-                "{cmp.yesterday_label}: {cmp.yesterday_events} events · {cmp.yesterday_error_rate:.1}% errors · p95 {cmp.yesterday_p95_ms:.0} ms · {cmp.yesterday_top_failing}"
+            table { class: "compare-table",
+                thead {
+                    tr {
+                        th { "" }
+                        th { title: "{cmp.today_label}", "Today" }
+                        th { title: "{cmp.yesterday_label}", "Yesterday" }
+                        th { "Change" }
+                    }
+                }
+                tbody {
+                    tr {
+                        th { "Events" }
+                        td { "{format_count(cmp.today_events)}" }
+                        td { "{format_count(cmp.yesterday_events)}" }
+                        td { class: "muted",
+                            "{percent_change(cmp.today_events as f64, cmp.yesterday_events as f64)}"
+                        }
+                    }
+                    tr {
+                        th { "Error rate" }
+                        td { "{cmp.today_error_rate:.1}%" }
+                        td { "{cmp.yesterday_error_rate:.1}%" }
+                        td { class: change_class(cmp.today_error_rate, cmp.yesterday_error_rate, has_yesterday),
+                            if has_yesterday {
+                                "{cmp.today_error_rate - cmp.yesterday_error_rate:+.1} pts"
+                            } else {
+                                "—"
+                            }
+                        }
+                    }
+                    tr {
+                        th { "p95 latency" }
+                        td { "{cmp.today_p95_ms:.0} ms" }
+                        td { "{cmp.yesterday_p95_ms:.0} ms" }
+                        td { class: change_class(cmp.today_p95_ms, cmp.yesterday_p95_ms, has_yesterday),
+                            "{percent_change(cmp.today_p95_ms, cmp.yesterday_p95_ms)}"
+                        }
+                    }
+                    tr {
+                        th { "Top failing" }
+                        td { colspan: "3", class: "compare-path", title: "Today: {cmp.today_top_failing} · Yesterday: {cmp.yesterday_top_failing}",
+                            "{cmp.today_top_failing}"
+                        }
+                    }
+                }
             }
         }
+        }
+    }
+}
+
+/// Signed change against a baseline, or a dash when there is no baseline.
+fn percent_change(now: f64, before: f64) -> String {
+    if before <= 0.0 {
+        "—".into()
+    } else {
+        format!("{:+.0}%", (now - before) / before * 100.0)
+    }
+}
+
+/// For metrics where higher is worse. Ignores changes too small to display.
+fn change_class(now: f64, before: f64, has_baseline: bool) -> &'static str {
+    if !has_baseline || (now - before).abs() < 0.05 {
+        "muted"
+    } else if now > before {
+        "change-worse"
+    } else {
+        "change-better"
     }
 }
 
@@ -1691,7 +1964,7 @@ fn SummaryCallHeatmap(
                 p { class: "chart-desc", "HTTP calls per 15 minutes across the loaded logs · click a cell to open Events · red marks failed calls" }
             }
             if candles.is_empty() {
-                div { class: "muted summary-heatmap-empty", "No HTTP calls with timestamps in the current filter." }
+                div { class: "muted summary-heatmap-empty", "No HTTP calls with timestamps in the loaded logs." }
             } else {
                 CallHeatmapChart {
                     candles,
@@ -1709,39 +1982,51 @@ fn Dashboard(aggregates: Arc<Aggregates>, on_filter: EventHandler<LogFilters>) -
     let l = &aggregates.levels;
     let rate = l.error_rate_pct();
     let (sev_css, sev_label) = rate_severity(rate);
+    let total = l.total;
+    let share = move |n: usize| {
+        if total == 0 || n == 0 {
+            String::new()
+        } else {
+            format!("{:.1}% of events", n as f64 / total as f64 * 100.0)
+        }
+    };
     rsx! {
         div { class: "kpi-row",
             KpiCard {
                 label: "Total".to_string(),
-                value: l.total.to_string(),
+                value: format_count(l.total),
                 class_name: "".to_string(),
                 title: "Open all events".to_string(),
                 on_click: move |_| on_filter.call(LogFilters::default()),
             }
             KpiCard {
                 label: "Information".to_string(),
-                value: l.information.to_string(),
+                value: format_count(l.information),
+                hint: share(l.information),
                 class_name: "info".to_string(),
                 title: "Filter Events to Information".to_string(),
                 on_click: move |_| on_filter.call(LogFilters::for_level("Information")),
             }
             KpiCard {
                 label: "Warning".to_string(),
-                value: l.warning.to_string(),
+                value: format_count(l.warning),
+                hint: share(l.warning),
                 class_name: "warning".to_string(),
                 title: "Filter Events to Warning".to_string(),
                 on_click: move |_| on_filter.call(LogFilters::for_level("Warning")),
             }
             KpiCard {
                 label: "Error".to_string(),
-                value: l.error.to_string(),
+                value: format_count(l.error),
+                hint: share(l.error),
                 class_name: "error".to_string(),
                 title: "Filter Events to Error".to_string(),
                 on_click: move |_| on_filter.call(LogFilters::for_level("Error")),
             }
             KpiCard {
                 label: "Fatal".to_string(),
-                value: l.fatal.to_string(),
+                value: format_count(l.fatal),
+                hint: share(l.fatal),
                 class_name: "fatal".to_string(),
                 title: "Filter Events to Fatal".to_string(),
                 on_click: move |_| on_filter.call(LogFilters::for_level("Fatal")),
@@ -1762,6 +2047,7 @@ fn KpiCard(
     value: String,
     class_name: String,
     title: String,
+    #[props(default)] hint: String,
     on_click: EventHandler<()>,
 ) -> Element {
     let card_class = if class_name.is_empty() {
@@ -1781,6 +2067,9 @@ fn KpiCard(
             onclick: move |_| on_click.call(()),
             div { class: "card-label", "{label}" }
             div { class: "{value_class}", "{value}" }
+            if !hint.is_empty() {
+                div { class: "card-hint", "{hint}" }
+            }
         }
     }
 }
@@ -2014,7 +2303,7 @@ fn TimelineStackedBars(
     on_filter: EventHandler<LogFilters>,
 ) -> Element {
     if buckets.is_empty() {
-        return rsx! { div { class: "muted", "No timestamped events in the current filter." } };
+        return rsx! { div { class: "muted", "No timestamped events in the loaded logs." } };
     }
 
     let information: usize = buckets.iter().map(|b| b.information).sum();
@@ -2052,7 +2341,7 @@ fn TimelineStackedBars(
     let series_colors = serde_json::to_string(&[
         "#3b9eff", // Information
         "#ffc107", // Warning / Medium
-        "#ff6600", // Error / High
+        "#ff6b6b", // Error
         "#ff1f1f", // Fatal / Critical
     ])
     .unwrap_or_default();
@@ -2216,18 +2505,6 @@ fn error_report(entry: &LogEntry) -> ErrorReport {
     }
 }
 
-fn format_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut grouped = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
-    grouped.chars().rev().collect()
-}
-
 #[component]
 fn BarList(
     items: Vec<NamedCount>,
@@ -2265,3 +2542,23 @@ fn BarList(
     }
 }
 
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn percent_change_needs_a_baseline() {
+        assert_eq!(percent_change(110.0, 100.0), "+10%");
+        assert_eq!(percent_change(90.0, 100.0), "-10%");
+        assert_eq!(percent_change(5.0, 0.0), "—");
+    }
+
+    #[test]
+    fn change_class_treats_higher_as_worse() {
+        assert_eq!(change_class(5.0, 4.0, true), "change-worse");
+        assert_eq!(change_class(4.0, 5.0, true), "change-better");
+        assert_eq!(change_class(4.0, 4.01, true), "muted");
+        assert_eq!(change_class(4.0, 0.0, false), "muted");
+    }
+}

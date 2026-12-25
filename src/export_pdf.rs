@@ -1,4 +1,4 @@
-//! Formatted Summary PDF export (A4 report of current filtered aggregates).
+//! Formatted Summary PDF export (A4 report of loaded log aggregates).
 
 use crate::stats::{Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
 use lopdf::{Dictionary, Document, Object, Stream};
@@ -348,7 +348,7 @@ impl Layout {
     fn draw_errors(&mut self, errors: &[ErrorReport]) {
         self.heading("Errors");
         if errors.is_empty() {
-            self.muted_line("No Error or Fatal events in the current filter.");
+            self.muted_line("No Error or Fatal events in the loaded logs.");
             return;
         }
         const MAX_PDF_ERRORS: usize = 40;
@@ -504,7 +504,7 @@ impl Layout {
 
     fn draw_timeline(&mut self, buckets: &[TimelineBucket]) {
         if buckets.is_empty() {
-            self.muted_line("No timestamped events in the current filter.");
+            self.muted_line("No timestamped events in the loaded logs.");
             return;
         }
         self.ensure(20.0);
