@@ -204,7 +204,7 @@ pub fn InvestigatePage(
                 div { class: "card empty-hero",
                     h2 { "Nothing suspicious found" }
                     p {
-                        "No source in the loaded logs shows injection, bursts of rejected calls, walking through records or unusual changes. That is not proof that nothing happened."
+                        "No source in the loaded logs shows injection, failed authentication, bursts of rejected calls, walking through records or unusual changes. That is not proof that nothing happened."
                     }
                 }
             } else {

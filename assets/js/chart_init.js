@@ -609,31 +609,37 @@ function buildLatencyChartOptions(periods, colors, container, theme) {
     ...clock, month: "short", day: "numeric",
     ...(first.getFullYear() !== last.getFullYear() ? { year: "numeric" } : {}),
   });
-  // One slot per 15 minutes from the first call through the last, matching the heatmap.
+  // Plot every observed 15-minute sample and connect them in time order.
+  // Empty slots stay on the heatmap; null gaps would break the line into dots.
   const time = new Intl.DateTimeFormat(undefined, clock);
   const axisTime = multiDay ? date : time;
-  const byStart = new Map(periods.map(p => [p.start_ms, p]));
-  const timeline = [];
-  for (let start = periods[0].start_ms; start <= periods[periods.length - 1].start_ms; start += periodMs) {
-    timeline.push(byStart.get(start) || { start_ms: start, low: null, close: null, high: null, volume: 0 });
-  }
-  const slots = timeline.map(p => axisTime.format(p.start_ms));
   const plotWidth = Math.max(1, container.clientWidth - 80);
   const labelCount = Math.max(2, Math.floor(plotWidth / (multiDay ? 125 : 58)));
+  const seriesColors = [colors.chart5, colors.chartPrimary, colors.chart3];
+  const firstMs = periods[0].start_ms;
+  const lastMs = periods[periods.length - 1].start_ms;
+  const axisMin = new Date(firstMs);
+  axisMin.setMinutes(0, 0, 0);
+  const axisMax = new Date(lastMs + periodMs);
+  if (axisMax.getMinutes() || axisMax.getSeconds() || axisMax.getMilliseconds()) {
+    axisMax.setHours(axisMax.getHours() + 1, 0, 0, 0);
+  }
+  const hourSpan = Math.max(1, Math.round((axisMax.getTime() - axisMin.getTime()) / 3_600_000));
+  const timeTicks = multiDay ? Math.max(2, Math.ceil(hourSpan / 6)) : hourSpan;
 
   return {
     series: [
       {
         name: "Min",
-        data: timeline.map((p, i) => ({ x: slots[i], y: p.low })),
+        data: periods.map(p => ({ x: p.start_ms, y: p.low })),
       },
       {
         name: "Average latency",
-        data: timeline.map((p, i) => ({ x: slots[i], y: p.close })),
+        data: periods.map(p => ({ x: p.start_ms, y: p.close })),
       },
       {
         name: "Max",
-        data: timeline.map((p, i) => ({ x: slots[i], y: p.high })),
+        data: periods.map(p => ({ x: p.start_ms, y: p.high })),
       },
     ],
     chart: {
@@ -648,20 +654,27 @@ function buildLatencyChartOptions(periods, colors, container, theme) {
       animations: { enabled: false },
       background: "transparent",
     },
-    colors: [colors.chart5, colors.chartPrimary, colors.chart3],
+    colors: seriesColors,
     dataLabels: { enabled: false },
     stroke: { width: [1.5, 2.5, 1.5], curve: "smooth" },
-    markers: { size: periods.length === 1 ? 4 : 0, strokeWidth: 0 },
+    markers: {
+      size: periods.length === 1 ? 4 : 0,
+      strokeWidth: 0,
+      hover: { size: 5, sizeOffset: 2 },
+    },
     fill: { type: "solid" },
     xaxis: {
-      type: "category",
-      tickPlacement: "on",
-      ...(timeline.length > labelCount ? { tickAmount: labelCount } : {}),
+      type: "datetime",
+      min: axisMin.getTime(),
+      max: axisMax.getTime(),
+      tickAmount: Math.min(labelCount, Math.max(2, timeTicks)),
       labels: {
         show: true,
         style: labelStyle,
         rotate: 0,
         hideOverlappingLabels: true,
+        datetimeUTC: false,
+        formatter: (_value, timestamp) => axisTime.format(timestamp ?? firstMs),
       },
       axisBorder: { show: true, color: colors.gridColor },
       axisTicks: { show: false },
@@ -677,7 +690,7 @@ function buildLatencyChartOptions(periods, colors, container, theme) {
     grid: {
       borderColor: colors.gridColor,
       strokeDashArray: 3,
-      padding: { left: 6, right: 18, bottom: 0 },
+      padding: { left: 12, right: 18, top: 8, bottom: 0 },
     },
     tooltip: {
       theme,
@@ -685,17 +698,8 @@ function buildLatencyChartOptions(periods, colors, container, theme) {
       intersect: false,
       enabled: true,
       custom: ({ dataPointIndex }) => {
-        const p = timeline[dataPointIndex];
+        const p = periods[dataPointIndex];
         if (!p) return "";
-        if (!p.volume) {
-          return `<div class="latency-tip">
-            <strong>${date.format(p.start_ms)} – ${time.format(p.start_ms + periodMs)}</strong>
-            <span>Avg</span><b>—</b>
-            <span>Min</span><b>—</b>
-            <span>Max</span><b>—</b>
-            <span>Calls</span><b>0</b>
-          </div>`;
-        }
         return `<div class="latency-tip">
           <strong>${date.format(p.start_ms)} – ${time.format(p.start_ms + periodMs)}</strong>
           <span>Avg</span><b>${ms.format(p.close)} ms</b>

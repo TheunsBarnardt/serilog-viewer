@@ -237,6 +237,8 @@ pub enum LoadPeriod {
     Date,
     /// Last N calendar days ending today (`last_n_days`).
     LastDays,
+    /// Every JSON log file in the folder, regardless of date.
+    All,
 }
 
 impl LoadPeriod {
@@ -247,6 +249,7 @@ impl LoadPeriod {
             Self::Yesterday => "yesterday",
             Self::Date => "date",
             Self::LastDays => "last_days",
+            Self::All => "all",
         }
     }
 
@@ -256,6 +259,7 @@ impl LoadPeriod {
             "yesterday" => Self::Yesterday,
             "date" => Self::Date,
             "last_days" => Self::LastDays,
+            "all" => Self::All,
             _ => Self::LatestDay,
         }
     }
@@ -545,5 +549,15 @@ mod tests {
         let mut order = vec!["a".into(), "b".into(), "c".into()];
         swap_columns(&mut order, "b", "c");
         assert_eq!(order, vec!["a", "c", "b"]);
+    }
+
+    #[test]
+    fn load_period_parses_all() {
+        assert_eq!(LoadPeriod::parse("all"), LoadPeriod::All);
+        assert_eq!(LoadPeriod::All.as_str(), "all");
+        assert_eq!(
+            serde_json::from_str::<LoadPeriod>("\"all\"").unwrap(),
+            LoadPeriod::All
+        );
     }
 }

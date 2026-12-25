@@ -365,7 +365,11 @@ fn classify_route(route: &str, method: &str) -> Effect {
     }
     let has = |w: &str| words.iter().any(|x| x.starts_with(w));
     let first = words.first().map(String::as_str).unwrap_or("");
-    if has("authenticate") || matches!(first, "login" | "signin") || last.eq_ignore_ascii_case("token") {
+    // `LoginAnalysis` starts with login but only reports on sign-ins.
+    if has("authenticate")
+        || (matches!(first, "login" | "signin") && !has("analysis"))
+        || last.eq_ignore_ascii_case("token")
+    {
         return Effect::Login;
     }
     let verb = CHANGE_VERBS.contains(&first)
@@ -605,6 +609,8 @@ mod tests {
     fn routes_are_classified_by_what_they_do() {
         let effect = |m: &str, p: &str| call(m, p, "", 200).effect;
         assert_eq!(effect("POST", "/A/Auth/TokenAuthenticate"), Effect::Login);
+        assert_eq!(effect("POST", "/A/Auth/Account/Login"), Effect::Login);
+        assert_eq!(effect("GET", "/A/Admin/LoginAnalysis"), Effect::Other);
         assert_eq!(effect("POST", "/A/Admin/AddUserRoles"), Effect::ChangeRole);
         assert_eq!(effect("POST", "/A/Auth/UpdateUserEmail"), Effect::ChangeEmail);
         assert_eq!(effect("POST", "/A/Admin/ResetPasswordTemp"), Effect::ChangePassword);

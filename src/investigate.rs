@@ -16,8 +16,12 @@ const DAY: i64 = 24 * 60 * MINUTE;
 const SUSPICIOUS_SCORE: u32 = 40;
 const BURST_CALLS: usize = 10;
 const BURST_WINDOW: i64 = 5 * MINUTE;
+/// Failed logins needed before an endpoint looks like someone trying to get in.
+const AUTH_FAILS: usize = 10;
 /// Calls with no known source are split into separate windows after this much quiet.
 const WINDOW_GAP: i64 = 15 * MINUTE;
+/// Failed logins can be spaced out, so they stay in one window across a longer quiet gap.
+const AUTH_GAP: i64 = 90 * MINUTE;
 /// Longest gap between the last rejection and the first success that still counts as linked.
 const ALLOWED_WITHIN: i64 = 12 * 60 * MINUTE;
 /// Source key of findings that only show up across several addresses.
@@ -204,7 +208,11 @@ pub fn analyze(entries: &[LogEntry], edge: Option<&EdgeExport>) -> Investigation
             (link, _) if link.ip().is_some() => {
                 by_source.entry(format!("ip:{}", link.ip().unwrap_or(""))).or_default().push(i);
             }
-            (_, Some(user)) => by_source.entry(format!("user:{user}")).or_default().push(i),
+            // A failed login often has no session yet. The API may still write a user on the
+            // error, but those calls belong with the other attempts to get in.
+            (_, Some(user)) if !failed_login(call) => {
+                by_source.entry(format!("user:{user}")).or_default().push(i);
+            }
             _ => open.push(i),
         }
     }
@@ -670,6 +678,7 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
         out.add(calls, "burst", "Burst of rejected calls", detail, Severity::Medium, 20, burst);
     }
 
+    find_failed_auth(calls, &by_route, &mut out);
     find_allowed(calls, &by_route, if identified { 5 } else { BURST_CALLS }, &mut out);
     if !out.first_allowed.is_empty() {
         out.score += 30;
@@ -752,6 +761,123 @@ fn group_by_route<'a>(calls: &'a [Call], idx: &[usize]) -> BTreeMap<&'a str, Vec
         by_route.entry(calls[i].route_key.as_str()).or_default().push(i);
     }
     by_route
+}
+
+/// A login or token exchange that did not succeed. Some APIs answer a bad token with 500.
+fn failed_login(call: &Call) -> bool {
+    call.effect == Effect::Login && call.status >= 400
+}
+
+/// Many failed logins or token exchanges on one endpoint, including failures spread over hours.
+/// Failures are clustered by time first, so a storm on one day is not diluted by ordinary
+/// successful logins on the other days in the same load.
+fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: &mut Detected) {
+    for (route, at) in by_route {
+        let mut failed: Vec<usize> = at.iter().copied().filter(|&i| failed_login(&calls[i])).collect();
+        failed.sort_by_key(|&i| calls[i].time_ms);
+        if failed.len() < AUTH_FAILS {
+            continue;
+        }
+        for cluster in auth_clusters(calls, &failed) {
+            if cluster.len() < AUTH_FAILS {
+                continue;
+            }
+            let start = calls[cluster[0]].time_ms;
+            let end = calls[*cluster.last().unwrap()].time_ms;
+            // Successes can sit on another source when the API writes the user only on errors,
+            // so count them from every call to this endpoint, not just the current group.
+            let ok: Vec<usize> = calls
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| {
+                    call.route_key == *route
+                        && call.effect == Effect::Login
+                        && call.ok()
+                        && call.time_ms >= start - 5 * MINUTE
+                        && call.time_ms <= end + 10 * MINUTE
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let tokens: HashSet<u64> =
+                cluster.iter().filter_map(|&i| calls[i].token.as_ref().map(|t| t.key)).collect();
+            let users: HashSet<&str> = cluster
+                .iter()
+                .filter_map(|&i| calls[i].token.as_ref().and_then(|t| t.user.as_deref()))
+                .collect();
+            // Mixed logs hide a password spray behind ordinary successes, so a raw count of 20
+            // is not enough. Failures have to dominate, or the tokens themselves look sprayed.
+            let unusual = cluster.len() >= ok.len()
+                || tokens.len() >= AUTH_FAILS
+                || users.len() >= 8
+                || cluster.len() >= 30;
+            if !unusual {
+                continue;
+            }
+            let later_users: HashSet<&str> = ok
+                .iter()
+                .filter_map(|&i| {
+                    let user = calls[i].token.as_ref()?.user.as_deref()?;
+                    cluster
+                        .iter()
+                        .any(|&f| {
+                            calls[f].time_ms <= calls[i].time_ms
+                                && calls[f].token.as_ref().and_then(|t| t.user.as_deref()) == Some(user)
+                        })
+                        .then_some(user)
+                })
+                .collect();
+            let mut detail = format!(
+                "{} on {}. {}",
+                count(cluster.len(), "failed login"),
+                calls[cluster[0]].route,
+                outcomes(calls, &cluster)
+            );
+            if !tokens.is_empty() {
+                detail.push_str(&format!(" They used {}.", plural(tokens.len(), "different token", "different tokens")));
+            }
+            if users.len() >= 2 {
+                detail.push_str(&format!(" The tokens name {}.", plural(users.len(), "user", "users")));
+            }
+            if ok.is_empty() {
+                detail.push_str(" No login on that endpoint succeeded during this period.");
+            } else {
+                detail.push_str(&format!(" {} on that endpoint succeeded.", count(ok.len(), "login")));
+            }
+            if !later_users.is_empty() {
+                detail.push_str(&format!(
+                    " {} whose token was rejected later logged in. The logs do not say whether that was the same caller.",
+                    plural(later_users.len(), "user", "users")
+                ));
+            }
+            let storm = cluster.len() >= 20 || tokens.len() >= AUTH_FAILS;
+            let (severity, score) = if storm { (Severity::High, 50) } else { (Severity::Medium, 40) };
+            out.add(
+                calls,
+                format!("failed-auth:{route}:{start}"),
+                "Failed authentication",
+                detail,
+                severity,
+                score,
+                cluster,
+            );
+        }
+    }
+}
+
+/// Failed logins stay in one cluster while the gap between them is at most [`AUTH_GAP`].
+fn auth_clusters(calls: &[Call], failed: &[usize]) -> Vec<Vec<usize>> {
+    let mut clusters = Vec::new();
+    let mut current = Vec::new();
+    for &i in failed {
+        if current.last().is_some_and(|&prev: &usize| calls[i].time_ms - calls[prev].time_ms > AUTH_GAP) {
+            clusters.push(std::mem::take(&mut current));
+        }
+        current.push(i);
+    }
+    if !current.is_empty() {
+        clusters.push(current);
+    }
+    clusters
 }
 
 /// Endpoints that were rejected again and again, then allowed.
@@ -839,18 +965,30 @@ fn unknown_windows(calls: &[Call], open: &[usize], history: &History) -> Vec<(Ve
     let mut flagged: Vec<usize> = found.findings.iter().flat_map(|d| d.calls.iter().copied()).collect();
     flagged.sort_unstable();
     flagged.dedup();
-    let mut windows: Vec<(i64, i64)> = Vec::new();
+    let mut windows: Vec<(i64, i64, bool)> = Vec::new();
     for &i in &flagged {
         let t = calls[i].time_ms;
+        let auth = failed_login(&calls[i]);
         match windows.last_mut() {
-            Some((_, end)) if t - *end <= WINDOW_GAP => *end = t,
-            _ => windows.push((t, t)),
+            Some((_, end, last_auth))
+                if t - *end <= if auth && *last_auth { AUTH_GAP } else { WINDOW_GAP } =>
+            {
+                *end = t;
+                *last_auth = auth;
+            }
+            _ => windows.push((t, t, auth)),
         }
     }
     let flagged: HashSet<usize> = flagged.into_iter().collect();
     windows
         .into_iter()
-        .filter_map(|(start, end)| {
+        .filter_map(|(start, end, _)| {
+            let failed_routes: HashSet<&str> = flagged
+                .iter()
+                .copied()
+                .filter(|&i| failed_login(&calls[i]) && (start..=end).contains(&calls[i].time_ms))
+                .map(|i| calls[i].route_key.as_str())
+                .collect();
             let members: Vec<usize> = open
                 .iter()
                 .copied()
@@ -858,7 +996,11 @@ fn unknown_windows(calls: &[Call], open: &[usize], history: &History) -> Vec<(Ve
                     let call = &calls[i];
                     let near = call.time_ms >= start - 5 * MINUTE && call.time_ms <= end + 10 * MINUTE;
                     let inside = (start..=end).contains(&call.time_ms) && flagged.contains(&i);
-                    inside || (near && call.ok() && call.effect.is_sensitive_change())
+                    inside
+                        || (near && call.ok() && call.effect.is_sensitive_change())
+                        || (near
+                            && call.effect == Effect::Login
+                            && failed_routes.contains(call.route_key.as_str()))
                 })
                 .collect();
             let mut found = detect(calls, &members, false, history);
@@ -972,6 +1114,16 @@ pub(crate) mod tests {
     use crate::evidence::mask_record;
     use crate::parse::parse_ndjson;
     use std::path::Path;
+
+    fn jwt(user: &str) -> String {
+        use base64::Engine;
+        let b64 = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
+        format!(
+            "{}.{}.sig",
+            b64(r#"{"alg":"HS256"}"#),
+            b64(&format!(r#"{{"sub":"{user}"}}"#))
+        )
+    }
 
     fn line(sec: u32, method: &str, path: &str, status: i64, ip: Option<&str>) -> String {
         let ip = ip.map(|ip| format!(",\"ClientIp\":\"{ip}\"")).unwrap_or_default();
@@ -1134,6 +1286,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_token_logins_spread_over_hours_are_suspicious() {
+        let mut lines = Vec::new();
+        // Failures 20 minutes apart, so the 5-minute burst rule never sees them.
+        for s in 0..12u32 {
+            let path = format!("/WealthApi/Auth/TokenAuthenticate?token={}", jwt(&format!("user-{s}")));
+            lines.push(line(s * 20 * 60, "POST", &path, 500, None));
+        }
+        lines.push(line(30, "GET", "/WealthApi/Auth/LinkedCrmAccounts", 200, None));
+        let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
+        let inv = analyze(&entries, None);
+        let suspicious: Vec<_> = inv.sources.iter().filter(|s| s.suspicious()).collect();
+        assert_eq!(suspicious.len(), 1);
+        assert!(!suspicious[0].identified);
+        let finding = inv.findings.iter().find(|f| f.title == "Failed authentication").unwrap();
+        assert_eq!(finding.severity, Severity::High);
+        assert!(finding.detail.contains("12 failed logins"));
+        assert!(finding.detail.contains("12 different tokens"));
+        assert!(finding.detail.contains("No login on that endpoint succeeded"));
+        let incident = inv.incident(Source::suspicious);
+        assert!(incident.findings.iter().any(|f| f.title == "Failed authentication"));
+        assert!(incident.steps.iter().any(|s| s.1 == Stage::Probing));
+    }
+
+    #[test]
+    fn a_few_failed_logins_on_a_busy_day_are_not_suspicious() {
+        let mut lines = Vec::new();
+        for s in 0..40u32 {
+            let path = format!("/WealthApi/Auth/TokenAuthenticate?token={}", jwt(&format!("user-{s}")));
+            lines.push(line(s * 60, "POST", &path, 200, None));
+        }
+        for s in 0..3u32 {
+            let path = format!("/WealthApi/Auth/TokenAuthenticate?token={}", jwt(&format!("bad-{s}")));
+            lines.push(line(50 + s * 90, "POST", &path, 500, None));
+        }
+        let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
+        assert!(analyze(&entries, None).sources.iter().all(|s| !s.suspicious()));
+    }
+
+    #[test]
+    fn ordinary_login_failures_among_many_successes_are_not_suspicious() {
+        let mut lines = Vec::new();
+        for s in 0..80u32 {
+            lines.push(line(s * 60, "POST", "/Auth/Account/Login", 200, None));
+        }
+        for s in 0..22u32 {
+            lines.push(line(30 + s * 120, "POST", "/Auth/Account/Login", 500, None));
+        }
+        let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
+        assert!(analyze(&entries, None).findings.iter().all(|f| f.title != "Failed authentication"));
+    }
+
+    #[test]
     fn ordinary_traffic_has_no_suspicious_source() {
         let mut lines = Vec::new();
         for s in 0..200 {
@@ -1176,7 +1380,7 @@ pub(crate) mod tests {
             println!("#{n} {kind} score {} calls {} {}-{} {titles:?} {:?}", s.score, s.calls.len(), clock(s.first_ms), clock(s.last_ms), s.notes);
         }
         let incident = inv.incident(Source::suspicious);
-        for f in incident.findings.iter().filter(|f| f.source == ACROSS_SOURCES || f.title == "Query injection").take(14) {
+        for f in incident.findings.iter().filter(|f| f.source == ACROSS_SOURCES || f.title == "Query injection" || f.title == "Failed authentication").take(14) {
             println!("[{}] {} {}", clock(f.first_ms), f.title, f.detail);
         }
         let emails: Vec<usize> = (0..inv.calls.len()).filter(|&i| inv.calls[i].attack == Some(INJECTION) && inv.calls[i].route_key.contains("usersbyemail")).collect();

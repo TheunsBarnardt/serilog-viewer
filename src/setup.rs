@@ -251,6 +251,7 @@ pub fn SetupPage(
                             option { value: "yesterday", "Yesterday" }
                             option { value: "date", "Pick a date" }
                             option { value: "last_days", "Last N days" }
+                            option { value: "all", "All days" }
                         }
                     }
                     if period == LoadPeriod::Date {

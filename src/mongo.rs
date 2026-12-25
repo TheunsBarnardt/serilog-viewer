@@ -9,9 +9,9 @@ use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
 use mongodb::options::ClientOptions;
 use mongodb::sync::Client;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(3);
@@ -72,6 +72,12 @@ pub fn period_window(
             let n = setup.last_n_days_clamped() as i64;
             let start = today - Duration::days(n - 1);
             day_window(start, today, tz_offset_minutes)
+        }
+        LoadPeriod::All => {
+            let start = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            let mut window = day_window(start, today, tz_offset_minutes);
+            window.label = "all".into();
+            window
         }
     }
 }
@@ -370,10 +376,12 @@ pub fn fetch_trace(source: &MongoSource, trace_id: &str) -> Result<Vec<LogEntry>
     }
     let client = connect(source)?;
     let db = client.database(&source.database);
-    let cap = source.max_docs_per_collection.max(1);
+    // One request never needs the period-load cap. Skip the collection sort;
+    // related events are ordered in memory after the lookup.
+    const TRACE_CAP: usize = 500;
     let mut entries = Vec::new();
     for collection in source.enabled_collections() {
-        match query_collection(&db, source, collection, None, Some(trace_id), cap) {
+        match query_trace(&db, source, collection, trace_id, TRACE_CAP) {
             Ok(mut part) => entries.append(&mut part),
             Err(_) => continue,
         }
@@ -384,13 +392,25 @@ pub fn fetch_trace(source: &MongoSource, trace_id: &str) -> Result<Vec<LogEntry>
 
 fn connect(source: &MongoSource) -> Result<Client, String> {
     let uri = connection_uri(source);
+    static CACHE: Mutex<Option<(String, Client)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached, client)) = guard.as_ref() {
+            if cached == &uri {
+                return Ok(client.clone());
+            }
+        }
+    }
     let mut options = ClientOptions::parse(&uri)
         .run()
         .map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
     options.connect_timeout = Some(CONNECT_TIMEOUT);
     options.server_selection_timeout = Some(CONNECT_TIMEOUT);
     options.app_name = Some("serilog-viewer".into());
-    Client::with_options(options).map_err(|e| sanitize_mongo_error(&e.to_string(), source))
+    let client = Client::with_options(options).map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((uri, client.clone()));
+    }
+    Ok(client)
 }
 
 fn connection_uri(source: &MongoSource) -> String {
@@ -481,6 +501,23 @@ fn query_collection_tail(
         .run()
         .map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
 
+    map_cursor(cursor, source, collection)
+}
+
+fn query_trace(
+    db: &mongodb::sync::Database,
+    source: &MongoSource,
+    collection: &str,
+    trace_id: &str,
+    cap: usize,
+) -> Result<Vec<LogEntry>, String> {
+    let coll = db.collection::<Document>(collection);
+    let filter = build_filter(None, Some(trace_id), source);
+    let cursor = coll
+        .find(filter)
+        .limit(cap as i64)
+        .run()
+        .map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
     map_cursor(cursor, source, collection)
 }
 
@@ -1061,12 +1098,17 @@ pub fn merge_entries(mut left: Vec<LogEntry>, right: Vec<LogEntry>) -> Vec<LogEn
 }
 
 pub fn append_missing_trace_events(existing: &mut Vec<LogEntry>, extra: Vec<LogEntry>) -> usize {
+    let mut seen: HashSet<(String, String)> = existing
+        .iter()
+        .map(|e| (e.source_path().display().to_string(), e.raw_line.clone()))
+        .collect();
     let mut added = 0usize;
     for event in extra {
-        let already = existing.iter().any(|e| {
-            e.raw_line == event.raw_line && e.source_path() == event.source_path()
-        });
-        if already {
+        let key = (
+            event.source_path().display().to_string(),
+            event.raw_line.clone(),
+        );
+        if !seen.insert(key) {
             continue;
         }
         existing.push(event);
@@ -1310,6 +1352,17 @@ mod tests {
         };
         let window = period_window(&setup, 120, None);
         assert_eq!(window.end - window.start, Duration::days(3));
+    }
+
+    #[test]
+    fn all_window_covers_more_than_last_n_days() {
+        let setup = LogSetup {
+            period: LoadPeriod::All,
+            ..LogSetup::default()
+        };
+        let window = period_window(&setup, 120, None);
+        assert_eq!(window.label, "all");
+        assert!(window.end - window.start > Duration::days(31));
     }
 
     #[test]

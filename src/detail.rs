@@ -1,20 +1,141 @@
 //! Event detail / related-call analysis page.
 
-use crate::charts::BarChart;
 use crate::data_table::{
     DataTable, DataTableBody, DataTableCell, DataTableHead, DataTableHeader, DataTableRow,
     DataTableWrapper,
 };
 use crate::grid_view::HighlightText;
-use crate::json_view::{highlight_json, token_class, JsonTokenKind};
+use crate::json_view::{highlight_pretty_json, token_class, JsonToken, JsonTokenKind};
 use crate::model::LogEntry;
 use crate::redact::redact_text;
 use crate::stats::related_indices_with_index;
 use crate::ui::{copy_text, format_count, Icon, Menu};
 use crate::watch::parse_query_params;
-use std::collections::HashMap;
 use dioxus::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+const RELATED_PREVIEW: usize = 200;
+
+#[derive(Clone, PartialEq)]
+struct DetailModel {
+    related_idxs: Vec<usize>,
+    related_count: usize,
+    corr: String,
+    file: String,
+    level_class: String,
+    level: String,
+    time: String,
+    elapsed: String,
+    status: String,
+    path: String,
+    method: String,
+    duration_labels: Vec<String>,
+    duration_values: Vec<f64>,
+    raw_pretty: String,
+    tokens: Vec<JsonToken>,
+    exception_text: Option<String>,
+    query_params: Vec<(String, String)>,
+    prev_id: Option<usize>,
+    next_id: Option<usize>,
+    first_error: Option<usize>,
+    message: String,
+    position: String,
+    trace_id: String,
+    request_id: String,
+    status_class: &'static str,
+    errors_class: &'static str,
+    error_count: usize,
+}
+
+fn build_detail(
+    entries: &[LogEntry],
+    corr_index: &HashMap<String, Vec<usize>>,
+    event_id: usize,
+    filtered_indices: &[usize],
+    redact: bool,
+) -> Option<DetailModel> {
+    let entry = entries.get(event_id)?;
+    let related_idxs = related_indices_with_index(entries, entry, Some(corr_index));
+    let related_count = related_idxs.len();
+    let mut duration_labels: Vec<String> = Vec::new();
+    let mut duration_values: Vec<f64> = Vec::new();
+    for &i in &related_idxs {
+        let e = &entries[i];
+        if let Some(ms) = e.elapsed_ms() {
+            duration_labels.push(chart_time_label(e));
+            duration_values.push((ms * 10.0).round() / 10.0);
+        }
+    }
+    let raw_pretty = if redact {
+        redact_text(&entry.raw_pretty())
+    } else {
+        entry.raw_pretty()
+    };
+    let tokens = highlight_pretty_json(&raw_pretty);
+    let exception_text = entry.exception.as_ref().map(|ex| {
+        if redact {
+            redact_text(ex)
+        } else {
+            ex.clone()
+        }
+    });
+    let filtered_pos = filtered_indices.iter().position(|&i| i == event_id);
+    let first_error = related_idxs
+        .iter()
+        .copied()
+        .find(|&i| matches!(entries[i].level.as_str(), "Error" | "Fatal"));
+    let error_count = related_idxs
+        .iter()
+        .filter(|&&i| matches!(entries[i].level.as_str(), "Error" | "Fatal"))
+        .count();
+    Some(DetailModel {
+        related_idxs,
+        related_count,
+        corr: entry.correlation_id().unwrap_or("—").to_string(),
+        file: entry.source_label(),
+        level_class: format!("badge {}", entry.level.css_class()),
+        level: entry.level.as_str().to_string(),
+        time: entry.timestamp_display(),
+        elapsed: entry
+            .elapsed_ms()
+            .map(|ms| format!("{ms:.1} ms"))
+            .unwrap_or_else(|| "—".into()),
+        status: entry
+            .status_code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "—".into()),
+        path: entry.request_path_base().unwrap_or("—").to_string(),
+        method: entry.request_method().unwrap_or("").to_string(),
+        duration_labels,
+        duration_values,
+        raw_pretty,
+        tokens,
+        exception_text,
+        query_params: parse_query_params(&entry.query_string().unwrap_or_default()),
+        prev_id: filtered_pos.and_then(|i| i.checked_sub(1).map(|j| filtered_indices[j])),
+        next_id: filtered_pos.and_then(|i| filtered_indices.get(i + 1).copied()),
+        first_error,
+        message: if redact {
+            redact_text(&entry.message)
+        } else {
+            entry.message.clone()
+        },
+        position: filtered_pos
+            .map(|i| format!("{} of {}", format_count(i + 1), format_count(filtered_indices.len())))
+            .unwrap_or_else(|| "Not in current filter".into()),
+        trace_id: entry.correlation_id().unwrap_or("").to_string(),
+        request_id: entry.request_id().unwrap_or("").to_string(),
+        status_class: match entry.status_code() {
+            Some(c) if c >= 500 => "error",
+            Some(c) if c >= 400 => "warning",
+            Some(_) => "success",
+            None => "",
+        },
+        errors_class: if error_count > 0 { "error" } else { "" },
+        error_count,
+    })
+}
 
 #[component]
 pub fn EventDetailPage(
@@ -30,6 +151,10 @@ pub fn EventDetailPage(
     on_export_trace: EventHandler<usize>,
 ) -> Element {
     let mut copied = use_signal(|| false);
+    let mut show_all_related = use_signal(|| false);
+    use_effect(use_reactive((&event_id,), move |_| {
+        show_all_related.set(false);
+    }));
     let copy = use_callback(move |text: String| {
         copy_text(&text);
         copied.set(true);
@@ -38,7 +163,13 @@ pub fn EventDetailPage(
             copied.set(false);
         });
     });
-    let Some(entry) = entries.get(event_id).cloned() else {
+    let model = use_memo(use_reactive(
+        (&entries, &corr_index, &event_id, &filtered_indices, &redact),
+        move |(entries, corr_index, event_id, filtered_indices, redact)| {
+            build_detail(&entries, &corr_index, event_id, &filtered_indices, redact)
+        },
+    ));
+    let Some(model) = model() else {
         return rsx! {
             div { class: "card empty-hero",
                 h2 { "Event not found" }
@@ -47,87 +178,38 @@ pub fn EventDetailPage(
         };
     };
 
-    let related_idxs = related_indices_with_index(&entries, &entry, Some(&corr_index));
-    let related_count = related_idxs.len();
-    let corr = entry.correlation_id().unwrap_or("—").to_string();
-    let file = entry.source_label();
-    let level_class = format!("badge {}", entry.level.css_class());
-    let level = entry.level.as_str().to_string();
-    let time = entry.timestamp_display();
-    let elapsed = entry
-        .elapsed_ms()
-        .map(|ms| format!("{ms:.1} ms"))
-        .unwrap_or_else(|| "—".into());
-    let status = entry
-        .status_code()
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| "—".into());
-    let path = entry
-        .request_path_base()
-        .unwrap_or("—")
-        .to_string();
-    let method = entry.request_method().unwrap_or("").to_string();
-
-    // Execution graph data from related timed events (X-axis = event time).
-    let mut duration_labels: Vec<String> = Vec::new();
-    let mut duration_values: Vec<f64> = Vec::new();
-    for &i in &related_idxs {
-        let e = &entries[i];
-        if let Some(ms) = e.elapsed_ms() {
-            duration_labels.push(chart_time_label(e));
-            duration_values.push((ms * 10.0).round() / 10.0);
-        }
-    }
-    let duration_count = duration_values.len();
-    let json_values = serde_json::to_string(&duration_values).unwrap_or_else(|_| "[]".into());
-    let json_labels = serde_json::to_string(&duration_labels).unwrap_or_else(|_| "[]".into());
-
-    let raw_pretty = if redact {
-        redact_text(&entry.raw_pretty())
+    let related_idxs = model.related_idxs.clone();
+    let related_count = model.related_count;
+    let corr = model.corr.clone();
+    let file = model.file.clone();
+    let level_class = model.level_class.clone();
+    let level = model.level.clone();
+    let time = model.time.clone();
+    let elapsed = model.elapsed.clone();
+    let status = model.status.clone();
+    let path = model.path.clone();
+    let method = model.method.clone();
+    let duration_count = model.duration_values.len();
+    let raw_pretty = model.raw_pretty.clone();
+    let tokens = model.tokens.clone();
+    let exception_text = model.exception_text.clone();
+    let query_params = model.query_params.clone();
+    let prev_id = model.prev_id;
+    let next_id = model.next_id;
+    let first_error = model.first_error;
+    let message = model.message.clone();
+    let position = model.position.clone();
+    let trace_id = model.trace_id.clone();
+    let request_id = model.request_id.clone();
+    let status_class = model.status_class;
+    let errors_class = model.errors_class;
+    let error_count = model.error_count;
+    let preview = if show_all_related() || related_idxs.len() <= RELATED_PREVIEW {
+        related_idxs.clone()
     } else {
-        entry.raw_pretty()
+        related_idxs.iter().copied().take(RELATED_PREVIEW).collect()
     };
-    let raw_value = serde_json::from_str(&raw_pretty).unwrap_or_else(|_| entry.raw_value());
-    let tokens = highlight_json(&raw_value);
-    let exception_text = entry.exception.as_ref().map(|ex| {
-        if redact {
-            redact_text(ex)
-        } else {
-            ex.clone()
-        }
-    });
-    let query_params = parse_query_params(&entry.query_string().unwrap_or_default());
-    let filtered_pos = filtered_indices.iter().position(|&i| i == event_id);
-    let prev_id = filtered_pos.and_then(|i| i.checked_sub(1).map(|j| filtered_indices[j]));
-    let next_id = filtered_pos.and_then(|i| filtered_indices.get(i + 1).copied());
-    let first_error = related_idxs.iter().copied().find(|&i| {
-        matches!(entries[i].level.as_str(), "Error" | "Fatal")
-    });
-    let message = if redact {
-        redact_text(&entry.message)
-    } else {
-        entry.message.clone()
-    };
-    let position = filtered_pos
-        .map(|i| format!("{} of {}", format_count(i + 1), format_count(filtered_indices.len())))
-        .unwrap_or_else(|| "Not in current filter".into());
-    let trace_id = entry.correlation_id().unwrap_or("").to_string();
-    let request_id = entry.request_id().unwrap_or("").to_string();
-    let status_class = match entry.status_code() {
-        Some(c) if c >= 500 => "error",
-        Some(c) if c >= 400 => "warning",
-        Some(_) => "success",
-        None => "",
-    };
-    let errors_class = if related_idxs.iter().any(|&i| matches!(entries[i].level.as_str(), "Error" | "Fatal")) {
-        "error"
-    } else {
-        ""
-    };
-    let error_count = related_idxs
-        .iter()
-        .filter(|&&i| matches!(entries[i].level.as_str(), "Error" | "Fatal"))
-        .count();
+    let hidden_related = related_count.saturating_sub(preview.len());
 
     rsx! {
         div { class: "detail-page",
@@ -299,7 +381,7 @@ pub fn EventDetailPage(
             }
             TraceWaterfall {
                 entries: entries.clone(),
-                indices: related_idxs.clone(),
+                indices: preview.clone(),
                 first_error,
                 focus_id: event_id,
                 on_open,
@@ -311,17 +393,9 @@ pub fn EventDetailPage(
                     h2 { class: "section-title", "Execution times" }
                     p { class: "section-sub", "Elapsed ms for timed events in this trace" }
                 }
-                div { class: "card chart-card",
-                    div { class: "chart-card-body",
-                        BarChart {
-                            json_values,
-                            json_labels,
-                            show_yaxis: Some(true),
-                            show_grid: Some(true),
-                            value_prefix: "".to_string(),
-                            class: "exec-chart".to_string(),
-                        }
-                    }
+                ExecBars {
+                    labels: model.duration_labels.clone(),
+                    values: model.duration_values.clone(),
                 }
             }
 
@@ -331,29 +405,23 @@ pub fn EventDetailPage(
             }
             RelatedCallsTable {
                 entries: entries.clone(),
-                indices: related_idxs.clone(),
+                indices: preview.clone(),
                 focus_id: event_id,
                 on_open,
+            }
+            if hidden_related > 0 {
+                button {
+                    class: "btn",
+                    onclick: move |_| show_all_related.set(true),
+                    "Show {hidden_related} more related events"
+                }
             }
 
             div { class: "section-head",
                 h2 { class: "section-title", "Raw JSON" }
                 p { class: "section-sub", "Original NDJSON event" }
             }
-            pre { class: "json-view",
-                for token in tokens.iter() {
-                    {
-                        let class = token_class(token.kind);
-                        let text = token.text.clone();
-                        let needle = search.clone();
-                        if token.kind == JsonTokenKind::Whitespace || class.is_empty() {
-                            rsx! { HighlightText { text, needle } }
-                        } else {
-                            rsx! { span { class: "{class}", HighlightText { text, needle } } }
-                        }
-                    }
-                }
-            }
+            JsonBlock { tokens, search }
         }
     }
 }
@@ -548,6 +616,61 @@ fn chart_time_label(entry: &LogEntry) -> String {
         // Second resolution keeps the axis readable; ms cluttered the range.
         Some(ts) => ts.format("%H:%M:%S").to_string(),
         None => "—".to_string(),
+    }
+}
+
+#[component]
+fn ExecBars(labels: Vec<String>, values: Vec<f64>) -> Element {
+    let max = values.iter().copied().fold(1.0_f64, f64::max);
+    rsx! {
+        div { class: "card chart-card",
+            div { class: "chart-card-body",
+                div { class: "exec-bars",
+                    for (label, value) in labels.into_iter().zip(values) {
+                        {
+                            let pct = (value / max * 100.0).clamp(4.0, 100.0);
+                            let title = format!("{label}: {value:.1} ms");
+                            rsx! {
+                                div { class: "exec-bar-col", title: "{title}",
+                                    span { class: "exec-bar-value", "{value:.1}" }
+                                    div { class: "exec-bar-track",
+                                        div { class: "exec-bar-fill", style: "height: {pct}%;" }
+                                    }
+                                    span { class: "exec-bar-label", "{label}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn JsonBlock(tokens: Vec<JsonToken>, search: String) -> Element {
+    let searching = !search.trim().is_empty();
+    rsx! {
+        pre { class: "json-view",
+            for token in tokens {
+                {
+                    let class = token_class(token.kind);
+                    let text = token.text;
+                    if searching {
+                        let needle = search.clone();
+                        if token.kind == JsonTokenKind::Whitespace || class.is_empty() {
+                            rsx! { HighlightText { text, needle } }
+                        } else {
+                            rsx! { span { class: "{class}", HighlightText { text, needle } } }
+                        }
+                    } else if token.kind == JsonTokenKind::Whitespace || class.is_empty() {
+                        rsx! { "{text}" }
+                    } else {
+                        rsx! { span { class: "{class}", "{text}" } }
+                    }
+                }
+            }
+        }
     }
 }
 

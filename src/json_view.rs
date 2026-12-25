@@ -11,7 +11,7 @@ pub enum JsonTokenKind {
     Whitespace,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonToken {
     pub kind: JsonTokenKind,
     pub text: String,
@@ -20,7 +20,12 @@ pub struct JsonToken {
 /// Pretty-print a JSON value and tokenize it for VS Code Dark+ style highlighting.
 pub fn highlight_json(value: &Value) -> Vec<JsonToken> {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    tokenize_pretty_json(&pretty)
+    highlight_pretty_json(&pretty)
+}
+
+/// Tokenize JSON that is already pretty-printed.
+pub fn highlight_pretty_json(pretty: &str) -> Vec<JsonToken> {
+    tokenize_pretty_json(pretty)
 }
 
 fn tokenize_pretty_json(s: &str) -> Vec<JsonToken> {
@@ -223,5 +228,15 @@ mod tests {
         assert!(tokens
             .iter()
             .any(|t| t.kind == JsonTokenKind::Number && t.text == "6460"));
+    }
+
+    #[test]
+    fn highlights_already_pretty_json() {
+        let pretty = "{\n  \"Level\": \"Error\"\n}";
+        let tokens = highlight_pretty_json(pretty);
+        assert!(tokens.iter().any(|t| t.kind == JsonTokenKind::Key && t.text.contains("Level")));
+        assert!(tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::String && t.text.contains("Error")));
     }
 }

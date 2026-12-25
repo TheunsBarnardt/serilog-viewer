@@ -129,6 +129,7 @@ fn period_label(setup: &LogSetup) -> String {
             .map(|d| format!("date {d}"))
             .unwrap_or_else(|| "picked date".into()),
         LoadPeriod::LastDays => format!("last {} day(s)", setup.last_n_days_clamped()),
+        LoadPeriod::All => "all days".into(),
     }
 }
 
@@ -163,7 +164,22 @@ fn pick_files(files: &[PathBuf], setup: &LogSetup, today: NaiveDate) -> (Vec<Pat
                 (picked, label)
             }
         }
+        LoadPeriod::All => pick_all_files(files),
     }
+}
+
+fn pick_all_files(files: &[PathBuf]) -> (Vec<PathBuf>, String) {
+    let mut picked = files.to_vec();
+    picked.sort();
+    let dated: Vec<NaiveDate> = picked.iter().filter_map(|p| date_from_path(p)).collect();
+    let label = match (dated.iter().min(), dated.iter().max()) {
+        (Some(start), Some(end)) if start != end => {
+            format!("{} → {}", start.format("%Y-%m-%d"), end.format("%Y-%m-%d"))
+        }
+        (Some(day), _) => day.format("%Y-%m-%d").to_string(),
+        _ => "all days".into(),
+    };
+    (picked, label)
 }
 
 fn pick_latest_day(files: &[PathBuf]) -> (Vec<PathBuf>, String) {
@@ -461,6 +477,31 @@ mod tests {
         let preview = preview_source(&source, &setup, today);
         assert!(preview.error.is_none());
         assert_eq!(preview.files.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_days_loads_every_file() {
+        let dir = temp_dir("all-days");
+        write_file(&dir, "app-20261220.json");
+        write_file(&dir, "app-20261222.json");
+        write_file(&dir, "app-20261222_001.json");
+        write_file(&dir, "notes.json");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let setup = LogSetup {
+            period: LoadPeriod::All,
+            ..LogSetup::default()
+        };
+        let source = LogSource {
+            id: "s1".into(),
+            name: "app".into(),
+            path: dir.display().to_string(),
+            enabled: true,
+        };
+        let preview = preview_source(&source, &setup, today);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.files.len(), 4);
+        assert_eq!(preview.day_label, "2026-12-20 → 2026-12-22");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -217,6 +217,7 @@ fn App() -> Element {
                     folder_tail(),
                     follow_tail(),
                     view(),
+                    event_open(),
                     &mut data,
                     &mut status,
                     &mut selected_id,
@@ -262,21 +263,40 @@ fn App() -> Element {
                 return;
             }
             let Some(app) = data() else { return };
-            let mut entries = (*app.entries).clone();
-            let added = append_missing_trace_events(&mut entries, extra);
-            if added == 0 {
+            let selected_key = selected_id()
+                .and_then(|id| app.entries.get(id).map(|entry| entry.bookmark_key()));
+            let entries_for_merge = app.entries.clone();
+            let columns_for_merge = app.grid_columns.clone();
+            let merged = tokio::task::spawn_blocking(move || {
+                let mut entries = (*entries_for_merge).clone();
+                let added = append_missing_trace_events(&mut entries, extra);
+                if added == 0 {
+                    return None;
+                }
+                let corr_index = stats::build_corr_index(&entries);
+                let grid_columns =
+                    crate::grid_view::merge_serilog_columns(&columns_for_merge, &entries);
+                Some((entries, added, corr_index, grid_columns))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((entries, added, corr_index, grid_columns)) = merged else {
                 return;
+            };
+            if let Some(key) = selected_key {
+                if let Some(id) = entries.iter().position(|entry| entry.bookmark_key() == key) {
+                    selected_id.set(Some(id));
+                }
             }
-            let corr_index = Arc::new(stats::build_corr_index(&entries));
-            let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&entries));
             data.set(Some(AppData {
                 entries: Arc::new(entries),
                 files: app.files,
                 stamps: app.stamps,
                 skipped_lines: app.skipped_lines,
                 roots: app.roots,
-                corr_index,
-                grid_columns,
+                corr_index: Arc::new(corr_index),
+                grid_columns: Arc::new(grid_columns),
                 skipped_samples: app.skipped_samples,
                 include_mongo: app.include_mongo,
             }));
@@ -733,6 +753,7 @@ fn App() -> Element {
                                 folder_tail(),
                                 follow_tail(),
                                 view(),
+                                event_open(),
                                 &mut data,
                                 &mut status,
                                 &mut selected_id,
@@ -1355,6 +1376,7 @@ async fn run_live_refresh(
     folder_tail: Option<(PathBuf, LogSetup)>,
     follow_tail: bool,
     view: AppView,
+    event_open: bool,
     data: &mut Signal<Option<AppData>>,
     status: &mut Signal<String>,
     selected_id: &mut Signal<Option<usize>>,
@@ -1375,6 +1397,11 @@ async fn run_live_refresh(
     if announce {
         status.set("Refreshing…".into());
     }
+    let selected_key = selected_id().and_then(|id| {
+        data()
+            .as_ref()
+            .and_then(|app| app.entries.get(id).map(|entry| entry.bookmark_key()))
+    });
     let outcome = apply_tail_refresh(
         paths,
         data,
@@ -1385,7 +1412,7 @@ async fn run_live_refresh(
         last_updated,
     )
     .await;
-    if outcome.grew && follow_tail {
+    if outcome.grew && follow_tail && !event_open {
         if let Some(app) = data() {
             if let Some(last) = app.entries.last() {
                 selected_id.set(Some(last.id));
@@ -1395,8 +1422,15 @@ async fn run_live_refresh(
         if view == AppView::Events {
             status.set("Following new events.".into());
         }
-    } else if announce && !outcome.grew {
-        status.set("No new events.".into());
+    } else {
+        if let (Some(key), Some(app)) = (selected_key, data()) {
+            if let Some(id) = app.entries.iter().position(|entry| entry.bookmark_key() == key) {
+                selected_id.set(Some(id));
+            }
+        }
+        if announce && !outcome.grew {
+            status.set("No new events.".into());
+        }
     }
 }
 
@@ -1603,7 +1637,10 @@ async fn apply_tail_refresh(
     last_watch_matches.set(after_watch);
     last_error_count.set(after_errors);
     let corr_index = Arc::new(stats::build_corr_index(&result.entries));
-    let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
+    let grid_columns = Arc::new(crate::grid_view::merge_serilog_columns(
+        &app.grid_columns,
+        &result.entries,
+    ));
     let grew = result.entries.len() > before || next_files != prev_files;
     if mongo_added > 0 && after_errors <= before_errors && after_watch <= before_watch {
         status.set(format!(
@@ -1713,7 +1750,11 @@ fn FolderPeriodPicker(
     on_cancel: EventHandler<()>,
     on_load: EventHandler<(Vec<PathBuf>, LogSetup)>,
 ) -> Element {
-    let mut setup = use_signal(load_log_setup);
+    let mut setup = use_signal(|| {
+        let mut setup = load_log_setup();
+        setup.period = crate::prefs::LoadPeriod::All;
+        setup
+    });
     let today = chrono::Local::now().date_naive();
     let period = setup().period;
     let date_value = setup()
@@ -1736,6 +1777,7 @@ fn FolderPeriodPicker(
                         }
                     });
                 },
+                option { value: "all", "All days" }
                 option { value: "latest_day", "Latest day" }
                 option { value: "today", "Today" }
                 option { value: "yesterday", "Yesterday" }
@@ -1977,7 +2019,7 @@ fn Toolbar(
                 }
                 button { class: "menu-item", onclick: move |_| on_open_folder.call(()),
                     strong { "Open folder…" }
-                    span { "Choose a folder, then a period" }
+                    span { "Load all days, or pick a period" }
                 }
                 button {
                     class: "menu-item",

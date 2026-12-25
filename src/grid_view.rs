@@ -170,6 +170,32 @@ impl SerilogColumn {
     }
 }
 
+/// Keep the current column list when new events do not add property keys.
+pub fn merge_serilog_columns(existing: &[SerilogColumn], entries: &[LogEntry]) -> Vec<SerilogColumn> {
+    let mut known: BTreeSet<String> = existing
+        .iter()
+        .filter_map(|col| match col {
+            SerilogColumn::Property(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut extra = Vec::new();
+    for entry in entries {
+        for key in entry.properties.keys() {
+            if known.insert(key.clone()) {
+                extra.push(key.clone());
+            }
+        }
+    }
+    if extra.is_empty() {
+        return existing.to_vec();
+    }
+    extra.sort();
+    let mut cols = existing.to_vec();
+    cols.extend(extra.into_iter().map(SerilogColumn::Property));
+    cols
+}
+
 /// Core Serilog fields first, then every distinct Properties key (sorted).
 pub fn discover_serilog_columns(entries: &[LogEntry]) -> Vec<SerilogColumn> {
     let mut prop_keys = BTreeSet::new();
@@ -1852,6 +1878,16 @@ mod tests {
         entry.source_file = std::sync::Arc::new(PathBuf::from("a.json"));
         entry.fill_cached_fields();
         entry
+    }
+
+    #[test]
+    fn merge_columns_keeps_existing_when_no_new_keys() {
+        let mut props = BTreeMap::new();
+        props.insert("RequestMethod".into(), json!("GET"));
+        let entry = entry_with_props(props);
+        let existing = discover_serilog_columns(&[entry.clone()]);
+        let merged = merge_serilog_columns(&existing, &[entry]);
+        assert_eq!(existing, merged);
     }
 
     #[test]
