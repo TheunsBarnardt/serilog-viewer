@@ -4,10 +4,10 @@ use crate::stats::{Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
 use lopdf::{Dictionary, Document, Object, Stream};
 use std::path::Path;
 
-const PAGE_W: f32 = 595.0;
-const PAGE_H: f32 = 842.0;
-const MARGIN: f32 = 40.0;
-const CONTENT_BOTTOM: f32 = 48.0;
+pub(crate) const PAGE_W: f32 = 595.0;
+pub(crate) const PAGE_H: f32 = 842.0;
+pub(crate) const MARGIN: f32 = 40.0;
+pub(crate) const CONTENT_BOTTOM: f32 = 48.0;
 const HEADER_H: f32 = 46.0;
 
 #[derive(Clone)]
@@ -50,20 +50,20 @@ pub fn default_summary_pdf_name() -> String {
 }
 
 fn build_document(report: &SummaryExport) -> Result<Document, String> {
-    let mut layout = Layout::new();
+    let mut layout = Layout::new("Summary report");
     layout.draw_cover(report);
     layout.draw_findings(&report.aggregates);
     layout.draw_trends(&report.aggregates);
     layout.draw_errors(&report.errors);
     layout.finish_page();
-    assemble_pdf(&layout.pages)
+    assemble_pdf(&layout.pages, "Serilog Analyzer - Summary")
 }
 
-fn assemble_pdf(pages: &[Vec<u8>]) -> Result<Document, String> {
+pub(crate) fn assemble_pdf(pages: &[Page], title: &str) -> Result<Document, String> {
     let mut doc = Document::with_version("1.5");
     let info_id = doc.add_object({
         let mut d = Dictionary::new();
-        d.set("Title", Object::string_literal("Serilog Analyzer — Summary"));
+        d.set("Title", Object::string_literal(title));
         d.set("Creator", Object::string_literal("Serilog Analyzer"));
         Object::Dictionary(d)
     });
@@ -82,8 +82,9 @@ fn assemble_pdf(pages: &[Vec<u8>]) -> Result<Document, String> {
     let mut kids = Vec::new();
     let page_count = pages.len().max(1);
     for (i, content) in pages.iter().enumerate() {
-        let mut stream = content.clone();
-        write_footer(&mut stream, i + 1, page_count);
+        let (width, height) = if content.landscape { (PAGE_H, PAGE_W) } else { (PAGE_W, PAGE_H) };
+        let mut stream = content.stream.clone();
+        write_footer(&mut stream, i + 1, page_count, width);
         let content_id = doc.add_object(Stream::new(Dictionary::new(), stream));
         let mut page = Dictionary::new();
         page.set("Type", "Page");
@@ -92,7 +93,7 @@ fn assemble_pdf(pages: &[Vec<u8>]) -> Result<Document, String> {
         page.set("Resources", Object::Reference(resources_id));
         page.set(
             "MediaBox",
-            Object::Array(vec![0.into(), 0.into(), PAGE_W.into(), PAGE_H.into()]),
+            Object::Array(vec![0.into(), 0.into(), width.into(), height.into()]),
         );
         kids.push(Object::Reference(doc.add_object(page)));
     }
@@ -122,28 +123,33 @@ fn type1_font(base: &str) -> Dictionary {
     font
 }
 
-struct Layout {
-    pages: Vec<Vec<u8>>,
-    buf: Vec<u8>,
-    y: f32,
-    page_index: usize,
+pub(crate) struct Page {
+    stream: Vec<u8>,
+    landscape: bool,
+}
+
+pub(crate) struct Layout {
+    pub(crate) pages: Vec<Page>,
+    pub(crate) buf: Vec<u8>,
+    pub(crate) y: f32,
+    /// Report name in the page header.
+    label: &'static str,
 }
 
 impl Layout {
-    fn new() -> Self {
+    pub(crate) fn new(label: &'static str) -> Self {
         let mut layout = Self {
             pages: Vec::new(),
             buf: Vec::new(),
             y: PAGE_H,
-            page_index: 0,
+            label,
         };
         layout.start_page();
         layout
     }
 
-    fn start_page(&mut self) {
+    pub(crate) fn start_page(&mut self) {
         self.buf = Vec::new();
-        self.page_index += 1;
         fill_rect(&mut self.buf, 0.0, PAGE_H - HEADER_H, PAGE_W, HEADER_H, (0.07, 0.07, 0.08));
         fill_rect(&mut self.buf, 0.0, PAGE_H - HEADER_H, PAGE_W, 3.0, (0.98, 0.45, 0.09));
         text(
@@ -157,30 +163,37 @@ impl Layout {
         );
         text(
             &mut self.buf,
-            PAGE_W - MARGIN - 92.0,
+            PAGE_W - MARGIN - text_width(self.label, 10.0, false),
             PAGE_H - 27.0,
             "F1",
             10.0,
-            "Summary report",
+            self.label,
             (0.78, 0.78, 0.80),
         );
         self.y = PAGE_H - HEADER_H - 28.0;
     }
 
-    fn finish_page(&mut self) {
+    pub(crate) fn finish_page(&mut self) {
         if !self.buf.is_empty() {
-            self.pages.push(std::mem::take(&mut self.buf));
+            self.pages.push(Page { stream: std::mem::take(&mut self.buf), landscape: false });
         }
     }
 
-    fn ensure(&mut self, needed: f32) {
+    /// Put a finished landscape drawing after the current page, then carry on below.
+    pub(crate) fn landscape_page(&mut self, stream: Vec<u8>) {
+        self.finish_page();
+        self.pages.push(Page { stream, landscape: true });
+        self.start_page();
+    }
+
+    pub(crate) fn ensure(&mut self, needed: f32) {
         if self.y - needed < CONTENT_BOTTOM {
             self.finish_page();
             self.start_page();
         }
     }
 
-    fn heading(&mut self, title: &str) {
+    pub(crate) fn heading(&mut self, title: &str) {
         // Keep the title with the start of the following table/content.
         self.ensure(72.0);
         self.y -= 8.0;
@@ -197,7 +210,7 @@ impl Layout {
         self.y -= 16.0;
     }
 
-    fn muted_line(&mut self, line: &str) {
+    pub(crate) fn muted_line(&mut self, line: &str) {
         self.ensure(14.0);
         text(
             &mut self.buf,
@@ -291,7 +304,7 @@ impl Layout {
         ));
     }
 
-    fn draw_kpi_row(&mut self, items: &[(&str, String, (f32, f32, f32))]) {
+    pub(crate) fn draw_kpi_row(&mut self, items: &[(&str, String, (f32, f32, f32))]) {
         let gap = 8.0;
         let n = items.len() as f32;
         let width = (PAGE_W - MARGIN * 2.0 - gap * (n - 1.0)) / n;
@@ -412,7 +425,7 @@ impl Layout {
         self.y -= 6.0;
     }
 
-    fn wrapped_text(&mut self, value: &str, font: &str, size: f32, rgb: (f32, f32, f32)) {
+    pub(crate) fn wrapped_text(&mut self, value: &str, font: &str, size: f32, rgb: (f32, f32, f32)) {
         let max_chars = wrap_chars(size, font == "F2");
         for line in wrap_text(value, max_chars) {
             self.ensure(size + 4.0);
@@ -726,8 +739,8 @@ impl Layout {
     }
 }
 
-fn write_footer(buf: &mut Vec<u8>, page: usize, total: usize) {
-    stroke_line(buf, MARGIN, 36.0, PAGE_W - MARGIN, 36.0, (0.82, 0.82, 0.84));
+fn write_footer(buf: &mut Vec<u8>, page: usize, total: usize, width: f32) {
+    stroke_line(buf, MARGIN, 36.0, width - MARGIN, 36.0, (0.82, 0.82, 0.84));
     text(
         buf,
         MARGIN,
@@ -741,7 +754,7 @@ fn write_footer(buf: &mut Vec<u8>, page: usize, total: usize) {
     let tw = text_width(&label, 8.0, false);
     text(
         buf,
-        PAGE_W - MARGIN - tw,
+        width - MARGIN - tw,
         22.0,
         "F1",
         8.0,
@@ -750,7 +763,7 @@ fn write_footer(buf: &mut Vec<u8>, page: usize, total: usize) {
     );
 }
 
-fn fill_rect(buf: &mut Vec<u8>, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, f32)) {
+pub(crate) fn fill_rect(buf: &mut Vec<u8>, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, f32)) {
     buf.extend_from_slice(
         format!(
             "{:.3} {:.3} {:.3} rg\n{:.2} {:.2} {:.2} {:.2} re f\n",
@@ -760,7 +773,7 @@ fn fill_rect(buf: &mut Vec<u8>, x: f32, y: f32, w: f32, h: f32, rgb: (f32, f32, 
     );
 }
 
-fn stroke_line(buf: &mut Vec<u8>, x1: f32, y1: f32, x2: f32, y2: f32, rgb: (f32, f32, f32)) {
+pub(crate) fn stroke_line(buf: &mut Vec<u8>, x1: f32, y1: f32, x2: f32, y2: f32, rgb: (f32, f32, f32)) {
     buf.extend_from_slice(
         format!(
             "{:.3} {:.3} {:.3} RG\n0.6 w\n{:.2} {:.2} m {:.2} {:.2} l S\n",
@@ -770,7 +783,7 @@ fn stroke_line(buf: &mut Vec<u8>, x1: f32, y1: f32, x2: f32, y2: f32, rgb: (f32,
     );
 }
 
-fn text(buf: &mut Vec<u8>, x: f32, y: f32, font: &str, size: f32, s: &str, rgb: (f32, f32, f32)) {
+pub(crate) fn text(buf: &mut Vec<u8>, x: f32, y: f32, font: &str, size: f32, s: &str, rgb: (f32, f32, f32)) {
     buf.extend_from_slice(
         format!(
             "BT\n/{font} {size:.1} Tf\n{:.3} {:.3} {:.3} rg\n{:.2} {:.2} Td\n({}) Tj\nET\n",
@@ -806,13 +819,14 @@ fn winansi_byte(ch: char) -> u8 {
         '—' | '–' => b'-',
         '→' => b'>',
         '·' => b'*',
+        '…' => 0x85,
         c if (c as u32) <= 0x7F => c as u8,
         c if (c as u32) <= 0xFF => c as u8,
         _ => b'?',
     }
 }
 
-fn text_width(s: &str, size: f32, bold: bool) -> f32 {
+pub(crate) fn text_width(s: &str, size: f32, bold: bool) -> f32 {
     let factor = if bold { 0.54 } else { 0.48 };
     s.chars().count() as f32 * size * factor
 }

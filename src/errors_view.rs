@@ -1,133 +1,329 @@
-use crate::clusters::{cluster_errors, ErrorCluster};
+//! Errors page: failed requests grouped by cause, with what sets them apart from calls that work.
+
+use crate::clusters::{ErrorCluster, Factor, Trend};
+use crate::evidence::mask_tail;
 use crate::filter::LogFilters;
-use crate::model::LogEntry;
+use crate::format::clock;
+use crate::investigate_view::Analysis;
+use crate::marks::Marks;
+use crate::redact::redact_text;
 use crate::ui::{format_count, Icon};
 use dioxus::prelude::*;
-use std::sync::Arc;
+use std::collections::HashSet;
 
 #[component]
 pub fn ErrorsPage(
-    entries: Arc<Vec<LogEntry>>,
-    indices: Arc<Vec<usize>>,
+    analysis: Option<Analysis>,
+    marks: Signal<Marks>,
+    redact: bool,
+    tz: i32,
     on_filter: EventHandler<LogFilters>,
+    on_open: EventHandler<usize>,
+    on_investigate: EventHandler<()>,
     on_export: EventHandler<Vec<ErrorCluster>>,
 ) -> Element {
-    let clusters = cluster_errors(&entries, &indices);
-    let sql: Vec<_> = clusters.iter().filter(|c| c.sql).cloned().collect();
-    let other: Vec<_> = clusters.iter().filter(|c| !c.sql).cloned().collect();
-    let export_clusters = clusters.clone();
-    let event_total: usize = clusters.iter().map(|c| c.count).sum();
-    let cluster_total = clusters.len();
+    let mut only = use_signal(|| None::<Trend>);
+    let attack = use_memo(use_reactive((&analysis,), move |(analysis,)| {
+        analysis.map(|a| a.inv.attack_correlations(&marks.read())).unwrap_or_default()
+    }));
+    let Some(analysis) = analysis else {
+        return rsx! {
+            div { class: "card empty-hero", role: "status",
+                h2 { "Grouping errors…" }
+                p { "Large logs take a few seconds the first time." }
+            }
+        };
+    };
+    let attack = attack.read();
+    let clusters = &analysis.clusters;
+    let from_attack = |c: &ErrorCluster| c.requests.intersection(&attack).count();
+    let (hostile, bugs): (Vec<&ErrorCluster>, Vec<&ErrorCluster>) =
+        clusters.iter().partition(|c| from_attack(c) * 2 > c.count);
+    let requests: usize = clusters.iter().map(|c| c.count).sum();
+    let events: usize = clusters.iter().map(|c| c.events).sum();
+    let export = clusters.clone();
+    let count_of = |t: Trend| bugs.iter().filter(|c| c.trend == t).count();
+    let shown: Vec<&ErrorCluster> =
+        bugs.iter().copied().filter(|c| only().is_none_or(|t| c.trend == t)).collect();
+    let most = clusters.iter().map(|c| c.count).max().unwrap_or(1);
+    let row = |c: &ErrorCluster| {
+        rsx! {
+            ErrorGroup {
+                key: "{c.fingerprint}",
+                cluster: c.clone(),
+                attack: from_attack(c),
+                most,
+                redact,
+                tz,
+                on_filter,
+                on_open,
+                on_investigate,
+            }
+        }
+    };
 
     rsx! {
         div { class: "errors-page",
             div { class: "section-head summary-head",
                 div {
-                    h2 { class: "section-title", "Error clusters" }
+                    h2 { class: "section-title", "Error groups" }
                     p { class: "section-sub",
-                        "{format_count(event_total)} errors in {cluster_total} groups, by exception, first stack frame and endpoint. Click a row to see its events."
+                        "{format_count(requests)} failed requests in {clusters.len()} groups, most frequent first. They wrote {format_count(events)} log events, each request is counted once."
                     }
                 }
                 button {
                     class: "btn",
-                    disabled: cluster_total == 0,
-                    onclick: move |_| on_export.call(export_clusters.clone()),
+                    disabled: clusters.is_empty(),
+                    onclick: move |_| on_export.call(export.clone()),
                     Icon { name: "download" }
-                    "Export clusters"
+                    "Export groups"
                 }
             }
-            if !sql.is_empty() {
-                ClusterTable {
-                    title: "SQL failures".to_string(),
-                    clusters: sql,
-                    on_filter,
+            if clusters.is_empty() {
+                div { class: "card empty-hero",
+                    h2 { "No errors" }
+                    p { "The loaded logs have no Error or Fatal events and no exceptions." }
                 }
-            }
-            ClusterTable {
-                title: "Exception clusters".to_string(),
-                clusters: other,
-                on_filter,
+            } else {
+                div { class: "btn-group", role: "group", "aria-label": "Show groups by trend",
+                    button {
+                        class: if only().is_none() { "btn is-on" } else { "btn" },
+                        "aria-pressed": if only().is_none() { "true" } else { "false" },
+                        onclick: move |_| only.set(None),
+                        "All {bugs.len()}"
+                    }
+                    for trend in Trend::ALL {
+                        button {
+                            key: "{trend.label()}",
+                            class: if only() == Some(trend) { "btn is-on" } else { "btn" },
+                            "aria-pressed": if only() == Some(trend) { "true" } else { "false" },
+                            title: "{trend_meaning(trend)}",
+                            disabled: count_of(trend) == 0,
+                            onclick: move |_| only.set(Some(trend)),
+                            "{trend.label()} {count_of(trend)}"
+                        }
+                    }
+                }
+                div { class: "err-list",
+                    if shown.is_empty() {
+                        p { class: "muted", "No groups with this trend." }
+                    }
+                    for c in shown {
+                        {row(c)}
+                    }
+                }
+                if !hostile.is_empty() {
+                    div { class: "section-head",
+                        div {
+                            h2 { class: "section-title", "Probably caused by the attack" }
+                            p { class: "section-sub", "Most of these requests came from sources with attack signs on Investigate. They can still point at real bugs, so check the busiest ones." }
+                        }
+                        button { class: "btn", onclick: move |_| on_investigate.call(()), Icon { name: "investigate" } "Open Investigate" }
+                    }
+                    div { class: "err-list",
+                        for c in hostile {
+                            {row(c)}
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+fn trend_meaning(trend: Trend) -> &'static str {
+    match trend {
+        Trend::Spiking => "At least 3 times as many as usual in the latest hour, or the latest day when several days are loaded",
+        Trend::New => "First seen in the latest hour, or the latest day when several days are loaded",
+        Trend::Ongoing => "Still happening at about the usual rate",
+        Trend::Quiet => "Not seen in the latest hour, or the latest day when several days are loaded",
     }
 }
 
 #[component]
-fn ClusterTable(
-    title: String,
-    clusters: Vec<ErrorCluster>,
+fn ErrorGroup(
+    cluster: ErrorCluster,
+    attack: usize,
+    most: usize,
+    redact: bool,
+    tz: i32,
     on_filter: EventHandler<LogFilters>,
+    on_open: EventHandler<usize>,
+    on_investigate: EventHandler<()>,
 ) -> Element {
-    let max = clusters.iter().map(|c| c.count).max().unwrap_or(1).max(1);
+    let mut open = use_signal(|| false);
+    let text = |s: &str| if redact { redact_text(s) } else { s.to_string() };
+    let c = &cluster;
+    let peak = c.history.iter().copied().max().unwrap_or(1).max(1);
+    let width = c.count as f64 / most.max(1) as f64 * 100.0;
+    let kind = c.exception_type.rsplit('.').next().unwrap_or(&c.exception_type).to_string();
+    let requests = if c.count == 1 { "request" } else { "requests" };
+    let comparison = &c.comparison;
+    let filter = {
+        let keys: HashSet<String> = (*c.requests).clone();
+        let label = format!("{} failed {requests}: {kind}", format_count(c.count));
+        move |_| on_filter.call(LogFilters::for_events(label.clone(), keys.clone()))
+    };
+    let sample = c.sample_id;
+    let chevron: &'static str = if open() { "chevron-down" } else { "chevron-right" };
+
     rsx! {
-        div { class: "card errors-card",
-            h3 { class: "chart-title", "{title}" }
-            if clusters.is_empty() {
-                p { class: "muted", "No matching errors in the loaded logs." }
-            } else {
-                div { class: "errors-scroll",
-                table { class: "errors-table",
-                    thead {
-                        tr {
-                            th { "Count" }
-                            th { "Requests" }
-                            th { "Exception" }
-                            th { "Frame" }
-                            th { "Endpoint" }
-                            th { "First" }
-                            th { "Last" }
-                            th { "Trace" }
+        div { class: if open() { "card err-group open" } else { "card err-group" },
+            button {
+                class: "err-head",
+                "aria-expanded": if open() { "true" } else { "false" },
+                onclick: move |_| open.toggle(),
+                span { class: "err-count",
+                    strong { "{format_count(c.count)}" }
+                    span { class: "bar-track", span { class: "bar-fill err", style: "width: {width}%;" } }
+                }
+                span { class: "err-cause",
+                    span { class: "err-kind",
+                        span { class: "tag trend-{c.trend.css()}", title: "{trend_meaning(c.trend)}", "{c.trend.label()}" }
+                        strong { title: "{c.exception_type}", "{kind}" }
+                        if c.sql {
+                            span { class: "tag", "SQL" }
+                        }
+                        if attack > 0 {
+                            span { class: "tag trend-spiking", "{format_count(attack)} from the attack" }
                         }
                     }
-                    tbody {
-                        for cluster in clusters {
-                            {
-                                let fingerprint = cluster.fingerprint.clone();
-                                let pct = cluster.count as f64 / max as f64 * 100.0;
-                                let type_class = if cluster.exception_type == "(no exception)" {
-                                    "muted"
-                                } else {
-                                    "errors-type"
-                                };
-                                let first = without_millis(&cluster.first_seen);
-                                let last = without_millis(&cluster.last_seen);
-                                rsx! {
-                                    tr {
-                                        class: "errors-row",
-                                        onclick: move |_| {
-                                            let mut filters = LogFilters::default();
-                                            filters.cluster = fingerprint.clone();
-                                            filters.levels.clear();
-                                            filters.levels.insert("Error".into());
-                                            filters.levels.insert("Fatal".into());
-                                            on_filter.call(filters);
-                                        },
-                                        td { class: "errors-count",
-                                            span { "{format_count(cluster.count)}" }
-                                            div { class: "bar-track",
-                                                div { class: "bar-fill err", style: "width: {pct}%;" }
-                                            }
-                                        }
-                                        td { "{cluster.distinct_requests}" }
-                                        td { class: "{type_class}", title: "{cluster.exception_type}", "{cluster.exception_type}" }
-                                        td { class: "mono", title: "{cluster.frame}", "{cluster.frame}" }
-                                        td { title: "{cluster.endpoint}", "{cluster.endpoint}" }
-                                        td { class: "muted", title: "{cluster.first_seen}", "{first}" }
-                                        td { class: "muted", title: "{cluster.last_seen}", "{last}" }
-                                        td { class: "mono muted", title: "{cluster.sample_trace}", "{cluster.sample_trace}" }
-                                    }
-                                }
-                            }
+                    if !c.message.is_empty() {
+                        span { class: "err-message", "{text(&c.message)}" }
+                    }
+                }
+                span { class: "err-place",
+                    span { class: "mono", title: "{c.frame}", if c.frame.is_empty() { "No frame in your code" } else { "{last_parts(&c.frame)}" } }
+                    span { class: "muted", title: "{c.endpoint()}",
+                        "{c.endpoint()}"
+                        if c.endpoints.len() > 1 {
+                            " and {c.endpoints.len() - 1} more"
                         }
                     }
                 }
+                svg {
+                    class: "err-spark",
+                    view_box: "0 0 96 24",
+                    "preserveAspectRatio": "none",
+                    role: "img",
+                    "aria-label": "Failed requests over the loaded period",
+                    for (n, value) in c.history.iter().enumerate() {
+                        rect {
+                            x: "{n * 4}",
+                            y: "{24.0 - bar(*value, peak)}",
+                            width: "3",
+                            height: "{bar(*value, peak)}",
+                        }
+                    }
+                }
+                span { class: "err-when",
+                    span { "{clock(c.last_ms, tz, true)}" }
+                    span { class: "muted", "since {clock(c.first_ms, tz, true)}" }
+                }
+                Icon { name: chevron }
+            }
+            if open() {
+                div { class: "err-detail",
+                    div {
+                        h4 { "What is different" }
+                        if comparison.failed < 3 || comparison.worked < 3 {
+                            p { class: "muted",
+                                "Not enough calls to compare. {c.endpoint()} has {format_count(comparison.failed)} failed and {format_count(comparison.worked)} successful in the loaded logs."
+                            }
+                        } else {
+                            p { class: "muted",
+                                "{format_count(comparison.failed)} failed calls against {format_count(comparison.worked)} successful calls to {c.endpoint()}."
+                            }
+                            if comparison.differences.is_empty() && comparison.duration.is_none() {
+                                p { "Nothing stands out. Server, parameters and time look the same, so the cause is probably in the data or a service behind it." }
+                            }
+                            for (n, d) in comparison.differences.iter().enumerate() {
+                                div { key: "{n}", class: "diff-row",
+                                    span { class: "diff-name", "{factor_label(&d.factor, redact, tz)}" }
+                                    span { class: "diff-bar", span { class: "bar-fill err", style: "width: {d.failed * 100.0}%;" } }
+                                    span { "{percent(d.failed)} of failed" }
+                                    span { class: "diff-bar", span { class: "bar-fill ok", style: "width: {d.worked * 100.0}%;" } }
+                                    span { "{percent(d.worked)} of successful" }
+                                }
+                            }
+                            if let Some((failed, worked)) = comparison.duration {
+                                p { "Failed calls take {seconds(failed)}, successful ones {seconds(worked)} (median)." }
+                            }
+                        }
+                    }
+                    div {
+                        h4 { "Where" }
+                        p { class: "mono", if c.frame.is_empty() { "The stack trace has no frame in your own code." } else { "{c.frame}" } }
+                        ul { class: "plain-list",
+                            for (endpoint, n) in c.endpoints.iter().take(5) {
+                                li { key: "{endpoint}", span { class: "mono", "{endpoint}" } span { class: "muted", "{format_count(*n)}" } }
+                            }
+                        }
+                        if c.endpoints.len() > 5 {
+                            p { class: "muted", "and {c.endpoints.len() - 5} more endpoints" }
+                        }
+                        p { class: "muted",
+                            if c.affected == 0 {
+                                "These requests name no client, account or user."
+                            } else {
+                                "Different clients, accounts or users named in these requests: {format_count(c.affected)}."
+                            }
+                        }
+                    }
+                    div { class: "err-actions",
+                        button { class: "btn", onclick: filter, Icon { name: "events" } "Show {format_count(c.count)} {requests}" }
+                        button { class: "btn", onclick: move |_| on_open.call(sample), Icon { name: "detail" } "Open an example" }
+                        if attack > 0 {
+                            button { class: "btn", onclick: move |_| on_investigate.call(()), Icon { name: "investigate" } "Open Investigate" }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/// `2026-12-24 06:11:08.219` → `2026-12-24 06:11:08`. The tooltip keeps the full value.
-fn without_millis(timestamp: &str) -> &str {
-    timestamp.split_once('.').map_or(timestamp, |(seconds, _)| seconds)
+fn bar(value: usize, peak: usize) -> f64 {
+    if value == 0 { 1.0 } else { (value as f64 / peak as f64 * 24.0).max(3.0) }
+}
+
+/// `Shop.Data.Orders.Load` → `Orders.Load`
+fn last_parts(frame: &str) -> &str {
+    frame.rmatch_indices('.').nth(1).map_or(frame, |(i, _)| &frame[i + 1..])
+}
+
+fn percent(share: f64) -> String {
+    format!("{:.0}%", share * 100.0)
+}
+
+fn seconds(ms: i64) -> String {
+    if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
+}
+
+fn factor_label(factor: &Factor, redact: bool, tz: i32) -> String {
+    match factor {
+        Factor::Server(name) => format!("Server is {name}"),
+        Factor::Missing(name) => format!("{name} is missing"),
+        Factor::Empty(name) => format!("{name} is empty"),
+        Factor::Value(name, value) if redact => format!("{name} is {}", mask_tail(value)),
+        Factor::Value(name, value) => format!("{name} is {value}"),
+        Factor::Injected => "The request contains attack text".into(),
+        Factor::Hour(start) => {
+            let hour = |ms: i64| clock(ms, tz, false)[..5].to_string();
+            format!("Sent between {} and {}", hour(*start), hour(start + 3_600_000))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_are_short_and_masked() {
+        assert_eq!(last_parts("Shop.Data.Orders.Load"), "Orders.Load");
+        assert_eq!(last_parts("Load"), "Load");
+        assert_eq!(factor_label(&Factor::Value("crmno".into(), "123456789".into()), true, 0), "crmno is ***789");
+        assert_eq!(factor_label(&Factor::Hour(6 * 3_600_000), true, 120), "Sent between 08:00 and 09:00");
+    }
 }

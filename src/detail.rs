@@ -24,7 +24,7 @@ pub fn EventDetailPage(
     filtered_indices: Arc<Vec<usize>>,
     search: String,
     redact: bool,
-    on_back: EventHandler<()>,
+    on_close: EventHandler<()>,
     on_open: EventHandler<usize>,
     on_filter: EventHandler<crate::filter::LogFilters>,
     on_export_trace: EventHandler<usize>,
@@ -42,7 +42,7 @@ pub fn EventDetailPage(
         return rsx! {
             div { class: "card empty-hero",
                 h2 { "Event not found" }
-                button { class: "btn btn-primary", onclick: move |_| on_back.call(()), "Back to Events" }
+                button { class: "btn btn-primary", onclick: move |_| on_close.call(()), "Close" }
             }
         };
     };
@@ -132,7 +132,6 @@ pub fn EventDetailPage(
     rsx! {
         div { class: "detail-page",
             div { class: "detail-page-toolbar",
-                button { class: "btn", onclick: move |_| on_back.call(()), Icon { name: "chevron-left" } "Events" }
                 div { class: "btn-group", role: "group", "aria-label": "Move between events",
                     button {
                         class: "btn",

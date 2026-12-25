@@ -9,6 +9,7 @@ pub fn Icon(name: &'static str) -> Element {
         "summary" => "M4 4h6v8H4zM14 4h6v4h-6zM14 12h6v8h-6zM4 16h6v4H4z",
         "events" => "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
         "errors" => "M12 4 2.5 20h19zM12 10v4M12 17h.01",
+        "investigate" => "M12 3l7.5 3v5.5c0 4.6-3.1 7.8-7.5 9.5-4.4-1.7-7.5-4.9-7.5-9.5V6zM12 8.5v4M12 15.5h.01",
         "analytics" => "M4 4v16h16M8 15l4-5 3 3 5-7",
         "watch" => "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
         "setup" => "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.5v5M8 14.5v5",
@@ -25,6 +26,7 @@ pub fn Icon(name: &'static str) -> Element {
         "chevron-down" => "M6 9l6 6 6-6",
         "chevron-left" => "M15 6l-6 6 6 6",
         "chevron-right" => "M9 6l6 6-6 6",
+        "close" => "M18 6 6 18M6 6l12 12",
         _ => "",
     };
     rsx! {
@@ -86,6 +88,130 @@ pub fn Menu(
 pub fn MenuStay(children: Element) -> Element {
     rsx! {
         div { class: "menu-stay", onclick: move |e| e.stop_propagation(), {children} }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DialogCtx {
+    on_close: EventHandler<()>,
+}
+
+/// Rust/UI dialog root. The panel is shown while `open` is true.
+#[component]
+pub fn Dialog(open: bool, on_close: EventHandler<()>, children: Element) -> Element {
+    provide_context(DialogCtx { on_close });
+    if !open {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "dialog-root", "data-name": "__Dialog", {children} }
+    }
+}
+
+/// Centered dialog panel with backdrop, close button, and Escape handling.
+#[component]
+pub fn DialogContent(
+    #[props(into, optional)] class: Option<String>,
+    #[props(default = true)] show_close_button: bool,
+    #[props(default = true)] close_on_backdrop_click: bool,
+    children: Element,
+) -> Element {
+    let ctx = use_context::<DialogCtx>();
+    let extra = class.unwrap_or_default();
+    let panel_class = if extra.is_empty() {
+        "dialog-content".to_string()
+    } else {
+        format!("dialog-content {extra}")
+    };
+    rsx! {
+        div {
+            class: "dialog-backdrop",
+            "data-name": "DialogBackdrop",
+            onclick: move |_| {
+                if close_on_backdrop_click {
+                    ctx.on_close.call(());
+                }
+            },
+        }
+        div {
+            class: "{panel_class}",
+            "data-name": "DialogContent",
+            role: "dialog",
+            "aria-modal": "true",
+            tabindex: "-1",
+            onclick: move |e| e.stop_propagation(),
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    e.prevent_default();
+                    ctx.on_close.call(());
+                }
+            },
+            if show_close_button {
+                button {
+                    r#type: "button",
+                    class: "dialog-close",
+                    aria_label: "Close dialog",
+                    onclick: move |_| ctx.on_close.call(()),
+                    Icon { name: "close" }
+                }
+            }
+            {children}
+        }
+    }
+}
+
+#[component]
+pub fn DialogClose(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+    let ctx = use_context::<DialogCtx>();
+    let extra = class.unwrap_or_default();
+    rsx! {
+        button {
+            r#type: "button",
+            class: if extra.is_empty() { "btn".to_string() } else { format!("btn {extra}") },
+            aria_label: "Close dialog",
+            onclick: move |_| ctx.on_close.call(()),
+            {children}
+        }
+    }
+}
+
+#[component]
+pub fn DialogHeader(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+    let extra = class.unwrap_or_default();
+    rsx! {
+        div { class: if extra.is_empty() { "dialog-header".to_string() } else { format!("dialog-header {extra}") }, {children} }
+    }
+}
+
+#[component]
+pub fn DialogTitle(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+    let extra = class.unwrap_or_default();
+    rsx! {
+        h3 { class: if extra.is_empty() { "dialog-title".to_string() } else { format!("dialog-title {extra}") }, {children} }
+    }
+}
+
+#[component]
+pub fn DialogDescription(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+    let extra = class.unwrap_or_default();
+    rsx! {
+        p { class: if extra.is_empty() { "dialog-description".to_string() } else { format!("dialog-description {extra}") }, {children} }
+    }
+}
+
+#[component]
+pub fn DialogBody(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+    let extra = class.unwrap_or_default();
+    rsx! {
+        div { class: if extra.is_empty() { "dialog-body".to_string() } else { format!("dialog-body {extra}") }, {children} }
+    }
+}
+
+#[component]
+pub fn DialogFooter(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+    let extra = class.unwrap_or_default();
+    rsx! {
+        footer { class: if extra.is_empty() { "dialog-footer".to_string() } else { format!("dialog-footer {extra}") }, {children} }
     }
 }
 

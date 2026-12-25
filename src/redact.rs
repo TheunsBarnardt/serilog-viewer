@@ -14,11 +14,20 @@ const KEYS: &[&str] = &[
     "idnumber",
     "id_number",
     "identity",
+    "identitynumber",
+    "passportnumber",
+    "temppass",
+    "temppassword",
+    "newpassword",
+    "oldpassword",
+    "confirmpassword",
+    "otp",
 ];
 
 pub fn redact_text(input: &str) -> String {
     let mut out = redact_query(input);
     out = redact_bearer(&out);
+    out = redact_jwt(&out);
     redact_sa_id(&out)
 }
 
@@ -42,8 +51,9 @@ fn redact_query(input: &str) -> String {
                 continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -69,16 +79,45 @@ fn is_delim(b: u8) -> bool {
 
 fn redact_bearer(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    let Some(idx) = lower.find("bearer ") else {
-        return input.to_string();
-    };
-    let start = idx + 7;
-    let mut end = start;
     let bytes = input.as_bytes();
-    while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'"' {
-        end += 1;
+    let mut out = String::with_capacity(input.len());
+    let mut from = 0usize;
+    while let Some(idx) = lower[from..].find("bearer ") {
+        let start = from + idx + 7;
+        let mut end = start;
+        while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'"' {
+            end += 1;
+        }
+        out.push_str(&input[from..start]);
+        out.push_str("[redacted]");
+        from = end;
     }
-    format!("{}[redacted]{}", &input[..start], &input[end..])
+    out.push_str(&input[from..]);
+    out
+}
+
+/// JWTs anywhere in the text, including ones with no `token=` in front.
+fn redact_jwt(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let part = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    let mut out = String::with_capacity(input.len());
+    let mut from = 0usize;
+    while let Some(idx) = input[from..].find("eyJ") {
+        let start = from + idx;
+        let mut end = start;
+        while end < bytes.len() && part(bytes[end]) {
+            end += 1;
+        }
+        out.push_str(&input[from..start]);
+        if input[start..end].contains('.') {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&input[start..end]);
+        }
+        from = end;
+    }
+    out.push_str(&input[from..]);
+    out
 }
 
 fn redact_sa_id(input: &str) -> String {
@@ -114,5 +153,18 @@ mod tests {
         assert!(text.contains("token=[redacted]"));
         assert!(text.contains("password=[redacted]"));
         assert!(!text.contains("abc.def"));
+    }
+
+    #[test]
+    fn redacts_temporary_passwords_id_numbers_and_loose_tokens() {
+        let text = redact_text("/A?tempPass=Hello1&identityNumber=A123&page=2");
+        assert_eq!(text, "/A?tempPass=[redacted]&identityNumber=[redacted]&page=2");
+        let text = redact_text("Bearer one Bearer two eyJhbGci.eyJzdWIi.sig end");
+        assert_eq!(text, "Bearer [redacted] Bearer [redacted] [redacted] end");
+    }
+
+    #[test]
+    fn keeps_accented_text_intact() {
+        assert_eq!(redact_text("Café → token=x"), "Café → token=[redacted]");
     }
 }

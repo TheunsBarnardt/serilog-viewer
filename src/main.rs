@@ -1,17 +1,24 @@
 mod analytics;
+mod attack_map;
 mod charts;
+mod cloudflare;
 mod clusters;
 mod data_grid;
 mod data_table;
 mod detail;
 mod errors_view;
+mod evidence;
 mod export_pdf;
 mod export_xlsx;
 mod filter;
 mod format;
 mod grid_view;
+mod incident_report;
+mod investigate;
+mod investigate_view;
 mod json_view;
 mod load;
+mod marks;
 mod blackbox_crypto;
 mod mongo;
 mod query;
@@ -35,10 +42,13 @@ use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, ErrorReport
 use crate::filter::{filter_indices, LogFilters};
 use serde_json::Value as JsonValue;
 use crate::grid_view::SerilogDataGridPanel;
-use crate::load::{expand_loaded_files, load_paths_incremental, IncrementalPrev, LoadResult};
+use crate::investigate_view::{use_investigate_state, Analysis, InvestigatePage};
+use crate::load::{
+    expand_loaded_files, load_paths_incremental, loaded_sources_unchanged, IncrementalPrev, LoadResult,
+};
 use crate::mongo::{
     append_missing_trace_events, fetch_trace, is_mongo_entry, is_mongo_path, load_blackbox,
-    merge_entries, tail_blackbox,
+    merge_entries, mongo_document_id, tail_blackbox,
 };
 use crate::model::LogEntry;
 use crate::prefs::{
@@ -48,7 +58,10 @@ use crate::setup::SetupPage;
 use crate::sources::{preview_source, resolve_log_setup};
 use crate::watch::compute_watch_matches;
 use crate::stats::{compute, Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
-use crate::ui::{format_count, Icon, Menu, MenuStay};
+use crate::ui::{
+    format_count, Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle,
+    Icon, Menu, MenuStay,
+};
 use crate::watch::WatchPage;
 use dioxus::prelude::*;
 use std::path::PathBuf;
@@ -59,20 +72,46 @@ use std::sync::Arc;
 enum AppView {
     Overview,
     Events,
-    EventDetail,
     Analytics,
     Watch,
     Errors,
+    Investigate,
     Setup,
 }
 
+impl AppView {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Summary",
+            Self::Events => "Events",
+            Self::Analytics => "Analytics",
+            Self::Watch => "Watch",
+            Self::Errors => "Errors",
+            Self::Investigate => "Investigate",
+            Self::Setup => "Setup",
+        }
+    }
+}
+
 const DEFAULT_DIR: &str = r"C:\Logs\wealth-online";
+const TAIL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 // Bundled into the binary so styles/scripts load under `cargo run` / CodeLLDB.
 // (`asset!` only resolves after `dx` rewrites hashes into the exe.)
 const MAIN_CSS: &str = include_str!("../assets/main.css");
 const APEXCHARTS_JS: &str = include_str!("../assets/js/apexcharts.min.js");
 const CHART_INIT_JS: &str = include_str!("../assets/js/chart_init.js");
+const ATTACK_MAP_JS: &str = include_str!("../assets/js/attack_map.js");
+
+#[component]
+fn BundledAssets() -> Element {
+    rsx! {
+        document::Style { { MAIN_CSS } }
+        document::Script { { APEXCHARTS_JS } }
+        document::Script { { CHART_INIT_JS } }
+        document::Script { { ATTACK_MAP_JS } }
+    }
+}
 
 fn main() {
     dioxus::LaunchBuilder::desktop()
@@ -113,6 +152,8 @@ fn App() -> Element {
     let mut startup_done = use_signal(|| false);
     let mut prefs_tick = use_signal(|| 0u32);
     let mut tail_paused = use_signal(|| false);
+    let mut tail_loop_started = use_signal(|| false);
+    let mut tail_busy = use_signal(|| false);
     let mut follow_tail = use_signal(|| true);
     let mut new_errors = use_signal(|| 0usize);
     let mut last_error_count = use_signal(|| 0usize);
@@ -125,6 +166,11 @@ fn App() -> Element {
     let mut tz_offset = use_signal(|| load_ui_prefs().tz_offset_minutes);
     let mut fetched_trace = use_signal(|| None::<String>);
     let mut last_updated = use_signal(|| None::<chrono::DateTime<chrono::Utc>>);
+    let mut event_open = use_signal(|| false);
+    let mut events_kept = use_signal(|| false);
+    let investigate = use_investigate_state();
+    let mut analysis = use_signal(|| None::<Analysis>);
+    let mut analysing = use_signal(|| false);
 
     use_effect(move || {
         if startup_done() {
@@ -151,15 +197,20 @@ fn App() -> Element {
     });
 
     use_effect(move || {
+        if tail_loop_started() {
+            return;
+        }
+        tail_loop_started.set(true);
         spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                if tail_paused() || !load_ui_prefs().tail_enabled || loading() {
+                tokio::time::sleep(TAIL_INTERVAL).await;
+                if tail_paused() || !load_ui_prefs().tail_enabled || loading() || tail_busy() {
                     continue;
                 }
                 if data().is_none() {
                     continue;
                 }
+                tail_busy.set(true);
                 run_live_refresh(
                     false,
                     loaded_from_setup(),
@@ -176,12 +227,13 @@ fn App() -> Element {
                     &mut last_updated,
                 )
                 .await;
+                tail_busy.set(false);
             }
         });
     });
 
     use_effect(move || {
-        if view() != AppView::EventDetail {
+        if !event_open() {
             return;
         }
         let Some(app) = data() else { return };
@@ -238,6 +290,24 @@ fn App() -> Element {
         }
     });
 
+    use_effect(move || {
+        if selected_id().is_none() && event_open() {
+            event_open.set(false);
+        }
+    });
+
+    use_effect(move || {
+        if data().is_none() {
+            if events_kept() {
+                events_kept.set(false);
+            }
+            return;
+        }
+        if view() == AppView::Events && !events_kept() {
+            events_kept.set(true);
+        }
+    });
+
     // Indices only — never clone LogEntry for the filtered set.
     // Events filters stay on Events / Event analysis. Other screens use every loaded event.
     let mut filtered_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
@@ -264,7 +334,7 @@ fn App() -> Element {
                   if (e.key !== 'Escape') return;
                 }
                 if (e.ctrlKey || e.metaKey || e.altKey) return;
-                if (e.key === 'Enter' && tag === 'BUTTON') return;
+                if (e.key === 'Enter' && (tag === 'BUTTON' || e.target.closest?.('[role="button"]'))) return;
                 if (e.key === 'Escape' && document.querySelector('.menu-panel')) return;
                 try { dioxus.send({ key: e.key }); } catch (_) {}
               });
@@ -277,6 +347,7 @@ fn App() -> Element {
                 let Some(key) = detail.get("key").and_then(|v| v.as_str()) else { continue };
                 match key {
                     "/" => {
+                        event_open.set(false);
                         view.set(AppView::Events);
                         spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -297,18 +368,18 @@ fn App() -> Element {
                         selected_id.set(Some(ids[next]));
                     }
                     "Enter" => {
-                        if selected_id().is_some_and(|id| filtered_indices().contains(&id)) {
-                            view.set(AppView::EventDetail);
+                        if view() == AppView::Events && selected_id().is_some_and(|id| filtered_indices().contains(&id)) {
+                            event_open.set(true);
                         }
                     }
                     "Escape" => {
-                        if view() == AppView::EventDetail {
-                            view.set(AppView::Events);
+                        if event_open() {
+                            event_open.set(false);
                         }
                     }
                     "t" => {
                         if selected_id().is_some() {
-                            view.set(AppView::EventDetail);
+                            event_open.set(true);
                         }
                     }
                     "b" => {
@@ -379,6 +450,47 @@ fn App() -> Element {
             compute_overview_stats(entries, indices, stats_key, aggregates).await;
         });
     });
+
+    // Investigate and Errors share one analysis, made when either is first opened.
+    use_effect(move || {
+        if !matches!(view(), AppView::Investigate | AppView::Errors) || analysing() {
+            return;
+        }
+        let edge = (investigate.edge)();
+        let Some(entries) = data.read().as_ref().map(|app| app.entries.clone()) else {
+            analysis.set(None);
+            return;
+        };
+        if analysis.peek().as_ref().is_some_and(|a| a.is_for(&entries, &edge)) {
+            return;
+        }
+        analysing.set(true);
+        spawn(async move {
+            let done = tokio::task::spawn_blocking(move || Analysis::run(entries, edge)).await;
+            match done {
+                Ok(result) => analysis.set(Some(result)),
+                Err(e) => status.set(format!("Analysis failed: {e}")),
+            }
+            // Runs the effect again, in case new events arrived in the meantime.
+            analysing.set(false);
+        });
+    });
+    // Open an event found by the analysis. New events may have shifted the list since then.
+    let mut open_found = move |_from: AppView, id: usize| {
+        let found = analysis.peek().as_ref().and_then(|a| {
+            let app = data.peek();
+            let now = &app.as_ref()?.entries;
+            if Arc::ptr_eq(now, &a.entries) {
+                return Some(id);
+            }
+            let key = a.entries.get(id)?.bookmark_key();
+            now.iter().position(|e| e.bookmark_key() == key)
+        });
+        if let Some(id) = found {
+            selected_id.set(Some(id));
+            event_open.set(true);
+        }
+    };
 
     // Warm Analytics from every loaded event. Events filters do not apply here.
     let analytics = use_resource(move || {
@@ -464,6 +576,7 @@ fn App() -> Element {
                     _ => continue,
                 };
                 filters.set(next);
+                event_open.set(false);
                 view.set(AppView::Events);
             }
         });
@@ -477,13 +590,12 @@ fn App() -> Element {
     // The skipped-lines panel covers every page, so navigation also closes it.
     let mut go = move |next: AppView| {
         show_skipped.set(false);
+        event_open.set(false);
         view.set(next);
     };
 
     rsx! {
-        document::Style { { MAIN_CSS } }
-        document::Script { { APEXCHARTS_JS } }
-        document::Script { { CHART_INIT_JS } }
+        BundledAssets {}
 
         div { class: "app",
             aside { class: "sidebar",
@@ -495,25 +607,29 @@ fn App() -> Element {
                     }
                 }
                 nav { class: "nav-list", "aria-label": "Workspace",
-                    NavItem { icon: "summary", label: "Summary", active: view() == AppView::Overview, on_click: move |_| go(AppView::Overview) }
-                    NavItem { icon: "events", label: "Events", active: view() == AppView::Events, on_click: move |_| go(AppView::Events) }
+                    NavItem { icon: "summary", label: "Summary", active: view() == AppView::Overview && !event_open(), on_click: move |_| go(AppView::Overview) }
+                    NavItem { icon: "events", label: "Events", active: view() == AppView::Events && !event_open(), on_click: move |_| go(AppView::Events) }
                     NavItem {
                         icon: "detail",
                         label: "Event analysis",
-                        active: view() == AppView::EventDetail,
+                        active: event_open(),
                         disabled: selected_id().is_none(),
-                        on_click: move |_| go(AppView::EventDetail),
+                        on_click: move |_| {
+                            show_skipped.set(false);
+                            event_open.set(true);
+                        },
                     }
                     NavItem {
                         icon: "errors",
                         label: "Errors",
-                        active: view() == AppView::Errors,
+                        active: view() == AppView::Errors && !event_open(),
                         badge: new_errors(),
                         on_click: move |_| go(AppView::Errors),
                     }
-                    NavItem { icon: "analytics", label: "Analytics", active: view() == AppView::Analytics, on_click: move |_| go(AppView::Analytics) }
-                    NavItem { icon: "watch", label: "Watch", active: view() == AppView::Watch, on_click: move |_| go(AppView::Watch) }
-                    NavItem { icon: "setup", label: "Setup", active: view() == AppView::Setup, on_click: move |_| go(AppView::Setup) }
+                    NavItem { icon: "investigate", label: "Investigate", active: view() == AppView::Investigate && !event_open(), on_click: move |_| go(AppView::Investigate) }
+                    NavItem { icon: "analytics", label: "Analytics", active: view() == AppView::Analytics && !event_open(), on_click: move |_| go(AppView::Analytics) }
+                    NavItem { icon: "watch", label: "Watch", active: view() == AppView::Watch && !event_open(), on_click: move |_| go(AppView::Watch) }
+                    NavItem { icon: "setup", label: "Setup", active: view() == AppView::Setup && !event_open(), on_click: move |_| go(AppView::Setup) }
                 }
                 div { class: "sidebar-keys",
                     span { kbd { "/" } "Search" }
@@ -536,15 +652,7 @@ fn App() -> Element {
                     status: status(),
                     last_updated: last_updated_label,
                     file_count,
-                    page_title: match view() {
-                        AppView::EventDetail => "Event analysis".to_string(),
-                        AppView::Events => "Events".to_string(),
-                        AppView::Analytics => "Analytics".to_string(),
-                        AppView::Watch => "Watch".to_string(),
-                        AppView::Errors => "Errors".to_string(),
-                        AppView::Setup => "Setup".to_string(),
-                        AppView::Overview => "Summary".to_string(),
-                    },
+                    page_title: view().title().to_string(),
                     has_presets: {
                         let _ = prefs_tick();
                         load_log_setup().has_enabled_sources()
@@ -614,10 +722,11 @@ fn App() -> Element {
                     },
                     on_refresh: move |_| {
                         spawn(async move {
-                            if loading() {
+                            if loading() || tail_busy() {
                                 return;
                             }
                             loading.set(true);
+                            tail_busy.set(true);
                             run_live_refresh(
                                 true,
                                 loaded_from_setup(),
@@ -634,6 +743,7 @@ fn App() -> Element {
                                 &mut last_updated,
                             )
                             .await;
+                            tail_busy.set(false);
                             loading.set(false);
                         });
                     },
@@ -672,7 +782,7 @@ fn App() -> Element {
                     div { class: "btn-group", role: "group", "aria-label": "Live tail",
                         button {
                             class: if tail_paused() { "btn live-btn" } else { "btn live-btn live" },
-                            title: if tail_paused() { "Live updates are paused. Click to resume" } else { "Checking for new events every 1.5s. Click to pause" },
+                            title: if tail_paused() { "Live updates are paused. Click to resume" } else { "Checking for new events every 30s. Click to pause" },
                             "aria-pressed": if tail_paused() { "false" } else { "true" },
                             onclick: move |_| tail_paused.set(!tail_paused()),
                             span { class: "live-dot" }
@@ -806,24 +916,126 @@ fn App() -> Element {
                             on_changed: move |_| prefs_tick.set(prefs_tick() + 1),
                         }
                     } else if let Some(app) = data() {
+                        { rsx! {
+                        if events_kept() || view() == AppView::Events {
+                        div {
+                            class: "events-keep",
+                            hidden: view() != AppView::Events,
+                            SerilogDataGridPanel {
+                                entries: app.entries.clone(),
+                                columns: app.grid_columns.clone(),
+                                indices: filtered_indices(),
+                                loaded_count: app.entries.len(),
+                                selected_id: selected_id(),
+                                filters: filters(),
+                                redact: redact(),
+                                saved_views: load_ui_prefs().saved_views,
+                                follow_tick: follow_tick(),
+                                on_filters: move |f| {
+                                    filters.set(f);
+                                },
+                                on_select: move |id| {
+                                    selected_id.set(Some(id));
+                                    event_open.set(true);
+                                },
+                                on_open_trace: move |id| {
+                                    selected_id.set(Some(id));
+                                    event_open.set(true);
+                                },
+                                on_save_view: move |name: String| {
+                                    let mut prefs = load_ui_prefs();
+                                    let current = filters();
+                                    prefs.saved_views.retain(|v| v.name != name);
+                                    prefs.saved_views.push(SavedView {
+                                        name,
+                                        filters: SavedFilters {
+                                            search: current.search,
+                                            source_context: current.source_context,
+                                            date_from: current.date_from,
+                                            date_to: current.date_to,
+                                            property_key: current.property_key,
+                                            property_value: current.property_value,
+                                            query: current.query,
+                                            status_family: current.status_family,
+                                            tod_from: current.tod_from,
+                                            tod_to: current.tod_to,
+                                            levels: current.levels.into_iter().collect(),
+                                        },
+                                    });
+                                    save_ui_prefs(&prefs);
+                                    prefs_tick.set(prefs_tick() + 1);
+                                },
+                                on_toggle_bookmark: move |id: usize| {
+                                    if let Some(app) = data() {
+                                        if let Some(entry) = app.entries.get(id) {
+                                            let key = entry.bookmark_key();
+                                            let mut prefs = load_ui_prefs();
+                                            if let Some(pos) = prefs.bookmarks.iter().position(|k| k == &key) {
+                                                prefs.bookmarks.remove(pos);
+                                            } else {
+                                                prefs.bookmarks.push(key);
+                                            }
+                                            save_ui_prefs(&prefs);
+                                            prefs_tick.set(prefs_tick() + 1);
+                                        }
+                                    }
+                                },
+                                on_status: move |msg: String| {
+                                    status.set(msg);
+                                },
+                            }
+                        }
+                        }
+                        if view() != AppView::Events {
                         match view() {
-                            AppView::Setup => rsx! {},
+                            AppView::Setup | AppView::Events => rsx! {},
                             AppView::Watch => rsx! {
                                 WatchPage { entries: app.entries.clone() }
                             },
                             AppView::Errors => rsx! {
                                 ErrorsPage {
-                                    entries: app.entries.clone(),
-                                    indices: all_indices(),
+                                    analysis: analysis(),
+                                    marks: investigate.marks,
+                                    redact: redact(),
+                                    tz: tz_offset(),
+                                    on_open: move |id| open_found(AppView::Errors, id),
+                                    on_investigate: move |_| {
+                                        event_open.set(false);
+                                        view.set(AppView::Investigate);
+                                    },
                                     on_filter: move |f: LogFilters| {
                                         filters.set(f);
+                                        event_open.set(false);
                                         view.set(AppView::Events);
                                     },
                                     on_export: move |clusters: Vec<crate::clusters::ErrorCluster>| {
                                         spawn(async move {
-                                            export_clusters_csv(clusters).await;
+                                            if let Some(message) = export_clusters_csv(clusters, tz_offset()).await {
+                                                status.set(message);
+                                            }
                                         });
                                     },
+                                }
+                            },
+                            AppView::Investigate => rsx! {
+                                InvestigatePage {
+                                    analysis: analysis(),
+                                    busy: analysing(),
+                                    state: investigate,
+                                    files: app
+                                        .files
+                                        .iter()
+                                        .filter_map(|f| f.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                                        .collect::<Vec<_>>(),
+                                    redact: redact(),
+                                    tz: tz_offset(),
+                                    on_open: move |id| open_found(AppView::Investigate, id),
+                                    on_filter: move |f: LogFilters| {
+                                        filters.set(f);
+                                        event_open.set(false);
+                                        view.set(AppView::Events);
+                                    },
+                                    on_status: move |msg: String| status.set(msg),
                                 }
                             },
                             AppView::Analytics => rsx! {
@@ -831,123 +1043,15 @@ fn App() -> Element {
                                     analytics,
                                     on_filter: move |f: LogFilters| {
                                         filters.set(f);
+                                        event_open.set(false);
                                         view.set(AppView::Events);
-                                    },
-                                }
-                            },
-                            AppView::EventDetail => {
-                                if let Some(id) = selected_id() {
-                                    rsx! {
-                                        EventDetailPage {
-                                            entries: app.entries.clone(),
-                                            corr_index: app.corr_index.clone(),
-                                            event_id: id,
-                                            filtered_indices: filtered_indices(),
-                                            search: filters().search,
-                                            redact: redact(),
-                                            on_back: move |_| view.set(AppView::Events),
-                                            on_open: move |id| {
-                                                selected_id.set(Some(id));
-                                                view.set(AppView::EventDetail);
-                                            },
-                                            on_filter: move |f: LogFilters| {
-                                                filters.set(f);
-                                                view.set(AppView::Events);
-                                            },
-                                            on_export_trace: {
-                                                let entries = app.entries.clone();
-                                                let corr_index = app.corr_index.clone();
-                                                move |id| {
-                                                    let entries = entries.clone();
-                                                    let corr_index = corr_index.clone();
-                                                    spawn(async move {
-                                                        export_trace_csv(entries, corr_index, id).await;
-                                                    });
-                                                }
-                                            },
-                                        }
-                                    }
-                                } else {
-                                    rsx! {
-                                        div { class: "card empty-hero",
-                                            h2 { "No event selected" }
-                                            button {
-                                                class: "btn btn-primary",
-                                                onclick: move |_| view.set(AppView::Events),
-                                                "Back to events"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            AppView::Events => rsx! {
-                                SerilogDataGridPanel {
-                                    entries: app.entries.clone(),
-                                    columns: app.grid_columns.clone(),
-                                    indices: filtered_indices(),
-                                    loaded_count: app.entries.len(),
-                                    selected_id: selected_id(),
-                                    filters: filters(),
-                                    redact: redact(),
-                                    saved_views: load_ui_prefs().saved_views,
-                                    follow_tick: follow_tick(),
-                                    on_filters: move |f| {
-                                        filters.set(f);
-                                    },
-                                    on_select: move |id| {
-                                        selected_id.set(Some(id));
-                                        view.set(AppView::EventDetail);
-                                    },
-                                    on_open_trace: move |id| {
-                                        selected_id.set(Some(id));
-                                        view.set(AppView::EventDetail);
-                                    },
-                                    on_save_view: move |name: String| {
-                                        let mut prefs = load_ui_prefs();
-                                        let current = filters();
-                                        prefs.saved_views.retain(|v| v.name != name);
-                                        prefs.saved_views.push(SavedView {
-                                            name,
-                                            filters: SavedFilters {
-                                                search: current.search,
-                                                source_context: current.source_context,
-                                                date_from: current.date_from,
-                                                date_to: current.date_to,
-                                                property_key: current.property_key,
-                                                property_value: current.property_value,
-                                                query: current.query,
-                                                status_family: current.status_family,
-                                                tod_from: current.tod_from,
-                                                tod_to: current.tod_to,
-                                                levels: current.levels.into_iter().collect(),
-                                            },
-                                        });
-                                        save_ui_prefs(&prefs);
-                                        prefs_tick.set(prefs_tick() + 1);
-                                    },
-                                    on_toggle_bookmark: move |id: usize| {
-                                        if let Some(app) = data() {
-                                            if let Some(entry) = app.entries.get(id) {
-                                                let key = entry.bookmark_key();
-                                                let mut prefs = load_ui_prefs();
-                                                if let Some(pos) = prefs.bookmarks.iter().position(|k| k == &key) {
-                                                    prefs.bookmarks.remove(pos);
-                                                } else {
-                                                    prefs.bookmarks.push(key);
-                                                }
-                                                save_ui_prefs(&prefs);
-                                                prefs_tick.set(prefs_tick() + 1);
-                                            }
-                                        }
-                                    },
-                                    on_status: move |msg: String| {
-                                        status.set(msg);
                                     },
                                 }
                             },
                             AppView::Overview => {
                                 let on_filter = move |f: LogFilters| {
                                     filters.set(f);
+                                    event_open.set(false);
                                     view.set(AppView::Events);
                                 };
                                 let export_entries = app.entries.clone();
@@ -1031,7 +1135,7 @@ fn App() -> Element {
                                         aggregates: overview_agg.clone(),
                                         on_open: move |id| {
                                             selected_id.set(Some(id));
-                                            view.set(AppView::EventDetail);
+                                            event_open.set(true);
                                         },
                                         on_filter,
                                     }
@@ -1047,6 +1151,8 @@ fn App() -> Element {
                                 }
                             }
                         }
+                        }
+                        } }
                     } else {
                         div { class: "card empty-hero",
                             h2 { "No logs loaded yet" }
@@ -1082,8 +1188,59 @@ fn App() -> Element {
                             } else {
                                 button {
                                     class: "btn btn-primary",
-                                    onclick: move |_| view.set(AppView::Setup),
+                                    onclick: move |_| {
+                                        event_open.set(false);
+                                        view.set(AppView::Setup);
+                                    },
                                     "Open Setup"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if event_open() {
+                if let (Some(app), Some(id)) = (data(), selected_id()) {
+                    Dialog {
+                        open: true,
+                        on_close: move |_| event_open.set(false),
+                        DialogContent {
+                            class: "dialog-event".to_string(),
+                            DialogBody {
+                                DialogHeader {
+                                    DialogTitle { "Event analysis" }
+                                    DialogDescription {
+                                        "Selected event, related calls, and the request waterfall."
+                                    }
+                                }
+                                EventDetailPage {
+                                    entries: app.entries.clone(),
+                                    corr_index: app.corr_index.clone(),
+                                    event_id: id,
+                                    filtered_indices: filtered_indices(),
+                                    search: filters().search,
+                                    redact: redact(),
+                                    on_close: move |_| event_open.set(false),
+                                    on_open: move |id| {
+                                        selected_id.set(Some(id));
+                                        event_open.set(true);
+                                    },
+                                    on_filter: move |f: LogFilters| {
+                                        filters.set(f);
+                                        event_open.set(false);
+                                        view.set(AppView::Events);
+                                    },
+                                    on_export_trace: {
+                                        let entries = app.entries.clone();
+                                        let corr_index = app.corr_index.clone();
+                                        move |id| {
+                                            let entries = entries.clone();
+                                            let corr_index = corr_index.clone();
+                                            spawn(async move {
+                                                export_trace_csv(entries, corr_index, id).await;
+                                            });
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -1145,10 +1302,10 @@ async fn apply_load(
         });
     let msg = if result.errors.is_empty() {
         format!(
-            "Loaded {} event(s) from {} file(s) ({} skipped line(s)).",
+            "Loaded {} event(s) from {} file(s) ({}).",
             result.entries.len(),
             result.files.len(),
-            result.skipped_lines
+            skipped_note(result.skipped_lines, result.duplicates)
         )
     } else {
         format!(
@@ -1180,6 +1337,14 @@ async fn apply_load(
     loading.set(false);
 }
 
+fn skipped_note(lines: usize, duplicates: usize) -> String {
+    let mut note = format!("{lines} skipped line(s)");
+    if duplicates > 0 {
+        note.push_str(&format!(", {duplicates} copied event(s) counted once"));
+    }
+    note
+}
+
 struct TailOutcome {
     grew: bool,
 }
@@ -1200,9 +1365,6 @@ async fn run_live_refresh(
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     let Some(app) = data() else { return };
-    if last_watch_matches() == 0 {
-        last_watch_matches.set(watch_match_total(&app.entries));
-    }
     let paths = resolve_tail_paths(&app, loaded_from_setup, folder_tail);
     if paths.is_empty() && !app.include_mongo {
         if announce {
@@ -1280,81 +1442,110 @@ async fn apply_tail_refresh(
     let Some(app) = data() else {
         return TailOutcome { grew: false };
     };
-    let previous = IncrementalPrev {
-        entries: app.entries.clone(),
-        stamps: app.stamps.clone(),
-    };
     let roots = app.roots.clone();
     let before = app.entries.len();
-    let before_errors = app
-        .entries
-        .iter()
-        .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
-        .count();
-    let before_watch = last_watch_matches();
     let include_mongo = app.include_mongo;
-    let mongo_entries: Vec<LogEntry> = app
-        .entries
-        .iter()
-        .filter(|e| is_mongo_entry(e))
-        .cloned()
-        .collect();
-    let mongo_files: Vec<PathBuf> = app
-        .files
-        .iter()
-        .filter(|p| is_mongo_path(p))
-        .cloned()
-        .collect();
-    let file_entries: Vec<LogEntry> = app
-        .entries
-        .iter()
-        .filter(|e| !is_mongo_entry(e))
-        .cloned()
-        .collect();
-    let disk_files: Vec<PathBuf> = app
-        .files
-        .iter()
-        .filter(|p| !is_mongo_path(p))
-        .cloned()
-        .collect();
     let stamps = app.stamps.clone();
-    let skipped_lines = app.skipped_lines;
-    let skipped_samples = app.skipped_samples.clone();
+    let existing = app.entries.clone();
     let paths: Vec<PathBuf> = paths
         .into_iter()
         .filter(|path| !is_mongo_path(path))
         .collect();
-    let mut result = if paths.is_empty() {
-        LoadResult {
-            entries: file_entries,
-            files: disk_files,
-            skipped_lines,
-            skipped_samples,
-            errors: Vec::new(),
-            stamps,
-        }
+    let files_changed = if paths.is_empty() {
+        false
     } else {
-        tokio::task::spawn_blocking(move || load_paths_incremental(&paths, Some(&previous)))
-            .await
-            .unwrap_or_default()
+        let paths_for_check = paths.clone();
+        let stamps_for_check = stamps.clone();
+        tokio::task::spawn_blocking(move || {
+            !loaded_sources_unchanged(&paths_for_check, &stamps_for_check)
+        })
+        .await
+        .unwrap_or(true)
     };
+
     let mut mongo_ok = true;
-    let mut mongo_added = 0usize;
+    let mut mongo_new = Vec::new();
+    let mut mongo_sources = Vec::new();
     if include_mongo {
         let setup = load_log_setup();
         let tz = load_ui_prefs().tz_offset_minutes;
-        let existing_for_tail = mongo_entries.clone();
-        let mongo = tokio::task::spawn_blocking(move || tail_blackbox(&setup, tz, &existing_for_tail))
+        let mongo = tokio::task::spawn_blocking(move || {
+            let mut mongo = tail_blackbox(&setup, tz, &existing);
+            let known_ids: std::collections::HashSet<String> = existing
+                .iter()
+                .filter(|e| is_mongo_entry(e))
+                .filter_map(mongo_document_id)
+                .collect();
+            mongo.entries.retain(|entry| {
+                mongo_document_id(entry)
+                    .map(|id| !known_ids.contains(&id))
+                    .unwrap_or(true)
+            });
+            mongo
+        })
             .await
             .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
                 errors: vec![format!("MongoDB tail task failed: {e}")],
                 ..Default::default()
             });
         mongo_ok = mongo.errors.is_empty() || !mongo.entries.is_empty();
-        let mut merged_mongo = mongo_entries;
-        if !mongo.entries.is_empty() {
-            mongo_added = append_missing_trace_events(&mut merged_mongo, mongo.entries);
-            for path in mongo.sources {
+        mongo_new = mongo.entries;
+        mongo_sources = mongo.sources;
+    }
+
+    if !files_changed && mongo_new.is_empty() {
+        return TailOutcome { grew: false };
+    }
+
+    let Some(app) = data() else {
+        return TailOutcome { grew: false };
+    };
+    let previous = IncrementalPrev {
+        entries: app.entries.clone(),
+        stamps: app.stamps.clone(),
+    };
+    let mongo_files: Vec<PathBuf> = app
+        .files
+        .iter()
+        .filter(|p| is_mongo_path(p))
+        .cloned()
+        .collect();
+    let mut result = if !files_changed {
+        LoadResult {
+            entries: app
+                .entries
+                .iter()
+                .filter(|e| !is_mongo_entry(e))
+                .cloned()
+                .collect(),
+            files: app
+                .files
+                .iter()
+                .filter(|p| !is_mongo_path(p))
+                .cloned()
+                .collect(),
+            skipped_lines: app.skipped_lines,
+            skipped_samples: app.skipped_samples.clone(),
+            errors: Vec::new(),
+            duplicates: app.stamps.iter().map(|s| s.duplicates).sum(),
+            stamps: app.stamps.clone(),
+        }
+    } else {
+        tokio::task::spawn_blocking(move || load_paths_incremental(&paths, Some(&previous)))
+            .await
+            .unwrap_or_default()
+    };
+    let mut mongo_added = 0usize;
+    if include_mongo {
+        let mut merged_mongo: Vec<LogEntry> = app
+            .entries
+            .iter()
+            .filter(|e| is_mongo_entry(e))
+            .cloned()
+            .collect();
+        if !mongo_new.is_empty() {
+            mongo_added = append_missing_trace_events(&mut merged_mongo, mongo_new);
+            for path in mongo_sources {
                 if !result.files.iter().any(|p| p == &path) {
                     result.files.push(path);
                 }
@@ -1367,16 +1558,28 @@ async fn apply_tail_refresh(
             }
         }
     }
-    if mongo_ok {
-        last_updated.set(Some(chrono::Utc::now()));
-    }
     let mut next_files = result.files.clone();
     let mut prev_files = app.files.clone();
     next_files.sort();
     prev_files.sort();
-    if result.entries.len() == before && next_files == prev_files {
+    let stamps_changed = result.stamps != app.stamps;
+    if result.entries.len() == before && next_files == prev_files && mongo_added == 0 && !stamps_changed
+    {
         return TailOutcome { grew: false };
     }
+    if mongo_ok {
+        last_updated.set(Some(chrono::Utc::now()));
+    }
+    let before_errors = app
+        .entries
+        .iter()
+        .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
+        .count();
+    let before_watch = if last_watch_matches() == 0 {
+        watch_match_total(&app.entries)
+    } else {
+        last_watch_matches()
+    };
     let after_errors = result
         .entries
         .iter()
@@ -1410,10 +1613,10 @@ async fn apply_tail_refresh(
         ));
     } else if grew && after_errors <= before_errors && after_watch <= before_watch {
         status.set(format!(
-            "Loaded {} event(s) from {} source(s) ({} skipped line(s)).",
+            "Loaded {} event(s) from {} source(s) ({}).",
             result.entries.len(),
             result.files.len(),
-            result.skipped_lines
+            skipped_note(result.skipped_lines, result.duplicates)
         ));
     }
     data.set(Some(AppData {
@@ -1446,27 +1649,32 @@ fn maybe_redact(value: &str) -> String {
     }
 }
 
-async fn export_clusters_csv(clusters: Vec<crate::clusters::ErrorCluster>) {
+async fn export_clusters_csv(clusters: Vec<crate::clusters::ErrorCluster>, tz: i32) -> Option<String> {
     let dialog = rfd::AsyncFileDialog::new()
         .add_filter("CSV", &["csv"])
-        .set_file_name("error-clusters.csv");
-    let Some(handle) = dialog.save_file().await else { return };
-    let mut out = String::from("count,requests,exception,frame,endpoint,first,last,trace,sql\n");
+        .set_file_name("error-groups.csv");
+    let handle = dialog.save_file().await?;
+    let mut out = String::from("requests,events,trend,exception,message,frame,endpoints,affected,first,last,sql\n");
     for c in clusters {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             c.count,
-            c.distinct_requests,
+            c.events,
+            c.trend.label(),
             csv(&maybe_redact(&c.exception_type)),
-            csv(&maybe_redact(&c.frame)),
-            csv(&maybe_redact(&c.endpoint)),
-            csv(&c.first_seen),
-            csv(&c.last_seen),
-            csv(&c.sample_trace),
+            csv(&maybe_redact(&c.message)),
+            csv(&c.frame),
+            csv(&c.endpoints.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join("; ")),
+            c.affected,
+            csv(&crate::format::clock(c.first_ms, tz, true)),
+            csv(&crate::format::clock(c.last_ms, tz, true)),
             c.sql
         ));
     }
-    let _ = std::fs::write(handle.path(), out);
+    Some(match std::fs::write(handle.path(), out) {
+        Ok(()) => format!("Saved {}", handle.path().display()),
+        Err(e) => format!("Could not save the export: {e}"),
+    })
 }
 
 async fn export_trace_csv(
@@ -1685,10 +1893,10 @@ async fn apply_setup_load(
     let file_count = result.files.len();
     let msg = if result.errors.is_empty() {
         format!(
-            "Loaded {} event(s) from {} source(s) ({} skipped line(s)).",
+            "Loaded {} event(s) from {} source(s) ({}).",
             result.entries.len(),
             file_count,
-            result.skipped_lines
+            skipped_note(result.skipped_lines, result.duplicates)
         )
     } else {
         format!(

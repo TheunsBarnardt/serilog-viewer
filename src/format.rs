@@ -71,6 +71,13 @@ fn value_to_display(val: &Value) -> String {
     }
 }
 
+/// Epoch milliseconds as `17 Dec 05:21:33`, or only the time when `date` is false.
+pub fn clock(ms: i64, tz_minutes: i32, date: bool) -> String {
+    let Some(utc) = chrono::DateTime::from_timestamp_millis(ms) else { return "-".into() };
+    let local = utc + chrono::Duration::minutes(i64::from(tz_minutes));
+    local.format(if date { "%-d %b %H:%M:%S" } else { "%H:%M:%S" }).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

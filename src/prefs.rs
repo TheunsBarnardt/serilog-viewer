@@ -334,11 +334,16 @@ fn default_page_size() -> Option<usize> {
     Some(50)
 }
 
-fn prefs_path() -> Option<PathBuf> {
+/// Folder for everything the viewer saves on this PC.
+pub fn data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))?;
-    Some(base.join("serilog-viewer").join("ui-prefs.json"))
+    Some(base.join("serilog-viewer"))
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("ui-prefs.json"))
 }
 
 pub fn load_ui_prefs() -> UiPrefs {

@@ -292,7 +292,7 @@ pub fn SetupPage(
                     "{preview.summary}"
                 }
                 p { class: "muted",
-                    "Timezone and secret redaction are under Options in the toolbar. Tail follows loaded files every 1.5s. A newer Blackbox document id refreshes the loaded data."
+                    "Timezone and secret redaction are under Options in the toolbar. Tail checks loaded files every 30s and only reads new events. A newer Blackbox document id refreshes the loaded data."
                 }
             }
 

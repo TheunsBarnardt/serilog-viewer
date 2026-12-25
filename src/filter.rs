@@ -2,6 +2,7 @@ use crate::model::{LogEntry, LogLevel};
 use crate::query::Query;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Offset, Timelike, TimeZone};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EventColumnFilters {
@@ -25,6 +26,20 @@ impl EventColumnFilters {
             && self.edge.trim().is_empty()
             && self.origin.trim().is_empty()
             && self.query.trim().is_empty()
+    }
+}
+
+/// An exact list of requests or events, used to open the evidence behind a result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventSet {
+    pub label: String,
+    /// Correlation IDs, or bookmark keys for events that have none.
+    pub keys: Arc<HashSet<String>>,
+}
+
+impl EventSet {
+    pub fn key_of(entry: &LogEntry) -> String {
+        entry.correlation_id().map(str::to_string).unwrap_or_else(|| entry.bookmark_key())
     }
 }
 
@@ -55,8 +70,8 @@ pub struct LogFilters {
     pub correlation_id: String,
     /// Seq-like query text.
     pub query: String,
-    /// Cluster fingerprint drill-down.
-    pub cluster: String,
+    /// Show only these requests.
+    pub events: Option<EventSet>,
     /// Show bookmarked events only.
     pub bookmarked_only: bool,
     /// Bookmark keys (`source:raw_line`) used when `bookmarked_only` is set.
@@ -92,7 +107,7 @@ impl Default for LogFilters {
             tod_to: String::new(),
             correlation_id: String::new(),
             query: String::new(),
-            cluster: String::new(),
+            events: None,
             bookmarked_only: false,
             bookmarks: HashSet::new(),
             tz_offset_minutes: 120,
@@ -122,11 +137,18 @@ impl LogFilters {
             && self.tod_to.trim().is_empty()
             && self.correlation_id.trim().is_empty()
             && self.query.trim().is_empty()
-            && self.cluster.trim().is_empty()
+            && self.events.is_none()
             && !self.bookmarked_only
             && self.collection.trim().is_empty()
             && self.tenant_id.trim().is_empty()
             && self.user_id.trim().is_empty()
+    }
+
+    pub fn for_events(label: impl Into<String>, keys: HashSet<String>) -> Self {
+        Self {
+            events: Some(EventSet { label: label.into(), keys: Arc::new(keys) }),
+            ..Self::default()
+        }
     }
 
     /// Drill-down from Summary: only the given level(s).
@@ -276,8 +298,8 @@ impl LogFilters {
         if !self.query.trim().is_empty() {
             parts.push(format!("Query: {}", self.query.trim()));
         }
-        if !self.cluster.trim().is_empty() {
-            parts.push(format!("Cluster: {}", self.cluster.trim()));
+        if let Some(events) = &self.events {
+            parts.push(events.label.clone());
         }
         if self.bookmarked_only {
             parts.push("Bookmarks".to_string());
@@ -336,7 +358,7 @@ struct PreparedFilters<'a> {
     correlation_id: Option<String>,
     query: Option<Query>,
     query_invalid: bool,
-    cluster: Option<String>,
+    events: Option<&'a HashSet<String>>,
     bookmarked_only: bool,
     bookmarks: &'a HashSet<String>,
     tz_offset_minutes: i32,
@@ -421,14 +443,7 @@ impl<'a> PreparedFilters<'a> {
                 let q = filters.query.trim();
                 !q.is_empty() && Query::parse(q).is_err()
             },
-            cluster: {
-                let s = filters.cluster.trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            },
+            events: filters.events.as_ref().map(|e| e.keys.as_ref()),
             bookmarked_only: filters.bookmarked_only,
             bookmarks: &filters.bookmarks,
             tz_offset_minutes: filters.tz_offset_minutes,
@@ -601,10 +616,8 @@ impl<'a> PreparedFilters<'a> {
             }
         }
 
-        if let Some(cluster) = self.cluster.as_deref() {
-            if crate::clusters::cluster_fingerprint(entry) != cluster {
-                return false;
-            }
+        if self.events.is_some_and(|keys| !keys.contains(&EventSet::key_of(entry))) {
+            return false;
         }
 
         if self.bookmarked_only && !self.bookmarks.contains(&entry.bookmark_key()) {

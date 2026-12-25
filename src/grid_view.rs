@@ -2,8 +2,7 @@
 //! Layout inspired by [Rust/UI Data Grid](https://rust-ui.com/docs/components/data-grid).
 
 use crate::data_grid::{
-    DataGridToolbar, Grid, GridBody, GridCell, GridCellContent, GridHeaderCell, GridRow,
-    GridWrapper, SortDirection,
+    DataGridToolbar, Grid, GridBody, GridHeaderCell, GridRow, GridWrapper, SortDirection,
 };
 use crate::export_xlsx::{default_events_xlsx_name, write_events_xlsx};
 use crate::filter::{LogFilters, TextPattern};
@@ -362,6 +361,42 @@ fn cell_style(col: &SerilogColumn, visible: &[SerilogColumn], widths: &HashMap<S
     }
 }
 
+fn column_styles(visible: &[SerilogColumn], widths: &HashMap<String, i32>) -> Vec<String> {
+    visible
+        .iter()
+        .enumerate()
+        .map(|(i, col)| format!("{}grid-column:{};", cell_style(col, visible, widths), i + 1))
+        .collect()
+}
+
+/// Columns that should be in the DOM: every pinned column, plus unpinned
+/// columns that overlap the horizontal viewport.
+fn rendered_column_indices(
+    visible: &[SerilogColumn],
+    widths: &HashMap<String, i32>,
+    scroll_left: f64,
+    viewport: f64,
+) -> Vec<usize> {
+    let view_start = (scroll_left - 280.0).max(0.0);
+    let view_end = scroll_left + viewport.max(960.0) + 280.0;
+    let mut x = 0.0;
+    let mut out = Vec::with_capacity(visible.len());
+    for (i, col) in visible.iter().enumerate() {
+        let width = resolved_width(col, widths) as f64;
+        let start = x;
+        let end = x + width;
+        x = end;
+        if col.pinned() || (end >= view_start && start <= view_end) {
+            out.push(i);
+        }
+    }
+    if out.is_empty() {
+        (0..visible.len()).collect()
+    } else {
+        out
+    }
+}
+
 #[component]
 pub fn SerilogDataGridPanel(
     entries: Arc<Vec<LogEntry>>,
@@ -460,41 +495,33 @@ pub fn SerilogDataGridPanel(
 
     let visible_columns = columns_in_order(&all_columns(), &column_order());
 
-    let mut display_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
-    let mut display_key = use_signal(String::new);
-    let display_now = {
-        let filters_now = row_filters();
-        let sort_now = sort_col();
-        let dir_now = sort_dir();
-        let key = format!(
-            "{:p}:{}:{}:{:?}:{:?}:{}",
-            Arc::as_ptr(&indices),
-            indices.len(),
-            visible_columns.len(),
-            sort_now,
-            dir_now,
-            filters_now
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&")
-        );
-        if display_key.peek().as_str() != key {
-            let filtered = apply_row_filters(&entries, &indices, &visible_columns, &filters_now);
-            let next = match (sort_now, dir_now) {
+    let display_indices = {
+        let entries = entries.clone();
+        let indices = indices.clone();
+        use_memo(move || {
+            let filters_now = row_filters();
+            let sort_now = sort_col();
+            let dir_now = sort_dir();
+            let cols = columns_in_order(&all_columns(), &column_order());
+            let no_row_filters = filters_now.values().all(|v| v.trim().is_empty());
+            let unsorted = sort_now.is_none() || dir_now == SortDirection::None;
+            if no_row_filters && unsorted {
+                return indices.clone();
+            }
+            let filtered = if no_row_filters {
+                (*indices).clone()
+            } else {
+                apply_row_filters(&entries, &indices, &cols, &filters_now)
+            };
+            match (sort_now, dir_now) {
                 (Some(ref c), dir) if dir != SortDirection::None => {
                     Arc::new(sort_indices(&entries, &filtered, c, dir))
                 }
                 _ => Arc::new(filtered),
-            };
-            display_indices.set(next.clone());
-            display_key.set(key);
-            next
-        } else {
-            display_indices()
-        }
+            }
+        })
     };
-    let display_indices = display_now;
+    let display_indices = display_indices();
 
     let matching = display_indices.len();
     let size_opt = page_size();
@@ -515,6 +542,7 @@ pub fn SerilogDataGridPanel(
 
     const ROW_PX: f64 = 34.4;
     let mut scroll_top = use_signal(|| 0.0f64);
+    let mut scroll_left = use_signal(|| 0.0f64);
     use_effect(move || {
         if follow_tick == 0 {
             return;
@@ -548,13 +576,15 @@ pub fn SerilogDataGridPanel(
     };
     let pad_top = virt_start as f64 * ROW_PX;
     let pad_bottom = page_indices.len().saturating_sub(virt_end) as f64 * ROW_PX;
+    let cell_styles = column_styles(&visible_columns, &widths);
+    let rendered_cols = rendered_column_indices(&visible_columns, &widths, scroll_left(), 1600.0);
     let page_cells: Vec<Vec<String>> = visible_rows
         .iter()
         .map(|&idx| {
-            visible_columns
+            rendered_cols
                 .iter()
-                .map(|col| {
-                    let value = col.cell_value(&entries[idx]);
+                .map(|&col_i| {
+                    let value = visible_columns[col_i].cell_value(&entries[idx]);
                     if redact {
                         redact_text(&value)
                     } else {
@@ -911,7 +941,14 @@ pub fn SerilogDataGridPanel(
             div {
                 class: "{wrapper_class}",
                 onscroll: move |e| {
-                    scroll_top.set(e.scroll_top());
+                    let next_top = e.scroll_top();
+                    let next_left = e.scroll_left();
+                    if page_size.peek().is_none() && (scroll_top() - next_top).abs() >= 1.0 {
+                        scroll_top.set(next_top);
+                    }
+                    if (scroll_left() - next_left).abs() >= 8.0 {
+                        scroll_left.set(next_left);
+                    }
                 },
                 onmousemove: move |e| {
                     let Some((id, start_x, start_w, _)) = resize_drag() else {
@@ -947,9 +984,9 @@ pub fn SerilogDataGridPanel(
                         rowcount,
                         colcount,
                         GridRow { class: "dg-header-row".to_string(),
-                            for col in visible_columns.iter() {
+                            for &col_i in rendered_cols.iter() {
                                 {
-                                    let col = col.clone();
+                                    let col = visible_columns[col_i].clone();
                                     let col_id = col.id();
                                     let drag_from = col_id.clone();
                                     let drop_on = col_id.clone();
@@ -961,7 +998,7 @@ pub fn SerilogDataGridPanel(
                                     let indicator = dir.indicator();
                                     let aria = dir.aria_sort();
                                     let width = resolved_width(&col, &widths);
-                                    let style = cell_style(&col, &visible_columns, &widths);
+                                    let style = cell_styles[col_i].clone();
                                     let resize_id = col_id.clone();
                                     let reset_id = col_id.clone();
                                     let header_class = if dragging {
@@ -1064,12 +1101,12 @@ pub fn SerilogDataGridPanel(
                         }
 
                         GridRow { class: "dg-filter-row".to_string(),
-                            for col in visible_columns.iter() {
+                            for &col_i in rendered_cols.iter() {
                                 {
-                                    let col = col.clone();
+                                    let col = visible_columns[col_i].clone();
                                     let id = col.id();
                                     let pinned = col.pinned();
-                                    let style = cell_style(&col, &visible_columns, &widths);
+                                    let style = cell_styles[col_i].clone();
                                     let value = row_filters_input()
                                         .get(&id)
                                         .cloned()
@@ -1123,19 +1160,22 @@ pub fn SerilogDataGridPanel(
                                         } else {
                                             String::new()
                                         };
-                                        let cols = visible_columns.clone();
                                         let cells = page_cells[row_i].clone();
+                                        let cols = rendered_cols.clone();
+                                        let styles = cell_styles.clone();
+                                        let search = filters.search.clone();
                                         rsx! {
                                             GridRow {
                                                 class: format!("lvl-{}", entry.level.css_class()),
                                                 data_state,
                                                 onclick: move |_| on_select.call(id),
-                                                for (col_i, col) in cols.into_iter().enumerate() {
+                                                for (slot, &col_i) in cols.iter().enumerate() {
                                                     {
+                                                        let col = &visible_columns[col_i];
                                                         let pinned = col.pinned();
-                                                        let value = cells[col_i].clone();
+                                                        let value = cells[slot].clone();
                                                         let title = value.clone();
-                                                        let style = cell_style(&col, &visible_columns, &widths);
+                                                        let style = styles[col_i].clone();
                                                         let level_badge = matches!(col, SerilogColumn::Level);
                                                         let method_badge = col.is_http_method() && !value.is_empty();
                                                         let status_badge = col.is_http_status() && !value.is_empty();
@@ -1160,31 +1200,40 @@ pub fn SerilogDataGridPanel(
                                                         } else {
                                                             String::new()
                                                         };
-                                                        let search = filters.search.clone();
                                                         let col_id = col.id();
                                                         let menu_value = value.clone();
+                                                        let needle = search.clone();
                                                         let trace_click = matches!(col, SerilogColumn::TraceId)
-                                                            || matches!(&col, SerilogColumn::Property(name) if name == "RequestId" || name == "TraceId");
+                                                            || matches!(col, SerilogColumn::Property(name) if name == "RequestId" || name == "TraceId");
+                                                        let cell_class = if pinned {
+                                                            "dg-cell dg-pinned"
+                                                        } else {
+                                                            "dg-cell"
+                                                        };
                                                         rsx! {
-                                                            GridCell {
-                                                                pinned,
-                                                                style,
-                                                                title,
-                                                                oncontextmenu: move |evt: MouseEvent| {
-                                                                    evt.prevent_default();
-                                                                    cell_menu.set(Some((id, col_id.clone(), menu_value.clone())));
-                                                                },
+                                                            div {
+                                                                class: "{cell_class}",
+                                                                style: "{style}",
+                                                                title: "{title}",
+                                                                role: "gridcell",
+                                                                "data-name": "GridCell",
                                                                 onclick: move |evt: MouseEvent| {
                                                                     if trace_click {
                                                                         evt.stop_propagation();
                                                                         on_open_trace.call(id);
                                                                     }
                                                                 },
+                                                                oncontextmenu: move |evt: MouseEvent| {
+                                                                    evt.prevent_default();
+                                                                    cell_menu.set(Some((id, col_id.clone(), menu_value.clone())));
+                                                                },
                                                                 if level_badge || method_badge || status_badge {
                                                                     span { class: "{badge_class}", "{badge_text}" }
+                                                                } else if needle.is_empty() {
+                                                                    span { class: "dg-cell-content", "{value}" }
                                                                 } else {
-                                                                    GridCellContent {
-                                                                        HighlightText { text: value.clone(), needle: search }
+                                                                    span { class: "dg-cell-content",
+                                                                        HighlightText { text: value.clone(), needle }
                                                                     }
                                                                 }
                                                             }
@@ -1444,10 +1493,10 @@ fn FilterChips(
                     move |_| { next.user_id.clear(); on_filters.call(next.clone()); }
                 }}
             }
-            if !filters.cluster.trim().is_empty() {
-                Chip { label: format!("Cluster: {}", filters.cluster), on_remove: {
+            if let Some(events) = &filters.events {
+                Chip { label: events.label.clone(), on_remove: {
                     let mut next = filters.clone();
-                    move |_| { next.cluster.clear(); on_filters.call(next.clone()); }
+                    move |_| { next.events = None; on_filters.call(next.clone()); }
                 }}
             }
             if filters.bookmarked_only {
