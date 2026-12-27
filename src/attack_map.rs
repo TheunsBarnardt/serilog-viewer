@@ -120,6 +120,22 @@ pub fn build(
     open: &BTreeSet<String>,
     redact: bool,
 ) -> AttackMap {
+    build_inner(inv, incident, filter, open, redact, false)
+}
+
+/// Every source and endpoint, with nothing folded. Used by the incident PDF.
+pub fn build_full(inv: &Investigation, incident: &Incident, redact: bool) -> AttackMap {
+    build_inner(inv, incident, &MapFilter::default(), &BTreeSet::new(), redact, true)
+}
+
+fn build_inner(
+    inv: &Investigation,
+    incident: &Incident,
+    filter: &MapFilter,
+    open: &BTreeSet<String>,
+    redact: bool,
+    full: bool,
+) -> AttackMap {
     let calls = &inv.calls;
     let mut source_of: HashMap<usize, usize> = HashMap::new();
     for (n, source) in incident.sources.iter().enumerate() {
@@ -161,7 +177,7 @@ pub fn build(
             }
         })
         .collect();
-    map.add_column(calls, "Source", None, sources, open);
+    map.add_column(calls, "Source", None, sources, open, full);
     for (stage, routes) in by_stage {
         let groups = routes
             .into_iter()
@@ -177,7 +193,7 @@ pub fn build(
                 }
             })
             .collect();
-        map.add_column(calls, stage.label(), Some(stage), groups, open);
+        map.add_column(calls, stage.label(), Some(stage), groups, open, full);
     }
 
     map.links = link_boxes(calls, &map.boxes, redact);
@@ -207,10 +223,17 @@ impl AttackMap {
         stage: Option<Stage>,
         mut groups: Vec<Group>,
         open: &BTreeSet<String>,
+        full: bool,
     ) {
         let column = self.headers.len();
         self.headers.push(header.to_string());
-        let limit = if open.contains(header) { PER_OPEN_COLUMN } else { PER_COLUMN };
+        let limit = if full {
+            usize::MAX
+        } else if open.contains(header) {
+            PER_OPEN_COLUMN
+        } else {
+            PER_COLUMN
+        };
         groups.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.id.cmp(&b.id)));
         // Folding a single box would save no room.
         let rest = if groups.len() > limit { groups.split_off(limit - 1) } else { Vec::new() };
@@ -662,6 +685,10 @@ mod tests {
         let open = build(&inv, &incident, &MapFilter::default(), &BTreeSet::from(["Way in".to_string()]), true);
         assert_eq!(open.boxes.iter().filter(|b| b.column == 1).count(), 30);
         assert_eq!((total(&folded), total(&open)), (30, 30));
+        let full = build_full(&inv, &incident, true);
+        assert_eq!(full.boxes.iter().filter(|b| b.column == 1).count(), 30);
+        assert_eq!(full.boxes.iter().map(|b| b.folded).sum::<usize>(), 0);
+        assert_eq!(total(&full), 30);
     }
 
     #[test]

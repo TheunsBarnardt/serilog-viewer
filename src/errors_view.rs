@@ -5,15 +5,24 @@ use crate::evidence::mask_tail;
 use crate::filter::LogFilters;
 use crate::format::clock;
 use crate::investigate_view::Analysis;
+use crate::known_errors::{Known, Status, Statuses};
 use crate::marks::Marks;
 use crate::redact::redact_text;
 use crate::ui::{format_count, Icon};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 
+/// Which groups the page shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Only {
+    Trend(Trend),
+    Known(Known),
+}
+
 #[component]
 pub fn ErrorsPage(
     analysis: Option<Analysis>,
+    known: Signal<Statuses>,
     marks: Signal<Marks>,
     redact: bool,
     tz: i32,
@@ -21,8 +30,10 @@ pub fn ErrorsPage(
     on_open: EventHandler<usize>,
     on_investigate: EventHandler<()>,
     on_export: EventHandler<Vec<ErrorCluster>>,
+    /// Fingerprint, and whether it is fixed.
+    on_fixed: EventHandler<(String, bool)>,
 ) -> Element {
-    let mut only = use_signal(|| None::<Trend>);
+    let mut only = use_signal(|| None::<Only>);
     let attack = use_memo(use_reactive((&analysis,), move |(analysis,)| {
         analysis.map(|a| a.inv.attack_correlations(&marks.read())).unwrap_or_default()
     }));
@@ -42,9 +53,20 @@ pub fn ErrorsPage(
     let requests: usize = clusters.iter().map(|c| c.count).sum();
     let events: usize = clusters.iter().map(|c| c.events).sum();
     let export = clusters.clone();
-    let count_of = |t: Trend| bugs.iter().filter(|c| c.trend == t).count();
+    let known = known.read();
+    let status_of = |c: &ErrorCluster| known.get(&c.fingerprint).copied().unwrap_or_default();
+    let is = |c: &ErrorCluster, only: Only| match only {
+        Only::Trend(t) => c.trend == t,
+        Only::Known(k) => status_of(c).known == Some(k),
+    };
+    let choices: Vec<(Only, &str, &str, usize)> = Trend::ALL
+        .into_iter()
+        .map(|t| (Only::Trend(t), t.label(), trend_meaning(t)))
+        .chain([Known::NeverSeen, Known::Returned].map(|k| (Only::Known(k), k.label(), k.meaning())))
+        .map(|(o, label, meaning)| (o, label, meaning, bugs.iter().filter(|c| is(c, o)).count()))
+        .collect();
     let shown: Vec<&ErrorCluster> =
-        bugs.iter().copied().filter(|c| only().is_none_or(|t| c.trend == t)).collect();
+        bugs.iter().copied().filter(|c| only().is_none_or(|o| is(c, o))).collect();
     let most = clusters.iter().map(|c| c.count).max().unwrap_or(1);
     let row = |c: &ErrorCluster| {
         rsx! {
@@ -52,12 +74,14 @@ pub fn ErrorsPage(
                 key: "{c.fingerprint}",
                 cluster: c.clone(),
                 attack: from_attack(c),
+                status: status_of(c),
                 most,
                 redact,
                 tz,
                 on_filter,
                 on_open,
                 on_investigate,
+                on_fixed,
             }
         }
     };
@@ -79,34 +103,37 @@ pub fn ErrorsPage(
                     "Export groups"
                 }
             }
+            if let Some(e) = &analysis.history_error {
+                p { class: "muted", role: "status", "{e}. New and returning errors are not marked." }
+            }
             if clusters.is_empty() {
                 div { class: "card empty-hero",
                     h2 { "No errors" }
                     p { "The loaded logs have no Error or Fatal events and no exceptions." }
                 }
             } else {
-                div { class: "btn-group", role: "group", "aria-label": "Show groups by trend",
+                div { class: "btn-group", role: "group", "aria-label": "Show groups",
                     button {
                         class: if only().is_none() { "btn is-on" } else { "btn" },
                         "aria-pressed": if only().is_none() { "true" } else { "false" },
                         onclick: move |_| only.set(None),
                         "All {bugs.len()}"
                     }
-                    for trend in Trend::ALL {
+                    for (choice, label, meaning, count) in choices {
                         button {
-                            key: "{trend.label()}",
-                            class: if only() == Some(trend) { "btn is-on" } else { "btn" },
-                            "aria-pressed": if only() == Some(trend) { "true" } else { "false" },
-                            title: "{trend_meaning(trend)}",
-                            disabled: count_of(trend) == 0,
-                            onclick: move |_| only.set(Some(trend)),
-                            "{trend.label()} {count_of(trend)}"
+                            key: "{label}",
+                            class: if only() == Some(choice) { "btn is-on" } else { "btn" },
+                            "aria-pressed": if only() == Some(choice) { "true" } else { "false" },
+                            title: "{meaning}",
+                            disabled: count == 0 && only() != Some(choice),
+                            onclick: move |_| only.set(Some(choice)),
+                            "{label} {count}"
                         }
                     }
                 }
                 div { class: "err-list",
                     if shown.is_empty() {
-                        p { class: "muted", "No groups with this trend." }
+                        p { class: "muted", "No groups like this." }
                     }
                     for c in shown {
                         {row(c)}
@@ -144,12 +171,14 @@ fn trend_meaning(trend: Trend) -> &'static str {
 fn ErrorGroup(
     cluster: ErrorCluster,
     attack: usize,
+    status: Status,
     most: usize,
     redact: bool,
     tz: i32,
     on_filter: EventHandler<LogFilters>,
     on_open: EventHandler<usize>,
     on_investigate: EventHandler<()>,
+    on_fixed: EventHandler<(String, bool)>,
 ) -> Element {
     let mut open = use_signal(|| false);
     let text = |s: &str| if redact { redact_text(s) } else { s.to_string() };
@@ -165,6 +194,11 @@ fn ErrorGroup(
         move |_| on_filter.call(LogFilters::for_events(label.clone(), keys.clone()))
     };
     let sample = c.sample_id;
+    let fixed = status.fixed_ms.is_some();
+    let mark_fixed = {
+        let fingerprint = c.fingerprint.clone();
+        move |_| on_fixed.call((fingerprint.clone(), status.known == Some(Known::Returned) || !fixed))
+    };
     let chevron: &'static str = if open() { "chevron-down" } else { "chevron-right" };
 
     rsx! {
@@ -180,6 +214,12 @@ fn ErrorGroup(
                 span { class: "err-cause",
                     span { class: "err-kind",
                         span { class: "tag trend-{c.trend.css()}", title: "{trend_meaning(c.trend)}", "{c.trend.label()}" }
+                        if let Some(known) = status.known {
+                            span { class: "tag known-{known.css()}", title: "{known.meaning()}", "{known.label()}" }
+                        }
+                        if let Some(ms) = status.fixed_ms {
+                            span { class: "tag", title: "You marked this as fixed", "Fixed {clock(ms, tz, true)}" }
+                        }
                         strong { title: "{c.exception_type}", "{kind}" }
                         if c.sql {
                             span { class: "tag", "SQL" }
@@ -273,6 +313,12 @@ fn ErrorGroup(
                     div { class: "err-actions",
                         button { class: "btn", onclick: filter, Icon { name: "events" } "Show {format_count(c.count)} {requests}" }
                         button { class: "btn", onclick: move |_| on_open.call(sample), Icon { name: "detail" } "Open an example" }
+                        button {
+                            class: "btn",
+                            title: "The group is marked as returned when it happens again",
+                            onclick: mark_fixed,
+                            if !fixed { "Mark as fixed" } else if status.known == Some(Known::Returned) { "Mark as fixed again" } else { "Not fixed" }
+                        }
                         if attack > 0 {
                             button { class: "btn", onclick: move |_| on_investigate.call(()), Icon { name: "investigate" } "Open Investigate" }
                         }

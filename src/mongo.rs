@@ -1137,6 +1137,58 @@ mod tests {
         Arc::new(mongo_source_path("BlackboxLogs", collection))
     }
 
+    /// Prints field names and event types with counts. No other value is printed.
+    #[test]
+    #[ignore = "needs a local Blackbox"]
+    fn real_blackbox_shape() {
+        let source = crate::prefs::load_log_setup().mongo;
+        let db = connect(&source).expect("connect").database(&source.database);
+        for collection in ["security_events", "api_requests"] {
+            let coll = db.collection::<Document>(collection);
+            let total = coll.estimated_document_count().run().unwrap_or(0);
+            let cursor = coll.find(doc! {}).sort(doc! { "_id": -1 }).limit(5_000).run().expect("find");
+            let mut fields: BTreeMap<String, usize> = BTreeMap::new();
+            let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+            let mut read = 0;
+            for item in cursor.flatten() {
+                read += 1;
+                let mut value = document_to_value(&item);
+                let _ = decrypt_document(&mut value, &source.decrypt_key);
+                let Some(obj) = value.as_object() else { continue };
+                for (key, value) in obj {
+                    *fields.entry(key.clone()).or_default() += 1;
+                    if let Value::Object(inner) = value {
+                        for key2 in inner.keys() {
+                            *fields.entry(format!("{key}.{key2}")).or_default() += 1;
+                        }
+                    }
+                }
+                let text = |key: &str| match obj.get(key) {
+                    Some(Value::String(s)) if s.contains('@') => "(hidden)".to_string(),
+                    Some(Value::String(s)) => crate::model::path_template(s),
+                    Some(Value::Bool(b)) => b.to_string(),
+                    _ => "-".into(),
+                };
+                let direction = if obj.contains_key("Url") { "outgoing" } else { "incoming" };
+                let body = match obj.get("RequestBody") {
+                    Some(Value::String(s)) if s.trim_start().starts_with(['{', '[']) => "json text",
+                    Some(Value::String(_)) => "other text",
+                    Some(Value::Object(_)) => "object",
+                    Some(_) => "other",
+                    None => "none",
+                };
+                let operation = if collection == "security_events" { text("Operation") } else { String::new() };
+                *kinds
+                    .entry(format!("{} | {operation} | success {} | {} | {direction} | body {body}", text("EventCategory"), text("Success"), text("Severity")))
+                    .or_default() += 1;
+            }
+            println!("{collection}: {total} documents, {read} read\n  fields {fields:?}");
+            for (kind, n) in kinds {
+                println!("  {n} × {kind}");
+            }
+        }
+    }
+
     #[test]
     fn maps_encrypted_api_request_after_decrypt() {
         let mut doc = json!({

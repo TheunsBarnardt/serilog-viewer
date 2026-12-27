@@ -481,6 +481,58 @@ mod tests {
     }
 
     #[test]
+    fn picked_date_loads_that_previous_day() {
+        let dir = temp_dir("picked-date");
+        write_file(&dir, "app-20261221.json");
+        write_file(&dir, "app-20261222.json");
+        write_file(&dir, "app-20261222_001.json");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut setup = LogSetup::default();
+        setup.set_selected_day(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(), today);
+        let source = LogSource {
+            id: "s1".into(),
+            name: "app".into(),
+            path: dir.display().to_string(),
+            enabled: true,
+        };
+        let preview = preview_source(&source, &setup, today);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.day_label, "2026-12-21");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_preset_folder_can_pick_previous_day() {
+        let path = r"\\JNTAF-OWEB01\e$\Logs\WealthOnlineApi";
+        if !Path::new(path).is_dir() {
+            return;
+        }
+        let today = Local::now().date_naive();
+        let previous = today.pred_opt().unwrap();
+        let mut setup = LogSetup::default();
+        setup.set_selected_day(previous, today);
+        let source = LogSource {
+            id: "live".into(),
+            name: "WealthOnlineApi".into(),
+            path: path.into(),
+            enabled: true,
+        };
+        let preview = preview_source(&source, &setup, today);
+        assert!(
+            preview.error.is_none(),
+            "expected files for {}: {:?}",
+            previous,
+            preview.error
+        );
+        assert!(!preview.files.is_empty());
+        assert!(preview
+            .files
+            .iter()
+            .all(|file| date_from_path(file) == Some(previous)));
+    }
+
+    #[test]
     fn all_days_loads_every_file() {
         let dir = temp_dir("all-days");
         write_file(&dir, "app-20261220.json");

@@ -3,14 +3,17 @@
 use crate::attack_map::{build, AttackMap, AttackMapView, MapBox, MapFilter, Outcome};
 use crate::cloudflare::{load_export, EdgeExport, MatchStats};
 use crate::clusters::{cluster_errors, ErrorCluster};
-use crate::evidence::{mask_record, mask_tail, IpLink, Record};
+use crate::evidence::{mask_record, mask_tail, Call, IpLink, Record};
 use crate::filter::{EventSet, LogFilters};
-use crate::format::clock;
-use crate::incident_report::{write_affected_xlsx, write_incident_pdf, IncidentReport};
+use crate::format::{clock, day_of};
+use crate::incident_report::{
+    default_incident_file_name, write_affected_xlsx, write_incident_pdf, IncidentReport,
+};
 use crate::investigate::{
     analyze, source_name, Affected, Finding, Impact, Incident, Investigation, Severity,
     ACROSS_SOURCES,
 };
+use crate::known_errors::{learn, Statuses};
 use crate::marks::{load_marks, save_marks, Marks, Verdict};
 use crate::model::LogEntry;
 use crate::ui::{format_count, Icon, Menu, MenuStay};
@@ -27,6 +30,10 @@ pub struct AnalysisData {
     pub edge: Option<Arc<EdgeExport>>,
     pub inv: Investigation,
     pub clusters: Vec<ErrorCluster>,
+    /// Which error groups are new to this PC or came back.
+    pub known: Statuses,
+    /// Why the error history could not be used.
+    pub history_error: Option<String>,
 }
 
 /// Compared by address, because the content is large and never changes.
@@ -50,7 +57,21 @@ impl Analysis {
     pub fn run(entries: Arc<Vec<LogEntry>>, edge: Option<Arc<EdgeExport>>) -> Self {
         let inv = analyze(&entries, edge.as_deref());
         let clusters = cluster_errors(&entries, &inv.calls);
-        Self(Arc::new(AnalysisData { entries, edge, inv, clusters }))
+        Self(Arc::new(AnalysisData { entries, edge, inv, clusters, known: Statuses::new(), history_error: None }))
+    }
+
+    /// [`Self::run`], and add the error groups to the history saved on this PC.
+    pub fn run_and_learn(entries: Arc<Vec<LogEntry>>, edge: Option<Arc<EdgeExport>>) -> Self {
+        let mut done = Self::run(entries, edge);
+        if let Some(data) = Arc::get_mut(&mut done.0) {
+            let times = || data.entries.iter().filter_map(|e| Some(e.timestamp?.timestamp_millis()));
+            let days: BTreeSet<i64> = times().map(day_of).collect();
+            match learn(&data.clusters, &days, times().max().unwrap_or(0)) {
+                Ok(known) => data.known = known,
+                Err(e) => data.history_error = Some(e),
+            }
+        }
+        done
     }
 
     pub fn is_for(&self, entries: &Arc<Vec<LogEntry>>, edge: &Option<Arc<EdgeExport>>) -> bool {
@@ -180,6 +201,7 @@ pub fn InvestigatePage(
     };
     let way_in = i.way_in.map(|c| &analysis.inv.calls[c]);
     let nothing = i.sources.is_empty();
+    let high_alert = i.findings.iter().any(|f| f.severity == Severity::High);
 
     rsx! {
         div { class: "inv-page",
@@ -207,7 +229,12 @@ pub fn InvestigatePage(
                         "No source in the loaded logs shows injection, failed authentication, bursts of rejected calls, walking through records or unusual changes. That is not proof that nothing happened."
                     }
                 }
+                WeakSigns { analysis: analysis.clone(), incident, state, style: full_date, on_filter, on_status }
             } else {
+                div { class: if high_alert { "inv-alert high" } else { "inv-alert" }, role: "alert",
+                    strong { "Attack activity found" }
+                    p { "{alert_text(&i, way_in, style, full_date)}" }
+                }
                 div { class: "kpi-row",
                     Fact { label: "First suspicious call", value: full_date.time(i.first_ms), hint: format!("{} findings", i.findings.len()) }
                     Fact {
@@ -237,6 +264,7 @@ pub fn InvestigatePage(
                 AffectedList { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
                 Sources { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
                 Addresses { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
+                WeakSigns { analysis: analysis.clone(), incident, state, style: full_date, on_filter, on_status }
                 Limits { incident, matched: analysis.inv.matched }
             }
         }
@@ -249,6 +277,32 @@ fn scope_text(a: &Analysis) -> String {
         format_count(a.inv.calls.len()),
         format_count(a.entries.len())
     )
+}
+
+fn alert_text(
+    incident: &Incident,
+    way_in: Option<&Call>,
+    style: Style,
+    full_date: Style,
+) -> String {
+    let mut parts = vec![
+        format!(
+            "{} suspicious {}, {} {}.",
+            format_count(incident.sources.len()),
+            if incident.sources.len() == 1 { "source" } else { "sources" },
+            format_count(incident.findings.len()),
+            if incident.findings.len() == 1 { "finding" } else { "findings" },
+        ),
+        format!("First suspicious call {}.", full_date.time(incident.first_ms)),
+    ];
+    if let Some(c) = way_in {
+        parts.push(format!(
+            "Likely way in: {} at {}.",
+            crate::attack_map::short_title(&c.route, 42),
+            style.time(c.time_ms)
+        ));
+    }
+    parts.join(" ")
 }
 
 fn impact_class(impact: Impact) -> &'static str {
@@ -338,8 +392,8 @@ fn ExportMenu(
         };
         spawn(async move {
             let (kind, ext) = if pdf { ("PDF", "pdf") } else { ("Excel", "xlsx") };
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
-            let name = if pdf { format!("incident-report-{stamp}.pdf") } else { format!("affected-list-{stamp}.xlsx") };
+            let stem = if pdf { "incident-report" } else { "affected-list" };
+            let name = default_incident_file_name(stem, ext, &report.analysis.entries, report.tz);
             let picked = rfd::AsyncFileDialog::new().add_filter(kind, &[ext]).set_file_name(&name).save_file().await;
             let Some(file) = picked else { return };
             let path = file.path().to_path_buf();
@@ -360,7 +414,7 @@ fn ExportMenu(
         Menu { label: "Export", icon: "download", title: "Save the report or the affected list", disabled,
             button { class: "menu-item", onclick: move |_| export.call(true),
                 strong { "Incident report (PDF)" }
-                span { "Summary, attack map, findings and affected records" }
+                span { "Full report: summary, attack flow, findings and affected records" }
             }
             button { class: "menu-item", onclick: move |_| export.call(false),
                 strong { "Affected list (Excel)" }
@@ -695,11 +749,12 @@ fn CallRow(analysis: Analysis, call: usize, style: Style, on_open: EventHandler<
         link => format!("{} ({})", link.ip().unwrap_or(""), link.label()),
     };
     let entry = c.entry;
+    let code = if c.status == 0 { "—".to_string() } else { c.status.to_string() };
     rsx! {
         li {
             button { class: "call-row", title: "Open this event", onclick: move |_| on_open.call(entry),
                 span { "{style.time(c.time_ms)}" }
-                span { class: "call-status {status}", "{c.status}" }
+                span { class: "call-status {status}", "{code}" }
                 span { class: "mono call-route", title: "{c.method} {c.route}", "{c.method} {crate::attack_map::short_title(&c.route, 34)}" }
                 span { class: "muted", "{who}" }
             }
@@ -828,6 +883,57 @@ fn Findings(
                         MarkControl { mark_key: f.key.clone(), state, on_status }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Findings that say little on their own, such as an attack tool that got nowhere.
+#[component]
+fn WeakSigns(
+    analysis: Analysis,
+    incident: Memo<Incident>,
+    state: InvestigateState,
+    style: Style,
+    on_filter: EventHandler<LogFilters>,
+    on_status: EventHandler<String>,
+) -> Element {
+    let mut limit = use_signal(|| 5usize);
+    let i = incident.read();
+    if i.weak.is_empty() {
+        return rsx! {};
+    }
+    let name = |f: &Finding| {
+        let source = analysis.inv.sources.iter().find(|s| s.key == f.source);
+        source.map(|s| source_name(&s.label, style.redact)).unwrap_or_default()
+    };
+    rsx! {
+        div { class: "section-head",
+            div {
+                h2 { class: "section-title", "Weak signs" }
+                p { class: "section-sub", "Not enough to call these sources suspicious, and not counted above. Mark a source as confirmed to include it." }
+            }
+        }
+        div { class: "card finding",
+            for f in i.weak.iter().take(limit()) {
+                div { key: "{f.key}", class: "finding-row",
+                    div {
+                        p { span { class: "mono", "{style.time(f.first_ms)}  {name(f)}" } }
+                        p { strong { "{f.title}. " } "{f.detail}" }
+                    }
+                    button {
+                        class: "btn",
+                        onclick: {
+                            let filter = analysis.events_filter(format!("{}: {}", call_count(f.calls.len()), f.title), &f.calls);
+                            move |_| on_filter.call(filter.clone())
+                        },
+                        "Show events"
+                    }
+                    MarkControl { mark_key: f.source.clone(), state, on_status }
+                }
+            }
+            if i.weak.len() > limit() {
+                button { class: "btn", onclick: move |_| limit += 50, "Show more ({format_count(i.weak.len() - limit())} left)" }
             }
         }
     }
@@ -1097,7 +1203,7 @@ pub fn limits(incident: &Incident, matched: Option<MatchStats>) -> Vec<String> {
     }
     if incident.untargeted_changes > 0 {
         out.push(format!(
-            "{} successful changes do not name their target, because it was in the request body. Check the audit tables in the database for those times.",
+            "{} successful changes do not name their target in the URL or in a logged request body. Check the audit tables in the database for those times.",
             format_count(incident.untargeted_changes)
         ));
     }

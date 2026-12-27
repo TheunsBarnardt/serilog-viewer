@@ -20,6 +20,17 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// Compare loaded buffers by identity so grid memos can react to prop changes
+/// without cloning or deep-comparing every event on each render.
+#[derive(Clone)]
+struct Shared<T: ?Sized>(Arc<T>);
+
+impl<T: ?Sized> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 const CORE_COLUMNS: &[SerilogColumn] = &[
     SerilogColumn::Timestamp,
     SerilogColumn::Level,
@@ -296,16 +307,36 @@ fn json_f64(value: &Value) -> Option<f64> {
     }
 }
 
+/// Keep only indices that still point at a loaded event. A date change or
+/// reload can shrink the list while the grid still holds the previous rows.
+pub(crate) fn indices_in_range(entries_len: usize, indices: Arc<Vec<usize>>) -> Arc<Vec<usize>> {
+    if indices.iter().all(|&idx| idx < entries_len) {
+        indices
+    } else {
+        Arc::new(
+            indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx < entries_len)
+                .collect(),
+        )
+    }
+}
+
 pub(crate) fn sort_indices(
     entries: &[LogEntry],
     indices: &[usize],
     column: &SerilogColumn,
     direction: SortDirection,
 ) -> Vec<usize> {
+    let mut sorted: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&idx| idx < entries.len())
+        .collect();
     if direction == SortDirection::None {
-        return indices.to_vec();
+        return sorted;
     }
-    let mut sorted = indices.to_vec();
     sorted.sort_by(|&a, &b| {
         let ord = column.cmp_entries(&entries[a], &entries[b]);
         match direction {
@@ -341,7 +372,9 @@ pub(crate) fn apply_row_filters(
         .iter()
         .copied()
         .filter(|&idx| {
-            let entry = &entries[idx];
+            let Some(entry) = entries.get(idx) else {
+                return false;
+            };
             prepared
                 .iter()
                 .all(|(col, pattern)| pattern.is_match(&col.cell_value(entry)))
@@ -443,7 +476,10 @@ pub fn SerilogDataGridPanel(
 ) -> Element {
     let initial_prefs = use_hook(|| Arc::new(load_ui_prefs()));
 
-    let all_columns = use_memo(move || columns.clone());
+    // Props are not reactive on their own. Subscribe by Arc identity so a new
+    // column list or filtered index set actually recomputes the grid.
+    let columns_dep = Shared(columns.clone());
+    let all_columns = use_memo(use_reactive((&columns_dep,), move |(columns,)| columns.0));
 
     let mut column_order = use_signal({
         let cols = all_columns();
@@ -521,10 +557,13 @@ pub fn SerilogDataGridPanel(
 
     let visible_columns = columns_in_order(&all_columns(), &column_order());
 
-    let display_indices = {
-        let entries = entries.clone();
-        let indices = indices.clone();
-        use_memo(move || {
+    let entries_dep = Shared(entries.clone());
+    let indices_dep = Shared(indices.clone());
+    let display_indices = use_memo(use_reactive(
+        (&entries_dep, &indices_dep),
+        move |(entries, indices)| {
+            let entries = entries.0;
+            let indices = indices_in_range(entries.len(), indices.0);
             let filters_now = row_filters();
             let sort_now = sort_col();
             let dir_now = sort_dir();
@@ -532,7 +571,7 @@ pub fn SerilogDataGridPanel(
             let no_row_filters = filters_now.values().all(|v| v.trim().is_empty());
             let unsorted = sort_now.is_none() || dir_now == SortDirection::None;
             if no_row_filters && unsorted {
-                return indices.clone();
+                return indices;
             }
             let filtered = if no_row_filters {
                 (*indices).clone()
@@ -545,8 +584,8 @@ pub fn SerilogDataGridPanel(
                 }
                 _ => Arc::new(filtered),
             }
-        })
-    };
+        },
+    ));
     let display_indices = display_indices();
 
     let matching = display_indices.len();
@@ -607,10 +646,13 @@ pub fn SerilogDataGridPanel(
     let page_cells: Vec<Vec<String>> = visible_rows
         .iter()
         .map(|&idx| {
+            let Some(entry) = entries.get(idx) else {
+                return vec![String::new(); rendered_cols.len()];
+            };
             rendered_cols
                 .iter()
                 .map(|&col_i| {
-                    let value = visible_columns[col_i].cell_value(&entries[idx]);
+                    let value = visible_columns[col_i].cell_value(entry);
                     if redact {
                         redact_text(&value)
                     } else {
@@ -1178,7 +1220,9 @@ pub fn SerilogDataGridPanel(
                                 }
                                 for (row_i, &idx) in visible_rows.iter().enumerate() {
                                     {
-                                        let entry = &entries[idx];
+                                        let Some(entry) = entries.get(idx) else {
+                                            return rsx! {};
+                                        };
                                         let id = entry.id;
                                         let selected = selected_id == Some(id);
                                         let data_state = if selected {
@@ -1920,6 +1964,26 @@ mod tests {
         let mut filters = HashMap::new();
         filters.insert("Message".into(), "*host*fail*".into());
         let out = apply_row_filters(&entries, &[0, 1], &cols, &filters);
+        assert_eq!(out, vec![0]);
+    }
+
+    #[test]
+    fn stale_indices_from_a_larger_load_are_dropped() {
+        let indices = Arc::new(vec![0, 2, 7600]);
+        let kept = indices_in_range(2659, indices);
+        assert_eq!(&*kept, &[0, 2]);
+    }
+
+    #[test]
+    fn row_filters_skip_indices_past_the_loaded_events() {
+        let mut a = entry_with_props(BTreeMap::new());
+        a.id = 0;
+        a.message = "Hosting failed to start".into();
+        let entries = vec![a];
+        let cols = vec![SerilogColumn::Message];
+        let mut filters = HashMap::new();
+        filters.insert("Message".into(), "*host*".into());
+        let out = apply_row_filters(&entries, &[0, 7600], &cols, &filters);
         assert_eq!(out, vec![0]);
     }
 }

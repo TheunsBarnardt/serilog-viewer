@@ -69,7 +69,7 @@ impl Marks {
 }
 
 /// FNV-1a. The standard hasher may change between Rust versions, which would lose saved marks.
-fn hash_key(key: &str) -> String {
+pub(crate) fn hash_key(key: &str) -> String {
     let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     });

@@ -166,6 +166,10 @@ fn parse_statuses(raw: &str) -> Vec<i64> {
         .collect()
 }
 
+fn number(raw: &str) -> u32 {
+    raw.trim().parse().unwrap_or(0)
+}
+
 /// Decode `%XX` / `+` query values for readable Watch detail.
 pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -278,6 +282,8 @@ pub fn WatchPage(entries: Arc<Vec<LogEntry>>) -> Element {
                                 path: String::new(),
                                 statuses: Vec::new(),
                                 enabled: true,
+                                at_least: 0,
+                                within_minutes: 0,
                             };
                             is_new.set(true);
                             editing.set(Some(rule));
@@ -337,6 +343,9 @@ pub fn WatchPage(entries: Arc<Vec<LogEntry>>) -> Element {
                                                 }
                                                 span { class: "watch-chip path", title: "{path}", "{path}" }
                                                 span { class: "watch-chip", "{status_label}" }
+                                                if let Some((calls, minutes)) = summary.rule.limit() {
+                                                    span { class: "watch-chip", title: "Alerts at this many calls", "{calls} in {minutes} min" }
+                                                }
                                                 if !enabled {
                                                     span { class: "watch-chip off", "off" }
                                                 }
@@ -669,6 +678,10 @@ fn WatchRuleEditor(
     let mut path = use_signal(|| rule.path.clone());
     let mut statuses = use_signal(|| statuses_to_edit(&rule.statuses));
     let mut enabled = use_signal(|| rule.enabled);
+    let shown = |n: u32| if n == 0 { String::new() } else { n.to_string() };
+    let mut at_least = use_signal(|| shown(rule.at_least as u32));
+    let mut within = use_signal(|| shown(rule.within_minutes));
+    let half_limit = (number(&at_least()) > 1) != (number(&within()) > 0);
     let rule_id_delete = rule.id.clone();
     let rule_id_save = rule.id.clone();
     let title = if is_new { "Add watch rule" } else { "Edit watch rule" };
@@ -715,6 +728,35 @@ fn WatchRuleEditor(
                         oninput: move |e| statuses.set(e.value()),
                     }
                 }
+                div { class: "watch-limit",
+                    label { class: "watch-field",
+                        span { "Alert at (calls, optional)" }
+                        input {
+                            class: "watch-input",
+                            r#type: "number",
+                            min: "0",
+                            placeholder: "Every new match",
+                            value: "{at_least}",
+                            oninput: move |e| at_least.set(e.value()),
+                        }
+                    }
+                    label { class: "watch-field",
+                        span { "Within (minutes)" }
+                        input {
+                            class: "watch-input",
+                            r#type: "number",
+                            min: "0",
+                            placeholder: "5",
+                            value: "{within}",
+                            oninput: move |e| within.set(e.value()),
+                        }
+                    }
+                }
+                if half_limit {
+                    p { class: "watch-editor-hint", role: "status",
+                        "Fill in both, with at least 2 calls. Otherwise the rule alerts on every new match."
+                    }
+                }
                 label { class: "watch-check",
                     input {
                         r#type: "checkbox",
@@ -743,6 +785,8 @@ fn WatchRuleEditor(
                             path: path().trim().to_string(),
                             statuses: parse_statuses(&statuses()),
                             enabled: enabled(),
+                            at_least: number(&at_least()) as usize,
+                            within_minutes: number(&within()),
                         };
                         on_save.call(saved);
                     },
@@ -948,6 +992,8 @@ mod tests {
             path: "*/Auth/Account/Login".into(),
             statuses: vec![400],
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         };
         let hit = entry_http("POST", "/Auth/Account/Login", 400);
         let miss_status = entry_http("POST", "/Auth/Account/Login", 200);
@@ -966,6 +1012,8 @@ mod tests {
             path: "*ResendOtpSms*".into(),
             statuses: Vec::new(),
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         };
         let hit = entry_http(
             "POST",
@@ -984,6 +1032,8 @@ mod tests {
             path: "*Login*".into(),
             statuses: vec![400],
             enabled: false,
+            at_least: 0,
+            within_minutes: 0,
         };
         let hit = entry_http("POST", "/Auth/Account/Login", 400);
         assert!(!rule_matches(&rule, &hit));
@@ -1006,6 +1056,8 @@ mod tests {
             path: "*Login*".into(),
             statuses: vec![400],
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         }];
         let out = compute_watch_matches(&entries, &rules);
         assert_eq!(out[0].match_count, 2);
@@ -1043,6 +1095,8 @@ mod tests {
             path: String::new(),
             statuses: Vec::new(),
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         };
         assert!(!rule_matches(&rule, &e));
     }

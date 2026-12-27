@@ -6,7 +6,8 @@ use crate::prefs::{
     BLACKBOX_COLLECTIONS,
 };
 use crate::sources::{detect_log_folders, file_names, resolve_log_setup, SourcePreview};
-use chrono::Local;
+use crate::ui::Icon;
+use chrono::{Local, NaiveDate};
 use dioxus::prelude::*;
 use std::path::PathBuf;
 
@@ -15,6 +16,7 @@ const DETECT_ROOT: &str = r"C:\Logs";
 #[component]
 pub fn SetupPage(
     loading: bool,
+    prefs_tick: u32,
     last_dir: Signal<PathBuf>,
     on_load: EventHandler<()>,
     on_status: EventHandler<String>,
@@ -24,6 +26,13 @@ pub fn SetupPage(
     let today = Local::now().date_naive();
     let mut preview = use_signal(crate::sources::ResolvedLoad::default);
     let mut last_listing_key = use_signal(String::new);
+    use_effect(move || {
+        let _ = prefs_tick;
+        let latest = load_log_setup();
+        if setup.peek().clone() != latest {
+            setup.set(latest);
+        }
+    });
     use_effect(move || {
         let setup_now = setup();
         let key = setup_listing_key(&setup_now);
@@ -44,11 +53,10 @@ pub fn SetupPage(
     let can_load = ((enabled_count > 0 && !preview.files.is_empty()) || mongo_enabled) && !loading;
     let mongo = setup().mongo.clone();
     let period = setup().period;
-    let date_value = setup()
-        .load_date
-        .clone()
-        .unwrap_or_else(|| today.format("%Y-%m-%d").to_string());
+    let selected_day = setup().selected_day(today);
+    let date_value = selected_day.format("%Y-%m-%d").to_string();
     let last_n = setup().last_n_days_clamped();
+    let next_disabled = selected_day >= today;
 
     rsx! {
         div { class: "setup-page",
@@ -56,7 +64,7 @@ pub fn SetupPage(
                 div {
                     h2 { class: "section-title", "Log folders" }
                     p { class: "section-sub",
-                        "Save each log folder once. The viewer then loads the latest day or period from every enabled path, and can also read BlackboxLogs from MongoDB."
+                        "Save each log folder once. The viewer then loads the latest day, a previous date, or another period from every enabled path, and can also read BlackboxLogs from MongoDB."
                     }
                 }
                 button {
@@ -236,15 +244,24 @@ pub fn SetupPage(
                         select {
                             class: "select",
                             value: "{period.as_str()}",
+                            disabled: loading,
                             onchange: move |e| {
                                 setup.with_mut(|s| {
                                     s.period = LoadPeriod::parse(&e.value());
                                     if s.period == LoadPeriod::Date && s.load_date.is_none() {
                                         s.load_date = Some(today.format("%Y-%m-%d").to_string());
                                     }
+                                    if s.period == LoadPeriod::Yesterday {
+                                        let day = today.pred_opt().unwrap_or(today);
+                                        s.load_date = Some(day.format("%Y-%m-%d").to_string());
+                                    }
+                                    if s.period == LoadPeriod::Today {
+                                        s.load_date = Some(today.format("%Y-%m-%d").to_string());
+                                    }
                                 });
                                 save_log_setup(&setup());
                                 on_changed.call(());
+                                on_load.call(());
                             },
                             option { value: "latest_day", "Latest day in each folder" }
                             option { value: "today", "Today" }
@@ -254,19 +271,29 @@ pub fn SetupPage(
                             option { value: "all", "All days" }
                         }
                     }
-                    if period == LoadPeriod::Date {
-                        label { class: "setup-field",
-                            span { "Date" }
-                            input {
-                                class: "input",
-                                r#type: "date",
-                                value: "{date_value}",
-                                onchange: move |e| {
-                                    setup.with_mut(|s| s.load_date = Some(e.value()));
-                                    save_log_setup(&setup());
-                                    on_changed.call(());
-                                },
-                            }
+                    label { class: "setup-field",
+                        span { "Date" }
+                        PresetDayPicker {
+                            date_value: date_value.clone(),
+                            disabled: loading,
+                            next_disabled,
+                            on_prev: move |_| {
+                                let day = selected_day.pred_opt().unwrap_or(selected_day);
+                                apply_setup_day(&mut setup, day, today, on_changed, on_load);
+                            },
+                            on_next: move |_| {
+                                let day = selected_day.succ_opt().unwrap_or(selected_day);
+                                if day > today {
+                                    return;
+                                }
+                                apply_setup_day(&mut setup, day, today, on_changed, on_load);
+                            },
+                            on_date: move |value: String| {
+                                let Some(day) = NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok() else {
+                                    return;
+                                };
+                                apply_setup_day(&mut setup, day, today, on_changed, on_load);
+                            },
                         }
                     }
                     if period == LoadPeriod::LastDays {
@@ -278,11 +305,13 @@ pub fn SetupPage(
                                 min: "1",
                                 max: "31",
                                 value: "{last_n}",
+                                disabled: loading,
                                 onchange: move |e| {
                                     if let Ok(n) = e.value().parse::<u32>() {
                                         setup.with_mut(|s| s.last_n_days = n.clamp(1, 31));
                                         save_log_setup(&setup());
                                         on_changed.call(());
+                                        on_load.call(());
                                     }
                                 },
                             }
@@ -464,6 +493,64 @@ pub fn SetupPage(
                 }
             }
 
+        }
+    }
+}
+
+fn apply_setup_day(
+    setup: &mut Signal<LogSetup>,
+    day: NaiveDate,
+    today: NaiveDate,
+    on_changed: EventHandler<()>,
+    on_load: EventHandler<()>,
+) {
+    if setup().is_selected_day(day, today) {
+        return;
+    }
+    setup.with_mut(|s| s.set_selected_day(day, today));
+    save_log_setup(&setup());
+    on_changed.call(());
+    on_load.call(());
+}
+
+/// Previous / next day buttons around a calendar date for preset loads.
+#[component]
+pub fn PresetDayPicker(
+    date_value: String,
+    disabled: bool,
+    next_disabled: bool,
+    on_prev: EventHandler<()>,
+    on_next: EventHandler<()>,
+    on_date: EventHandler<String>,
+) -> Element {
+    rsx! {
+        div { class: "preset-day",
+            button {
+                class: "btn",
+                r#type: "button",
+                disabled,
+                title: "Load the previous day",
+                "aria-label": "Load the previous day",
+                onclick: move |_| on_prev.call(()),
+                Icon { name: "chevron-left" }
+            }
+            input {
+                class: "input preset-day-input",
+                r#type: "date",
+                value: "{date_value}",
+                disabled,
+                title: "Load preset logs for this date",
+                onchange: move |e| on_date.call(e.value()),
+            }
+            button {
+                class: "btn",
+                r#type: "button",
+                disabled: disabled || next_disabled,
+                title: "Load the next day",
+                "aria-label": "Load the next day",
+                onclick: move |_| on_next.call(()),
+                Icon { name: "chevron-right" }
+            }
         }
     }
 }

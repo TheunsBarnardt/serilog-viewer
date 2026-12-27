@@ -179,10 +179,12 @@ impl Layout {
         }
     }
 
-    /// Put a finished landscape drawing after the current page, then carry on below.
-    pub(crate) fn landscape_page(&mut self, stream: Vec<u8>) {
+    /// Put one or more landscape drawings after the current page, then carry on below.
+    pub(crate) fn landscape_pages(&mut self, streams: Vec<Vec<u8>>) {
         self.finish_page();
-        self.pages.push(Page { stream, landscape: true });
+        for stream in streams {
+            self.pages.push(Page { stream, landscape: true });
+        }
         self.start_page();
     }
 
@@ -836,7 +838,7 @@ fn wrap_chars(size: f32, bold: bool) -> usize {
     (((PAGE_W - MARGIN * 2.0) / (size * factor)).floor() as usize).max(16)
 }
 
-fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
     let max_chars = max_chars.max(8);
     let mut lines = Vec::new();
     for raw in s.replace('\r', "").split('\n') {

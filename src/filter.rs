@@ -1144,4 +1144,16 @@ mod tests {
         let endpoint = LogFilters::for_heatmap_cell(start, Some("GET /a"));
         assert_eq!(filter_indices(&entries, &endpoint), vec![0]);
     }
+
+    #[test]
+    fn failed_status_excludes_successful_health_checks() {
+        let ok = entry(0, LogLevel::Information, "Health check OK: https://example/health");
+        let mut failed = entry(1, LogLevel::Error, "Health check failed");
+        failed.properties.insert("StatusCode".into(), json!(503));
+        let entries = vec![ok, failed];
+        let mut filters = LogFilters::default();
+        filters.status_family = "failed".into();
+        assert!(!filters.is_passthrough());
+        assert_eq!(filter_indices(&entries, &filters), vec![1]);
+    }
 }

@@ -3,7 +3,8 @@
 
 use crate::cloudflare::{match_calls, EdgeExport, MatchStats};
 use crate::evidence::{
-    collect_calls, uses_odata, Call, Effect, IpLink, Record, RecordKind, INJECTION,
+    collect_calls, uses_odata, Call, Effect, IpLink, OtpStep, Record, RecordKind, SecurityKind,
+    COMMAND, INJECTION, INTERNAL_URL,
 };
 use crate::marks::{Marks, Verdict};
 use crate::model::LogEntry;
@@ -24,6 +25,11 @@ const WINDOW_GAP: i64 = 15 * MINUTE;
 const AUTH_GAP: i64 = 90 * MINUTE;
 /// Longest gap between the last rejection and the first success that still counts as linked.
 const ALLOWED_WITHIN: i64 = 12 * 60 * MINUTE;
+const HOUR: i64 = 60 * MINUTE;
+const OTP_WINDOW: i64 = 15 * MINUTE;
+/// OTP requests, or wrong OTPs, from one source or for one account within [`OTP_WINDOW`].
+const OTP_BY_SOURCE: usize = 10;
+const OTP_BY_ACCOUNT: usize = 6;
 /// Source key of findings that only show up across several addresses.
 pub const ACROSS_SOURCES: &str = "across";
 
@@ -195,6 +201,8 @@ pub struct Incident {
     pub untargeted_changes: usize,
     /// Injection calls that returned 200. What they returned is not in the logs.
     pub injection_ok: usize,
+    /// Findings too weak to make their source suspicious. Not part of the incident.
+    pub weak: Vec<Finding>,
 }
 
 /// Findings, sources and counts come from the log events only. `edge` is matched afterwards
@@ -241,6 +249,7 @@ pub fn analyze(entries: &[LogEntry], edge: Option<&EdgeExport>) -> Investigation
         let label = format!("Unknown source {}", out.sources.iter().filter(|s| !s.identified).count() + 1);
         out.push_source(format!("window:{first}"), label, false, idx, found, Vec::new(), &calls);
     }
+    target_accounts(&calls, &mut out);
 
     out.sources.sort_by(|a, b| b.score.cmp(&a.score).then(a.first_ms.cmp(&b.first_ms)));
     out.findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.first_ms.cmp(&b.first_ms)));
@@ -307,11 +316,11 @@ impl Investigation {
         if !call.ok() {
             return Some(Stage::Probing);
         }
-        if call.attack == Some(INJECTION) || first_allowed.contains(&i) {
+        if matches!(call.attack, Some(INJECTION | COMMAND | INTERNAL_URL)) || first_allowed.contains(&i) {
             return Some(Stage::WayIn);
         }
         // A 200 for a scanner or traversal path is usually just the website's start page.
-        if call.attack.is_some() {
+        if call.attack.is_some() && call.attack_field.is_none() {
             return Some(Stage::Probing);
         }
         match call.effect {
@@ -380,14 +389,18 @@ impl Investigation {
         }
 
         // Calls from an address marked as legitimate or ruled out.
-        let cleared: HashSet<usize> = match self.matched {
-            Some(_) => sources
-                .iter()
-                .flat_map(|s| s.calls.iter().copied())
-                .filter(|&i| self.calls[i].ip.ip().is_some_and(|ip| exclude(&format!("ip:{ip}"))))
-                .collect(),
-            None => HashSet::new(),
-        };
+        let cleared: HashSet<usize> = sources
+            .iter()
+            .flat_map(|s| s.calls.iter().copied())
+            .filter(|&i| self.calls[i].ip.ip().is_some_and(|ip| exclude(&format!("ip:{ip}"))))
+            .collect();
+        let weak: Vec<Finding> = self
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Low || f.key.contains(":security:"))
+            .filter(|f| !keys.contains(f.source.as_str()) && !exclude(&f.source) && !exclude(&f.key))
+            .cloned()
+            .collect();
         let (set_aside, findings): (Vec<Finding>, Vec<Finding>) = findings
             .into_iter()
             .partition(|f| exclude(&f.key) || f.calls.iter().all(|i| cleared.contains(i)));
@@ -408,13 +421,15 @@ impl Investigation {
 
         let mut affected: HashMap<Record, Affected> = HashMap::new();
         let (mut untargeted_changes, mut injection_ok) = (0, 0);
+        // A call can belong to an address and to the account it targets.
+        let mut counted = HashSet::new();
         for source in &sources {
             for &i in &source.calls {
                 if skip.contains(&i) {
                     continue;
                 }
                 let call = &self.calls[i];
-                if call.ok() {
+                if call.ok() && counted.insert(i) {
                     injection_ok += usize::from(call.attack == Some(INJECTION));
                     untargeted_changes +=
                         usize::from(call.effect.is_sensitive_change() && call.records.is_empty());
@@ -447,6 +462,7 @@ impl Investigation {
         let mut affected: Vec<Affected> = affected.into_values().collect();
         for item in &mut affected {
             item.calls.sort_unstable();
+            item.calls.dedup();
         }
         affected.sort_by(|a, b| {
             b.impact.cmp(&a.impact).then(a.first_ms.cmp(&b.first_ms)).then(a.key.cmp(&b.key))
@@ -459,7 +475,12 @@ impl Investigation {
             .or_else(|| first_at(Stage::Data));
         Incident {
             first_ms: findings.iter().map(|f| f.first_ms).min().unwrap_or(0),
-            last_ms: steps.last().map(|(i, _)| self.calls[*i].time_ms).unwrap_or(0),
+            last_ms: steps
+                .last()
+                .map(|(i, _)| *i)
+                .or_else(|| findings.iter().flat_map(|f| f.calls.iter().copied()).max())
+                .map(|i| self.calls[i].time_ms)
+                .unwrap_or(0),
             addresses: self.addresses(&sources),
             sources,
             findings,
@@ -469,13 +490,14 @@ impl Investigation {
             way_in,
             untargeted_changes,
             injection_ok,
+            weak,
         }
     }
 
     /// Addresses Cloudflare gives for the calls of these sources.
     fn addresses(&self, sources: &[Source]) -> Vec<Address> {
         let mut found: HashMap<&str, Address> = HashMap::new();
-        for &i in sources.iter().flat_map(|s| &s.calls) {
+        for &i in sources.iter().flat_map(|s| &s.calls).collect::<BTreeSet<_>>() {
             let call = &self.calls[i];
             let (ip, exact) = match &call.ip {
                 IpLink::Exact(ip) => (ip, 1),
@@ -644,6 +666,7 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
         let ok = at.iter().any(|&i| calls[i].ok());
         let (severity, score) = match reason {
             INJECTION if ok => (Severity::High, 60),
+            COMMAND | INTERNAL_URL if ok => (Severity::High, 50),
             "Scanner path" => (Severity::Low, 25),
             _ => (Severity::Medium, 40),
         };
@@ -652,8 +675,33 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
         if odata > 0 {
             detail.push_str(&format!(" {} OData syntax, the filter language Dynamics uses.", plural(odata, "uses", "use")));
         }
+        let in_body: Vec<&str> = at.iter().filter_map(|&i| calls[i].attack_field.as_deref()).collect();
+        if !in_body.is_empty() {
+            let names: BTreeSet<&str> = in_body.iter().copied().filter(|n| !n.is_empty()).collect();
+            detail.push_str(&format!(" {} it in the request body", plural(in_body.len(), "had", "had")));
+            if !names.is_empty() {
+                let shown: Vec<&str> = names.iter().take(3).copied().collect();
+                detail.push_str(&format!(", in {}", shown.join(", ")));
+                if names.len() > shown.len() {
+                    detail.push_str(&format!(" and {} more", names.len() - shown.len()));
+                }
+            }
+            detail.push('.');
+        }
         out.add(calls, reason, reason, detail, severity, score, at);
     }
+    let scanned: Vec<usize> = idx.iter().copied().filter(|&i| calls[i].scanner.is_some()).collect();
+    if !scanned.is_empty() {
+        let tools: BTreeSet<&str> = scanned.iter().filter_map(|&i| calls[i].scanner).collect();
+        let detail = format!(
+            "{} from {}. {} Your own security test can also look like this.",
+            count(scanned.len(), "request"),
+            tools.into_iter().collect::<Vec<_>>().join(", "),
+            outcomes(calls, &scanned)
+        );
+        out.add(calls, "scanner-agent", "Attack tool", detail, Severity::Low, 25, scanned);
+    }
+    find_security_events(calls, idx, identified, &mut out);
 
     let by_route = group_by_route(calls, idx);
 
@@ -679,6 +727,16 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
     }
 
     find_failed_auth(calls, &by_route, &mut out);
+    if identified {
+        let covered: HashSet<usize> = out
+            .findings
+            .iter()
+            .filter(|d| d.id.starts_with("failed-auth:"))
+            .flat_map(|d| d.calls.iter().copied())
+            .collect();
+        find_slow_logins(calls, idx, &covered, &mut out);
+        find_otp_abuse(calls, idx, OTP_BY_SOURCE, &mut out);
+    }
     find_allowed(calls, &by_route, if identified { 5 } else { BURST_CALLS }, &mut out);
     if !out.first_allowed.is_empty() {
         out.score += 30;
@@ -862,6 +920,169 @@ fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: 
             );
         }
     }
+}
+
+/// Results the API wrote as security events, such as a refused token.
+fn find_security_events(calls: &[Call], idx: &[usize], identified: bool, out: &mut Detected) {
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for &i in idx {
+        for name in &calls[i].security {
+            by_name.entry(name).or_default().push(i);
+        }
+    }
+    // Without a source these come from many callers, so more of them are normal.
+    let scale = if identified { 1 } else { 3 };
+    for (name, at) in by_name {
+        let most = busiest(calls, &at, HOUR).len() / scale;
+        let (title, severity, score) = match SecurityKind::of(name) {
+            SecurityKind::Ordinary => continue,
+            SecurityKind::Failed => {
+                let (severity, score) = match most {
+                    10.. => (Severity::Medium, 40),
+                    5.. => (Severity::Medium, 20),
+                    _ => (Severity::Low, 5),
+                };
+                ("Sign-in refused", severity, score)
+            }
+            SecurityKind::Denied if most >= 3 => ("Access denied", Severity::Medium, 20),
+            SecurityKind::Denied => ("Access denied", Severity::Low, 5),
+            // Expired sessions cause these all day.
+            SecurityKind::Challenge if most < 10 => continue,
+            SecurityKind::Challenge => ("Many requests without a sign-in", Severity::Low, 10),
+            SecurityKind::Unknown => ("Other security event", Severity::Low, 0),
+        };
+        let detail = format!("{} of type {name}, on {}.", count(at.len(), "security event"), routes(calls, &at));
+        out.add(calls, format!("security:{name}"), title, detail, severity, score, at);
+    }
+}
+
+/// Failed logins spread over a day, too far apart for [`find_failed_auth`].
+fn find_slow_logins(calls: &[Call], idx: &[usize], covered: &HashSet<usize>, out: &mut Detected) {
+    let failed: Vec<usize> =
+        idx.iter().copied().filter(|&i| failed_login(&calls[i]) && !covered.contains(&i)).collect();
+    let at = busiest(calls, &failed, DAY);
+    if at.len() < AUTH_FAILS {
+        return;
+    }
+    let (start, end) = (calls[at[0]].time_ms, calls[at[at.len() - 1]].time_ms);
+    let logins = |from: i64, to: i64| {
+        idx.iter()
+            .filter(|&&i| calls[i].effect == Effect::Login && calls[i].ok() && (from..=to).contains(&calls[i].time_ms))
+            .count()
+    };
+    let worked = logins(start, end + 10 * MINUTE);
+    if worked >= at.len() {
+        return;
+    }
+    let mut detail = format!(
+        "{} over {}, on {}. {}",
+        count(at.len(), "failed login"),
+        duration(end - start),
+        routes(calls, &at),
+        outcomes(calls, &at)
+    );
+    detail.push_str(&match worked {
+        0 => " No login succeeded in that time.".to_string(),
+        n => format!(" {} succeeded in that time.", count(n, "login")),
+    });
+    let (severity, score) = if at.len() >= 20 { (Severity::High, 50) } else { (Severity::Medium, 40) };
+    out.add(calls, format!("slow-login:{start}"), "Slow login attack", detail, severity, score, at);
+}
+
+/// Many OTP requests, or many wrong OTPs, in a short time.
+fn find_otp_abuse(calls: &[Call], idx: &[usize], needed: usize, out: &mut Detected) {
+    for (step, id, title, noun) in [
+        (OtpStep::Send, "otp-send", "Many OTP requests", "OTP request"),
+        (OtpStep::Check, "otp-check", "OTP guessing", "rejected OTP"),
+    ] {
+        let at: Vec<usize> = idx
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let call = &calls[i];
+                // 404 and 405 mean the endpoint does not exist, so no OTP was sent or checked.
+                call.otp_step() == Some(step)
+                    && !matches!(call.status, 0 | 404 | 405)
+                    && (step == OtpStep::Send || call.status >= 400)
+            })
+            .collect();
+        let at = busiest(calls, &at, OTP_WINDOW);
+        if at.len() < needed {
+            continue;
+        }
+        let start = calls[at[0]].time_ms;
+        let detail = format!(
+            "{} within {} minutes, on {}. {}",
+            count(at.len(), noun),
+            OTP_WINDOW / MINUTE,
+            routes(calls, &at),
+            outcomes(calls, &at)
+        );
+        let (severity, score) = if at.len() >= 2 * needed { (Severity::High, 50) } else { (Severity::Medium, 40) };
+        out.add(calls, format!("{id}:{start}"), title, detail, severity, score, at);
+    }
+}
+
+/// Attacks on one account from changing or unknown addresses. They only show when the calls
+/// are grouped by the account they are about.
+fn target_accounts(calls: &[Call], out: &mut Investigation) {
+    let mut by_account: BTreeMap<(RecordKind, &str), Vec<usize>> = BTreeMap::new();
+    for (i, call) in calls.iter().enumerate() {
+        if !call.outgoing && (call.effect == Effect::Login || call.otp_step().is_some()) {
+            if let Some(account) = call.account() {
+                by_account.entry(account).or_default().push(i);
+            }
+        }
+    }
+    let covered: HashSet<usize> = out
+        .findings
+        .iter()
+        .filter(|f| ["Failed authentication", "Slow login attack", "Many OTP requests", "OTP guessing"].contains(&f.title.as_str()))
+        .flat_map(|f| f.calls.iter().copied())
+        .collect();
+    for ((kind, value), idx) in by_account {
+        let mut found = Detected::default();
+        find_slow_logins(calls, &idx, &HashSet::new(), &mut found);
+        find_otp_abuse(calls, &idx, OTP_BY_ACCOUNT, &mut found);
+        let mut dropped = 0;
+        found.findings.retain(|d| {
+            let known = d.calls.iter().all(|i| covered.contains(i));
+            if known {
+                dropped += if d.severity == Severity::High { 50 } else { 40 };
+            }
+            !known
+        });
+        found.score -= dropped;
+        let Some(start) = found.findings.iter().map(|d| d.first_ms).min() else { continue };
+        let end = found.findings.iter().flat_map(|d| &d.calls).map(|&i| calls[i].time_ms).max().unwrap_or(start);
+        let flagged: HashSet<usize> = found.findings.iter().flat_map(|d| d.calls.iter().copied()).collect();
+        // A login that worked during or right after the attempts is what matters most.
+        let members: Vec<usize> = idx
+            .into_iter()
+            .filter(|i| {
+                let call = &calls[*i];
+                flagged.contains(i)
+                    || (call.ok() && call.effect == Effect::Login && (start..=end + 10 * MINUTE).contains(&call.time_ms))
+            })
+            .collect();
+        let note = "This is the account that was targeted. The calls can come from different callers".to_string();
+        let key = format!("account:{}:{value}", kind.label());
+        out.push_source(key, value.to_string(), true, members, found, vec![note], calls);
+    }
+}
+
+/// The most calls that fit in one window of this length.
+fn busiest(calls: &[Call], at: &[usize], window: i64) -> Vec<usize> {
+    let (mut from, mut best) = (0, 0..0);
+    for to in 0..at.len() {
+        while calls[at[to]].time_ms - calls[at[from]].time_ms > window {
+            from += 1;
+        }
+        if to + 1 - from > best.len() {
+            best = from..to + 1;
+        }
+    }
+    at[best].to_vec()
 }
 
 /// Failed logins stay in one cluster while the gap between them is at most [`AUTH_GAP`].
@@ -1103,8 +1324,14 @@ pub fn outcomes(calls: &[Call], idx: &[usize]) -> String {
     }
     let mut list: Vec<_> = counts.into_iter().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let parts: Vec<String> =
-        list.iter().take(4).map(|(s, n)| format!("{} returned {s}", format_count(*n))).collect();
+    let parts: Vec<String> = list
+        .iter()
+        .take(4)
+        .map(|(s, n)| match s {
+            0 => format!("{} had no response in the logs", format_count(*n)),
+            _ => format!("{} returned {s}", format_count(*n)),
+        })
+        .collect();
     format!("{}.", parts.join(", "))
 }
 
@@ -1347,6 +1574,105 @@ pub(crate) mod tests {
         }
         let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
         assert!(analyze(&entries, None).sources.iter().all(|s| !s.suspicious()));
+    }
+
+    fn inv(lines: &[String]) -> Investigation {
+        analyze(&parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries, None)
+    }
+
+    /// Adds properties to a line made by [`line`].
+    fn with(line: String, extra: &str) -> String {
+        line.replacen("\"Elapsed\":5.0", &format!("\"Elapsed\":5.0,{extra}"), 1)
+    }
+
+    fn titles(inv: &Investigation) -> Vec<&str> {
+        inv.findings.iter().map(|f| f.title.as_str()).collect()
+    }
+
+    #[test]
+    fn body_attacks_are_reported_by_field_and_never_by_value() {
+        let body = r#""RequestBody":"{\"filter\":{\"name\":\"zz9' or 1=1--\"}}""#;
+        let found = inv(&[with(line(1, "POST", "/Api/Search/Find", 200, Some("203.0.113.5")), body)]);
+        assert_eq!(found.findings[0].severity, Severity::High);
+        assert!(found.findings[0].detail.contains("in the request body, in filter.name"), "{}", found.findings[0].detail);
+        assert!(!format!("{:?}", (&found.findings, &found.sources)).contains("zz9"));
+    }
+
+    #[test]
+    fn an_attack_tool_alone_is_a_weak_sign() {
+        let found = inv(&[with(line(1, "GET", "/Api/Home", 200, Some("203.0.113.5")), "\"UserAgent\":\"sqlmap/1.8\"")]);
+        assert_eq!(titles(&found), vec!["Attack tool"]);
+        let incident = found.reviewed(&Marks::default());
+        assert!(incident.sources.is_empty());
+        assert_eq!(incident.weak.len(), 1);
+        let mut marks = Marks::default();
+        marks.set_verdict("ip:203.0.113.5", Some(Verdict::Legitimate));
+        assert!(found.reviewed(&marks).weak.is_empty());
+    }
+
+    #[test]
+    fn slow_login_attacks_are_found_for_a_source_and_for_an_account() {
+        let fail = |n: u32, ip: &str, user: &str| line(n * 7200, "POST", &format!("/Auth/Account/Login?username={user}"), 400, Some(ip));
+        let day = |line: String| line.replace("2026-01-05T", "2026-01-06T").replace("\"r", "\"next-r");
+        // Two hours apart, so no two failures fall in one cluster.
+        let at = |n: u32, ip: &str, user: &str| if n < 9 { fail(n, ip, user) } else { day(fail(n - 9, ip, user)) };
+        let one: Vec<String> = (0..12).map(|n| at(n, "203.0.113.5", &format!("user{n}"))).collect();
+        let found = inv(&one);
+        assert_eq!(titles(&found), vec!["Slow login attack"]);
+        assert!(found.sources[0].suspicious());
+
+        let spread: Vec<String> = (0..12).map(|n| at(n, &format!("203.0.113.{n}"), "jane")).collect();
+        let found = inv(&spread);
+        assert_eq!(found.sources.len(), 1);
+        assert_eq!((found.sources[0].key.as_str(), found.sources[0].suspicious()), ("account:Email or username:jane", true));
+
+        // Someone who mistypes now and then, but logs in more often.
+        let mut normal: Vec<String> = (0..12).map(|n| at(n, "203.0.113.5", "jane")).collect();
+        normal.extend((0..12).map(|n| at(n, "203.0.113.5", "jane").replace("\"StatusCode\":400", "\"StatusCode\":200").replace(":00+", ":30+")));
+        let found = inv(&normal);
+        assert!(!titles(&found).contains(&"Slow login attack") && found.sources.iter().all(|s| !s.suspicious()));
+        assert!(inv(&[fail(0, "203.0.113.5", "jane"), fail(1, "203.0.113.5", "jane")]).findings.is_empty());
+    }
+
+    #[test]
+    fn otp_abuse_needs_many_in_a_short_time() {
+        let otp = |n: u32, gap: u32, name: &str, status: i64, ip: &str| {
+            with(line(n * gap, "POST", &format!("/Auth/Account/{name}"), status, Some(ip)), "\"RequestBody\":\"{\\\"email\\\":\\\"jane@example.com\\\"}\"")
+        };
+        let sent: Vec<String> = (0..12).map(|n| otp(n, 30, "ResendOtpSms", 200, "203.0.113.5")).collect();
+        let found = inv(&sent);
+        let reported = titles(&found).iter().filter(|t| **t == "Many OTP requests").count();
+        assert_eq!((reported, found.sources.len()), (1, 1), "the account is not reported again");
+        assert!(found.sources[0].suspicious());
+
+        let guesses: Vec<String> = (0..7).map(|n| otp(n, 60, "LoginVerifyOtp", 500, &format!("203.0.113.{n}"))).collect();
+        assert_eq!(titles(&inv(&guesses)), vec!["OTP guessing"]);
+
+        let slow: Vec<String> = (0..12).map(|n| otp(n, 1000, "ResendOtpSms", 200, "203.0.113.5")).collect();
+        let missing: Vec<String> = (0..12).map(|n| otp(n, 90, "SendTestOtp", 404, "203.0.113.5")).collect();
+        let mistyped: Vec<String> = (0..2).map(|n| otp(n, 30, "LoginVerifyOtp", 500, "203.0.113.5")).collect();
+        for lines in [slow, missing, mistyped] {
+            assert!(inv(&lines).findings.iter().all(|f| !f.title.contains("OTP")), "{:?}", titles(&inv(&lines)));
+        }
+    }
+
+    #[test]
+    fn security_events_become_findings_and_unknown_ones_stay_weak() {
+        let event = |n: u32, kind: &str| {
+            with(line(n * 60, "GET", &format!("/Api/Clients{n}"), 0, Some("203.0.113.5")), &format!("\"Collection\":\"security_events\",\"Operation\":\"{kind}\""))
+        };
+        let few = inv(&[event(0, "authentication.failed"), event(1, "account.locked"), event(2, "authorization.permit")]);
+        assert_eq!(few.findings.len(), 2);
+        assert!(few.sources.iter().all(|s| !s.suspicious()));
+        assert_eq!(few.reviewed(&Marks::default()).weak.len(), 2);
+
+        let many: Vec<String> = (0..12).map(|n| event(n, "authentication.failed")).collect();
+        let found = inv(&many);
+        assert!(found.sources[0].suspicious());
+        let incident = found.reviewed(&Marks::default());
+        assert!(incident.steps.is_empty() && incident.last_ms > incident.first_ms);
+        let unknown: Vec<String> = (0..60).map(|n| event(n, "account.locked")).collect();
+        assert!(inv(&unknown).sources.iter().all(|s| !s.suspicious()));
     }
 
     #[test]

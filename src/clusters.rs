@@ -91,6 +91,8 @@ pub struct ErrorCluster {
     pub trend: Trend,
     /// Failed requests over the loaded period.
     pub history: [usize; HISTORY],
+    /// When each failed request happened, oldest first.
+    pub times: Vec<i64>,
     /// [`EventSet`] keys.
     pub requests: Arc<HashSet<String>>,
     pub sample_id: usize,
@@ -171,6 +173,7 @@ pub fn cluster_errors(entries: &[LogEntry], calls: &[Call]) -> Vec<ErrorCluster>
                 last_ms: times.last().copied().unwrap_or(0),
                 trend: trend(&times, start, end),
                 history,
+                times,
                 sample_id: last.event,
                 requests: Arc::new(members.into_iter().map(|(key, _)| key).collect()),
             }

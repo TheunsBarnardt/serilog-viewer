@@ -1,3 +1,4 @@
+mod alerts;
 mod analytics;
 mod attack_map;
 mod charts;
@@ -7,6 +8,7 @@ mod data_grid;
 mod data_table;
 mod detail;
 mod errors_view;
+mod event_report;
 mod evidence;
 mod export_pdf;
 mod export_xlsx;
@@ -17,6 +19,7 @@ mod incident_report;
 mod investigate;
 mod investigate_view;
 mod json_view;
+mod known_errors;
 mod load;
 mod marks;
 mod blackbox_crypto;
@@ -34,10 +37,12 @@ mod stats;
 mod ui;
 mod watch;
 
+use crate::alerts::{Alert, AlertBar, Page, Snapshot, Tracker};
 use crate::analytics::AnalyticsPage;
 use crate::charts::{BarChart, CallHeatmapChart};
 use crate::detail::EventDetailPage;
 use crate::errors_view::ErrorsPage;
+use crate::event_report::{build_event_report, default_event_pdf_name, write_event_pdf};
 use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, ErrorReport, SummaryExport};
 use crate::filter::{filter_indices, LogFilters};
 use serde_json::Value as JsonValue;
@@ -52,11 +57,11 @@ use crate::mongo::{
 };
 use crate::model::LogEntry;
 use crate::prefs::{
-    load_log_setup, load_ui_prefs, load_watch_rules, save_ui_prefs, LogSetup, SavedFilters, SavedView,
+    load_log_setup, load_ui_prefs, load_watch_rules, save_log_setup, save_ui_prefs, LogSetup,
+    SavedFilters, SavedView,
 };
-use crate::setup::SetupPage;
+use crate::setup::{PresetDayPicker, SetupPage};
 use crate::sources::{preview_source, resolve_log_setup};
-use crate::watch::compute_watch_matches;
 use crate::stats::{compute, Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
 use crate::ui::{
     format_count, Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle,
@@ -102,6 +107,7 @@ const MAIN_CSS: &str = include_str!("../assets/main.css");
 const APEXCHARTS_JS: &str = include_str!("../assets/js/apexcharts.min.js");
 const CHART_INIT_JS: &str = include_str!("../assets/js/chart_init.js");
 const ATTACK_MAP_JS: &str = include_str!("../assets/js/attack_map.js");
+const BACKGROUND_JS: &str = include_str!("../assets/js/background_updates.js");
 
 #[component]
 fn BundledAssets() -> Element {
@@ -110,6 +116,7 @@ fn BundledAssets() -> Element {
         document::Script { { APEXCHARTS_JS } }
         document::Script { { CHART_INIT_JS } }
         document::Script { { ATTACK_MAP_JS } }
+        document::Script { { BACKGROUND_JS } }
     }
 }
 
@@ -137,6 +144,13 @@ struct AppData {
     grid_columns: Arc<Vec<crate::grid_view::SerilogColumn>>,
     skipped_samples: Vec<crate::parse::SkippedLine>,
     include_mongo: bool,
+    /// Stays the same while live tail adds events. Alerts compare with the start of a load.
+    load_id: u64,
+}
+
+fn new_load_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[component]
@@ -157,7 +171,6 @@ fn App() -> Element {
     let mut follow_tail = use_signal(|| true);
     let mut new_errors = use_signal(|| 0usize);
     let mut last_error_count = use_signal(|| 0usize);
-    let mut last_watch_matches = use_signal(|| 0usize);
     let mut follow_tick = use_signal(|| 0u32);
     let mut show_skipped = use_signal(|| false);
     let mut pending_folder = use_signal(|| None::<PathBuf>);
@@ -171,6 +184,10 @@ fn App() -> Element {
     let investigate = use_investigate_state();
     let mut analysis = use_signal(|| None::<Analysis>);
     let mut analysing = use_signal(|| false);
+    let mut known_errors = use_signal(crate::known_errors::Statuses::new);
+    let tracker = use_hook(|| Arc::new(std::sync::Mutex::new(Tracker::default())));
+    let mut alerts = use_signal(Vec::<Alert>::new);
+    let mut alerts_enabled = use_signal(|| load_ui_prefs().alerts_enabled);
 
     use_effect(move || {
         if startup_done() {
@@ -183,7 +200,6 @@ fn App() -> Element {
                 apply_setup_load(
                     &mut data,
                     &mut selected_id,
-                    &mut view,
                     &mut status,
                     &mut loading,
                     &mut loaded_from_setup,
@@ -223,7 +239,6 @@ fn App() -> Element {
                     &mut selected_id,
                     &mut new_errors,
                     &mut last_error_count,
-                    &mut last_watch_matches,
                     &mut follow_tick,
                     &mut last_updated,
                 )
@@ -299,15 +314,10 @@ fn App() -> Element {
                 grid_columns: Arc::new(grid_columns),
                 skipped_samples: app.skipped_samples,
                 include_mongo: app.include_mongo,
+                load_id: app.load_id,
             }));
             status.set(format!("Trace lookup added {added} Blackbox event(s)."));
         });
-    });
-
-    use_effect(move || {
-        if view() == AppView::Errors && new_errors() > 0 {
-            new_errors.set(0);
-        }
     });
 
     use_effect(move || {
@@ -331,6 +341,9 @@ fn App() -> Element {
     // Indices only — never clone LogEntry for the filtered set.
     // Events filters stay on Events / Event analysis. Other screens use every loaded event.
     let mut filtered_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
+    // Which loaded buffer `filtered_indices` belongs to. After a reload the
+    // previous index list can still be on screen for one frame.
+    let mut filtered_source = use_signal(|| None::<Arc<Vec<LogEntry>>>);
     let mut all_indices = use_signal(|| Arc::new(Vec::<usize>::new()));
     let mut aggregates = use_signal(|| Arc::new(Aggregates::default()));
     let mut filter_gen = use_signal(|| 0u64);
@@ -377,7 +390,7 @@ fn App() -> Element {
                         });
                     }
                     "j" | "k" => {
-                        let ids = filtered_indices();
+                        let ids = current_event_indices(data(), filtered_source(), filtered_indices());
                         if ids.is_empty() { continue; }
                         let pos = selected_id().and_then(|id| ids.iter().position(|&i| i == id));
                         let next = match pos {
@@ -388,7 +401,7 @@ fn App() -> Element {
                         selected_id.set(Some(ids[next]));
                     }
                     "Enter" => {
-                        if view() == AppView::Events && selected_id().is_some_and(|id| filtered_indices().contains(&id)) {
+                        if view() == AppView::Events && selected_id().is_some_and(|id| current_event_indices(data(), filtered_source(), filtered_indices()).contains(&id)) {
                             event_open.set(true);
                         }
                     }
@@ -425,6 +438,7 @@ fn App() -> Element {
     use_effect(move || {
         let Some(app) = data() else {
             filtered_indices.set(Arc::new(Vec::new()));
+            filtered_source.set(None);
             aggregates.set(Arc::new(Aggregates::default()));
             stats_key.set(None);
             return;
@@ -438,6 +452,7 @@ fn App() -> Element {
         filter_gen.set(gen);
         if next_filters.is_passthrough() {
             filtered_indices.set(Arc::new((0..entries.len()).collect()));
+            filtered_source.set(Some(entries.clone()));
         }
         spawn(async move {
             let entries_for_filter = entries.clone();
@@ -451,6 +466,7 @@ fn App() -> Element {
                 return;
             }
             filtered_indices.set(indices);
+            filtered_source.set(Some(entries));
         });
     });
 
@@ -471,13 +487,14 @@ fn App() -> Element {
         });
     });
 
-    // Investigate and Errors share one analysis, made when either is first opened.
+    // Investigate and Errors share one analysis. It starts as soon as logs are loaded,
+    // so Investigate can raise an alert even before that page is opened.
     use_effect(move || {
-        if !matches!(view(), AppView::Investigate | AppView::Errors) || analysing() {
+        if analysing() {
             return;
         }
         let edge = (investigate.edge)();
-        let Some(entries) = data.read().as_ref().map(|app| app.entries.clone()) else {
+        let Some((entries, load_id)) = data.read().as_ref().map(|app| (app.entries.clone(), app.load_id)) else {
             analysis.set(None);
             return;
         };
@@ -485,15 +502,50 @@ fn App() -> Element {
             return;
         }
         analysing.set(true);
+        let tracker = tracker.clone();
         spawn(async move {
-            let done = tokio::task::spawn_blocking(move || Analysis::run(entries, edge)).await;
+            let done = tokio::task::spawn_blocking(move || Analysis::run_and_learn(entries, edge)).await;
             match done {
-                Ok(result) => analysis.set(Some(result)),
+                Ok(result) => {
+                    known_errors.set(result.known.clone());
+                    analysis.set(Some(result.clone()));
+                    // Read after the analysis, so a mark or rule changed in the meantime counts.
+                    let marks = investigate.marks.peek().clone();
+                    let new = tokio::task::spawn_blocking(move || {
+                        let rules = load_watch_rules();
+                        tracker.lock().unwrap_or_else(|e| e.into_inner()).observe(&Snapshot {
+                            load_id,
+                            entries: &result.entries,
+                            inv: &result.inv,
+                            clusters: &result.clusters,
+                            known: &result.known,
+                            marks: &marks,
+                            rules: &rules,
+                        })
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let same_load = data.peek().as_ref().is_some_and(|app| app.load_id == load_id);
+                    if !new.is_empty() && same_load && *alerts_enabled.peek() {
+                        crate::alerts::merge(&mut alerts.write(), new.clone());
+                        // The bar in the app shows the same, so a failure here loses nothing.
+                        let shown = tokio::task::spawn_blocking(move || crate::alerts::notify(&new)).await;
+                        if let Ok(Err(e)) = shown {
+                            status.set(e);
+                        }
+                    }
+                }
                 Err(e) => status.set(format!("Analysis failed: {e}")),
             }
             // Runs the effect again, in case new events arrived in the meantime.
             analysing.set(false);
         });
+    });
+    // Alerts are about the logs on screen, so they go when other logs are loaded.
+    let shown_load = use_memo(move || data.read().as_ref().map(|app| app.load_id));
+    use_effect(move || {
+        let _ = shown_load();
+        alerts.write().clear();
     });
     // Open an event found by the analysis. New events may have shifted the list since then.
     let mut open_found = move |_from: AppView, id: usize| {
@@ -604,6 +656,21 @@ fn App() -> Element {
 
     let file_count = data().map(|d| d.files.len()).unwrap_or(0);
     let event_count = data().map(|d| d.entries.len()).unwrap_or(0);
+    // Keep a count on Errors after the page is opened. Groups match the Errors page;
+    // until that analysis finishes, count Error and Fatal events so the badge is not blank.
+    let error_badge = analysis().map(|a| a.clusters.len()).unwrap_or_else(|| {
+        data().as_ref().map(|app| {
+            app.entries
+                .iter()
+                .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
+                .count()
+        }).unwrap_or(0)
+    });
+    let error_badge_title = if analysis().is_some() {
+        "Error groups in the loaded logs"
+    } else {
+        "Error and Fatal events in the loaded logs"
+    };
     let last_updated_label = last_updated()
         .map(|ts| format_last_updated(ts, tz_offset()))
         .unwrap_or_default();
@@ -643,10 +710,18 @@ fn App() -> Element {
                         icon: "errors",
                         label: "Errors",
                         active: view() == AppView::Errors && !event_open(),
-                        badge: new_errors(),
+                        badge: error_badge,
+                        badge_title: error_badge_title,
                         on_click: move |_| go(AppView::Errors),
                     }
-                    NavItem { icon: "investigate", label: "Investigate", active: view() == AppView::Investigate && !event_open(), on_click: move |_| go(AppView::Investigate) }
+                    NavItem {
+                        icon: "investigate",
+                        label: "Investigate",
+                        active: view() == AppView::Investigate && !event_open(),
+                        badge: analysis().map(|a| a.inv.reviewed(&investigate.marks.read()).findings.len()).unwrap_or(0),
+                        badge_title: "Attack findings still under review",
+                        on_click: move |_| go(AppView::Investigate),
+                    }
                     NavItem { icon: "analytics", label: "Analytics", active: view() == AppView::Analytics && !event_open(), on_click: move |_| go(AppView::Analytics) }
                     NavItem { icon: "watch", label: "Watch", active: view() == AppView::Watch && !event_open(), on_click: move |_| go(AppView::Watch) }
                     NavItem { icon: "setup", label: "Setup", active: view() == AppView::Setup && !event_open(), on_click: move |_| go(AppView::Setup) }
@@ -677,12 +752,45 @@ fn App() -> Element {
                         let _ = prefs_tick();
                         load_log_setup().has_enabled_sources()
                     },
+                    preset_day: {
+                        let _ = prefs_tick();
+                        let today = chrono::Local::now().date_naive();
+                        load_log_setup()
+                            .selected_day(today)
+                            .format("%Y-%m-%d")
+                            .to_string()
+                    },
+                    on_preset_day: move |value: String| {
+                        let today = chrono::Local::now().date_naive();
+                        let Some(day) = chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok() else {
+                            return;
+                        };
+                        let mut setup = load_log_setup();
+                        if setup.is_selected_day(day, today) {
+                            return;
+                        }
+                        setup.set_selected_day(day, today);
+                        save_log_setup(&setup);
+                        prefs_tick.set(prefs_tick() + 1);
+                        spawn(async move {
+                            apply_setup_load(
+                                &mut data,
+                                &mut selected_id,
+                                &mut status,
+                                &mut loading,
+                                &mut loaded_from_setup,
+                                &mut folder_tail,
+                                &mut fetched_trace,
+                                &mut last_updated,
+                            )
+                            .await;
+                        });
+                    },
                     on_load_presets: move |_| {
                         spawn(async move {
                             apply_setup_load(
                                 &mut data,
                                 &mut selected_id,
-                                &mut view,
                                 &mut status,
                                 &mut loading,
                                 &mut loaded_from_setup,
@@ -711,7 +819,7 @@ fn App() -> Element {
                                 }
                                 loaded_from_setup.set(false);
                                 folder_tail.set(None);
-                                apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
+                                apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
                             } else {
                                 loading.set(false);
                                 status.set("Open cancelled.".into());
@@ -759,7 +867,6 @@ fn App() -> Element {
                                 &mut selected_id,
                                 &mut new_errors,
                                 &mut last_error_count,
-                                &mut last_watch_matches,
                                 &mut follow_tick,
                                 &mut last_updated,
                             )
@@ -774,7 +881,6 @@ fn App() -> Element {
                                 apply_setup_load(
                                     &mut data,
                                     &mut selected_id,
-                                    &mut view,
                                     &mut status,
                                     &mut loading,
                                     &mut loaded_from_setup,
@@ -797,7 +903,7 @@ fn App() -> Element {
                         }
                         spawn(async move {
                             loading.set(true);
-                            apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
+                            apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
                         });
                     },
                     div { class: "btn-group", role: "group", "aria-label": "Live tail",
@@ -867,6 +973,25 @@ fn App() -> Element {
                                     },
                                 }
                             }
+                            label {
+                                class: "menu-field",
+                                title: "Tells you about new high findings, new or returning errors and Watch rules while Live is on. Also when this window is minimised",
+                                span { "Alerts" }
+                                input {
+                                    r#type: "checkbox",
+                                    checked: alerts_enabled(),
+                                    onchange: move |e| {
+                                        let next = e.checked();
+                                        alerts_enabled.set(next);
+                                        if !next {
+                                            alerts.write().clear();
+                                        }
+                                        let mut prefs = load_ui_prefs();
+                                        prefs.alerts_enabled = next;
+                                        save_ui_prefs(&prefs);
+                                    },
+                                }
+                            }
                         }
                         button {
                             class: "menu-item",
@@ -877,6 +1002,14 @@ fn App() -> Element {
                     if redact() {
                         span { class: "stat-pill on", title: "Secrets are masked. Change this in Options", "Redacted" }
                     }
+                }
+                AlertBar {
+                    alerts,
+                    on_open: move |page| go(match page {
+                        Page::Investigate => AppView::Investigate,
+                        Page::Errors => AppView::Errors,
+                        Page::Watch => AppView::Watch,
+                    }),
                 }
 
                 div {
@@ -904,7 +1037,7 @@ fn App() -> Element {
                                 }
                                 spawn(async move {
                                     loading.set(true);
-                                    apply_load(paths, &mut data, &mut selected_id, &mut view, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
+                                    apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
                                 });
                             },
                         }
@@ -916,13 +1049,13 @@ fn App() -> Element {
                     } else if view() == AppView::Setup {
                         SetupPage {
                             loading: loading(),
+                            prefs_tick: prefs_tick(),
                             last_dir,
                             on_load: move |_| {
                                 spawn(async move {
                                     apply_setup_load(
                                         &mut data,
                                         &mut selected_id,
-                                        &mut view,
                                         &mut status,
                                         &mut loading,
                                         &mut loaded_from_setup,
@@ -945,7 +1078,11 @@ fn App() -> Element {
                             SerilogDataGridPanel {
                                 entries: app.entries.clone(),
                                 columns: app.grid_columns.clone(),
-                                indices: filtered_indices(),
+                                indices: current_event_indices(
+                                    data(),
+                                    filtered_source(),
+                                    filtered_indices(),
+                                ),
                                 loaded_count: app.entries.len(),
                                 selected_id: selected_id(),
                                 filters: filters(),
@@ -1016,6 +1153,7 @@ fn App() -> Element {
                             AppView::Errors => rsx! {
                                 ErrorsPage {
                                     analysis: analysis(),
+                                    known: known_errors,
                                     marks: investigate.marks,
                                     redact: redact(),
                                     tz: tz_offset(),
@@ -1023,6 +1161,15 @@ fn App() -> Element {
                                     on_investigate: move |_| {
                                         event_open.set(false);
                                         view.set(AppView::Investigate);
+                                    },
+                                    on_fixed: move |(fingerprint, fixed): (String, bool)| {
+                                        let now = fixed.then(|| chrono::Utc::now().timestamp_millis());
+                                        match crate::known_errors::set_fixed(&fingerprint, now) {
+                                            Ok(()) => {
+                                                known_errors.write().insert(fingerprint, crate::known_errors::Status { known: None, fixed_ms: now });
+                                            }
+                                            Err(e) => status.set(e),
+                                        }
                                     },
                                     on_filter: move |f: LogFilters| {
                                         filters.set(f);
@@ -1193,7 +1340,6 @@ fn App() -> Element {
                                             apply_setup_load(
                                                 &mut data,
                                                 &mut selected_id,
-                                                &mut view,
                                                 &mut status,
                                                 &mut loading,
                                                 &mut loaded_from_setup,
@@ -1238,7 +1384,11 @@ fn App() -> Element {
                                     entries: app.entries.clone(),
                                     corr_index: app.corr_index.clone(),
                                     event_id: id,
-                                    filtered_indices: filtered_indices(),
+                                    filtered_indices: current_event_indices(
+                                        data(),
+                                        filtered_source(),
+                                        filtered_indices(),
+                                    ),
                                     search: filters().search,
                                     redact: redact(),
                                     on_close: move |_| event_open.set(false),
@@ -1259,6 +1409,17 @@ fn App() -> Element {
                                             let corr_index = corr_index.clone();
                                             spawn(async move {
                                                 export_trace_csv(entries, corr_index, id).await;
+                                            });
+                                        }
+                                    },
+                                    on_export_pdf: {
+                                        let entries = app.entries.clone();
+                                        let corr_index = app.corr_index.clone();
+                                        move |id| {
+                                            let entries = entries.clone();
+                                            let corr_index = corr_index.clone();
+                                            spawn(async move {
+                                                export_event_pdf(entries, corr_index, id, status).await;
                                             });
                                         }
                                     },
@@ -1301,7 +1462,6 @@ async fn apply_load(
     paths: Vec<PathBuf>,
     data: &mut Signal<Option<AppData>>,
     selected_id: &mut Signal<Option<usize>>,
-    view: &mut Signal<AppView>,
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
     fetched_trace: &mut Signal<Option<String>>,
@@ -1339,7 +1499,6 @@ async fn apply_load(
     };
     status.set(msg);
     selected_id.set(None);
-    view.set(AppView::Overview);
     let corr_index = Arc::new(stats::build_corr_index(&result.entries));
     let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
     data.set(Some(AppData {
@@ -1352,10 +1511,29 @@ async fn apply_load(
         grid_columns,
         skipped_samples: result.skipped_samples,
         include_mongo: false,
+        load_id: new_load_id(),
     }));
     fetched_trace.set(None);
     last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
+}
+
+/// Indices that belong to the events currently on screen. A reload can replace
+/// the buffer before the filter task writes a matching index list.
+fn current_event_indices(
+    data: Option<AppData>,
+    source: Option<Arc<Vec<LogEntry>>>,
+    indices: Arc<Vec<usize>>,
+) -> Arc<Vec<usize>> {
+    let Some(app) = data else {
+        return Arc::new(Vec::new());
+    };
+    match source {
+        Some(src) if Arc::ptr_eq(&app.entries, &src) => {
+            crate::grid_view::indices_in_range(app.entries.len(), indices)
+        }
+        _ => Arc::new((0..app.entries.len()).collect()),
+    }
 }
 
 fn skipped_note(lines: usize, duplicates: usize) -> String {
@@ -1382,7 +1560,6 @@ async fn run_live_refresh(
     selected_id: &mut Signal<Option<usize>>,
     new_errors: &mut Signal<usize>,
     last_error_count: &mut Signal<usize>,
-    last_watch_matches: &mut Signal<usize>,
     follow_tick: &mut Signal<u32>,
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
@@ -1408,7 +1585,6 @@ async fn run_live_refresh(
         status,
         new_errors,
         last_error_count,
-        last_watch_matches,
         last_updated,
     )
     .await;
@@ -1457,20 +1633,12 @@ fn resolve_tail_paths(
         .collect()
 }
 
-fn watch_match_total(entries: &[LogEntry]) -> usize {
-    compute_watch_matches(entries, &load_watch_rules())
-        .iter()
-        .map(|s| s.match_count)
-        .sum()
-}
-
 async fn apply_tail_refresh(
     paths: Vec<PathBuf>,
     data: &mut Signal<Option<AppData>>,
     status: &mut Signal<String>,
     new_errors: &mut Signal<usize>,
     last_error_count: &mut Signal<usize>,
-    last_watch_matches: &mut Signal<usize>,
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) -> TailOutcome {
     let Some(app) = data() else {
@@ -1609,11 +1777,6 @@ async fn apply_tail_refresh(
         .iter()
         .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
         .count();
-    let before_watch = if last_watch_matches() == 0 {
-        watch_match_total(&app.entries)
-    } else {
-        last_watch_matches()
-    };
     let after_errors = result
         .entries
         .iter()
@@ -1627,14 +1790,6 @@ async fn apply_tail_refresh(
             result.entries.len()
         ));
     }
-    let after_watch = watch_match_total(&result.entries);
-    if after_watch > before_watch {
-        status.set(format!(
-            "Watch: {} new matching call(s).",
-            after_watch - before_watch
-        ));
-    }
-    last_watch_matches.set(after_watch);
     last_error_count.set(after_errors);
     let corr_index = Arc::new(stats::build_corr_index(&result.entries));
     let grid_columns = Arc::new(crate::grid_view::merge_serilog_columns(
@@ -1642,13 +1797,13 @@ async fn apply_tail_refresh(
         &result.entries,
     ));
     let grew = result.entries.len() > before || next_files != prev_files;
-    if mongo_added > 0 && after_errors <= before_errors && after_watch <= before_watch {
+    if mongo_added > 0 && after_errors <= before_errors {
         status.set(format!(
             "Blackbox data changed: {} new event(s), {} loaded.",
             mongo_added,
             result.entries.len()
         ));
-    } else if grew && after_errors <= before_errors && after_watch <= before_watch {
+    } else if grew && after_errors <= before_errors {
         status.set(format!(
             "Loaded {} event(s) from {} source(s) ({}).",
             result.entries.len(),
@@ -1666,6 +1821,7 @@ async fn apply_tail_refresh(
         grid_columns,
         skipped_samples: result.skipped_samples,
         include_mongo,
+        load_id: app.load_id,
     }));
     TailOutcome { grew }
 }
@@ -1712,6 +1868,39 @@ async fn export_clusters_csv(clusters: Vec<crate::clusters::ErrorCluster>, tz: i
         Ok(()) => format!("Saved {}", handle.path().display()),
         Err(e) => format!("Could not save the export: {e}"),
     })
+}
+
+async fn export_event_pdf(
+    entries: Arc<Vec<LogEntry>>,
+    corr_index: Arc<std::collections::HashMap<String, Vec<usize>>>,
+    event_id: usize,
+    mut status: Signal<String>,
+) {
+    let redact = load_ui_prefs().redact_secrets;
+    let Some(report) = build_event_report(&entries, &corr_index, event_id, redact) else {
+        status.set("Could not build the Event analysis PDF.".into());
+        return;
+    };
+    status.set("Choose where to save the Event analysis PDF…".into());
+    let dialog = rfd::AsyncFileDialog::new()
+        .add_filter("PDF", &["pdf"])
+        .set_file_name(&default_event_pdf_name(&report))
+        .set_title("Export Event analysis PDF");
+    let Some(handle) = dialog.save_file().await else {
+        status.set("PDF export cancelled.".into());
+        return;
+    };
+    let path = handle.path().to_path_buf();
+    status.set("Writing Event analysis PDF…".into());
+    let result = tokio::task::spawn_blocking(move || write_event_pdf(&path, &report).map(|_| path)).await;
+    match result {
+        Ok(Ok(saved)) => {
+            status.set(format!("Event analysis PDF saved: {}", saved.display()));
+            let _ = webbrowser::open(&saved.display().to_string());
+        }
+        Ok(Err(err)) => status.set(err),
+        Err(err) => status.set(format!("PDF export failed: {err}")),
+    }
 }
 
 async fn export_trace_csv(
@@ -1856,7 +2045,6 @@ fn SkippedInspector(
 async fn apply_setup_load(
     data: &mut Signal<Option<AppData>>,
     selected_id: &mut Signal<Option<usize>>,
-    view: &mut Signal<AppView>,
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
     loaded_from_setup: &mut Signal<bool>,
@@ -1865,7 +2053,7 @@ async fn apply_setup_load(
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     loading.set(true);
-    status.set("Finding the latest logs in preset folders…".into());
+    status.set("Finding preset logs…".into());
     let setup = load_log_setup();
     let setup_for_files = setup.clone();
     let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup_for_files))
@@ -1951,7 +2139,6 @@ async fn apply_setup_load(
     };
     status.set(msg);
     selected_id.set(None);
-    view.set(AppView::Overview);
     fetched_trace.set(None);
     let corr_index = Arc::new(stats::build_corr_index(&result.entries));
     let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
@@ -1965,6 +2152,7 @@ async fn apply_setup_load(
         grid_columns,
         skipped_samples: result.skipped_samples,
         include_mongo: mongo_enabled,
+        load_id: new_load_id(),
     }));
     last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
@@ -1978,6 +2166,8 @@ fn Toolbar(
     file_count: usize,
     page_title: String,
     has_presets: bool,
+    preset_day: String,
+    on_preset_day: EventHandler<String>,
     on_open_files: EventHandler<()>,
     on_open_folder: EventHandler<()>,
     on_load_presets: EventHandler<()>,
@@ -1985,6 +2175,9 @@ fn Toolbar(
     on_refresh: EventHandler<()>,
     children: Element,
 ) -> Element {
+    let today = chrono::Local::now().date_naive();
+    let selected_day = chrono::NaiveDate::parse_from_str(&preset_day, "%Y-%m-%d").unwrap_or(today);
+    let next_disabled = selected_day >= today;
     rsx! {
         header { class: if loading { "topbar loading" } else { "topbar" },
             div { class: "page-heading",
@@ -1994,6 +2187,25 @@ fn Toolbar(
                     if !last_updated.is_empty() {
                         span { class: "last-updated", "Updated {last_updated}" }
                     }
+                }
+            }
+            if has_presets {
+                PresetDayPicker {
+                    date_value: preset_day.clone(),
+                    disabled: loading,
+                    next_disabled,
+                    on_prev: move |_| {
+                        let day = selected_day.pred_opt().unwrap_or(selected_day);
+                        on_preset_day.call(day.format("%Y-%m-%d").to_string());
+                    },
+                    on_next: move |_| {
+                        let day = selected_day.succ_opt().unwrap_or(selected_day);
+                        if day > today {
+                            return;
+                        }
+                        on_preset_day.call(day.format("%Y-%m-%d").to_string());
+                    },
+                    on_date: move |value: String| on_preset_day.call(value),
                 }
             }
             {children}
@@ -2040,6 +2252,7 @@ fn NavItem(
     active: bool,
     #[props(default)] disabled: bool,
     #[props(default)] badge: usize,
+    #[props(default = "Error groups in the loaded logs")] badge_title: &'static str,
     on_click: EventHandler<()>,
 ) -> Element {
     rsx! {
@@ -2052,7 +2265,7 @@ fn NavItem(
             Icon { name: icon }
             span { class: "nav-text", "{label}" }
             if badge > 0 {
-                span { class: "nav-badge", title: "New errors since you last opened this page", "{format_count(badge)}" }
+                span { class: "nav-badge", title: "{badge_title}", "{format_count(badge)}" }
             }
         }
     }

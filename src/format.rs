@@ -78,6 +78,11 @@ pub fn clock(ms: i64, tz_minutes: i32, date: bool) -> String {
     local.format(if date { "%-d %b %H:%M:%S" } else { "%H:%M:%S" }).to_string()
 }
 
+/// UTC day, counted from 1970.
+pub fn day_of(ms: i64) -> i64 {
+    ms.div_euclid(24 * 3_600_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -149,6 +149,7 @@ pub fn EventDetailPage(
     on_open: EventHandler<usize>,
     on_filter: EventHandler<crate::filter::LogFilters>,
     on_export_trace: EventHandler<usize>,
+    on_export_pdf: EventHandler<usize>,
 ) -> Element {
     let mut copied = use_signal(|| false);
     let mut show_all_related = use_signal(|| false);
@@ -262,6 +263,13 @@ pub fn EventDetailPage(
                     onclick: move |_| on_export_trace.call(event_id),
                     Icon { name: "download" }
                     "Export trace"
+                }
+                button {
+                    class: "btn",
+                    title: "Save a formatted PDF of this Event analysis",
+                    onclick: move |_| on_export_pdf.call(event_id),
+                    Icon { name: "download" }
+                    "Export PDF"
                 }
                 Menu { label: if copied() { "Copied" } else { "Copy" }, icon: "copy",
                     button {

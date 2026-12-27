@@ -1,5 +1,6 @@
 //! Persist Events grid UI preferences across launches.
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,6 +22,18 @@ pub struct WatchRule {
     pub statuses: Vec<i64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Alert only at this many calls within `within_minutes`. 0 = alert on every new match.
+    #[serde(default)]
+    pub at_least: usize,
+    #[serde(default)]
+    pub within_minutes: u32,
+}
+
+impl WatchRule {
+    /// Calls and minutes, when the rule has a limit.
+    pub fn limit(&self) -> Option<(usize, u32)> {
+        (self.at_least > 1 && self.within_minutes > 0).then_some((self.at_least, self.within_minutes))
+    }
 }
 
 fn default_true() -> bool {
@@ -37,6 +50,8 @@ pub fn default_watch_rules() -> Vec<WatchRule> {
             path: "*/Auth/Account/Login".into(),
             statuses: vec![400],
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         },
         WatchRule {
             id: "default-resend-otp".into(),
@@ -45,6 +60,8 @@ pub fn default_watch_rules() -> Vec<WatchRule> {
             path: "*ResendOtpSms*".into(),
             statuses: Vec::new(),
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         },
         WatchRule {
             id: "default-reset-password".into(),
@@ -53,6 +70,8 @@ pub fn default_watch_rules() -> Vec<WatchRule> {
             path: "*ResetPassword*".into(),
             statuses: Vec::new(),
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         },
         WatchRule {
             id: "default-token-auth".into(),
@@ -61,6 +80,8 @@ pub fn default_watch_rules() -> Vec<WatchRule> {
             path: "*TokenAuthenticate*".into(),
             statuses: Vec::new(),
             enabled: true,
+            at_least: 0,
+            within_minutes: 0,
         },
     ]
 }
@@ -97,6 +118,9 @@ pub struct UiPrefs {
     pub tz_offset_minutes: i32,
     #[serde(default = "default_true")]
     pub tail_enabled: bool,
+    /// Alerts for new findings, error groups and Watch rules.
+    #[serde(default = "default_true")]
+    pub alerts_enabled: bool,
 }
 
 fn default_tz_offset() -> i32 {
@@ -313,6 +337,42 @@ impl LogSetup {
     pub fn last_n_days_clamped(&self) -> u32 {
         self.last_n_days.clamp(1, 31)
     }
+
+    /// Calendar day shown by the preset date control.
+    pub fn selected_day(&self, today: NaiveDate) -> NaiveDate {
+        match self.period {
+            LoadPeriod::Yesterday => today.pred_opt().unwrap_or(today),
+            LoadPeriod::Date => self
+                .load_date
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                .unwrap_or(today),
+            LoadPeriod::Today
+            | LoadPeriod::LatestDay
+            | LoadPeriod::LastDays
+            | LoadPeriod::All => today,
+        }
+    }
+
+    /// Load one calendar day from the preset folders and MongoDB.
+    pub fn set_selected_day(&mut self, day: NaiveDate, today: NaiveDate) {
+        self.load_date = Some(day.format("%Y-%m-%d").to_string());
+        self.period = if day == today {
+            LoadPeriod::Today
+        } else {
+            LoadPeriod::Date
+        };
+    }
+
+    /// True when the current period already loads this single calendar day.
+    pub fn is_selected_day(&self, day: NaiveDate, today: NaiveDate) -> bool {
+        match self.period {
+            LoadPeriod::Today => day == today,
+            LoadPeriod::Yesterday => day == today.pred_opt().unwrap_or(today),
+            LoadPeriod::Date => self.selected_day(today) == day,
+            _ => false,
+        }
+    }
 }
 
 impl Default for UiPrefs {
@@ -330,6 +390,7 @@ impl Default for UiPrefs {
             redact_secrets: false,
             tz_offset_minutes: 120,
             tail_enabled: true,
+            alerts_enabled: true,
         }
     }
 }
@@ -552,6 +613,18 @@ mod tests {
     }
 
     #[test]
+    fn older_prefs_files_still_load() {
+        let prefs: UiPrefs = serde_json::from_str(
+            r#"{"watch_rules":[{"id":"a","name":"Failed logins","path":"*Login*","statuses":[400]}],"tail_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(prefs.alerts_enabled && !prefs.tail_enabled);
+        let rule = &prefs.watch_rules.unwrap()[0];
+        assert!(rule.enabled);
+        assert_eq!(rule.limit(), None);
+    }
+
+    #[test]
     fn load_period_parses_all() {
         assert_eq!(LoadPeriod::parse("all"), LoadPeriod::All);
         assert_eq!(LoadPeriod::All.as_str(), "all");
@@ -559,5 +632,25 @@ mod tests {
             serde_json::from_str::<LoadPeriod>("\"all\"").unwrap(),
             LoadPeriod::All
         );
+    }
+
+    #[test]
+    fn selected_day_follows_period_and_load_date() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let mut setup = LogSetup {
+            period: LoadPeriod::Today,
+            ..LogSetup::default()
+        };
+        assert_eq!(setup.selected_day(today), today);
+        setup.period = LoadPeriod::Yesterday;
+        assert_eq!(setup.selected_day(today), yesterday);
+        setup.set_selected_day(yesterday, today);
+        assert_eq!(setup.period, LoadPeriod::Date);
+        assert_eq!(setup.load_date.as_deref(), Some("2026-12-26"));
+        assert!(setup.is_selected_day(yesterday, today));
+        setup.set_selected_day(today, today);
+        assert_eq!(setup.period, LoadPeriod::Today);
+        assert!(setup.is_selected_day(today, today));
     }
 }

@@ -3883,6 +3883,21 @@ button.badge.level-filter-btn.active {
   width: 5.5rem;
 }
 
+.preset-day {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.preset-day .btn {
+  padding: 0.35rem 0.45rem;
+}
+
+.preset-day .preset-day-input {
+  min-width: 9.6rem;
+  width: 9.6rem;
+}
+
 .setup-field-wide {
   min-width: 22rem;
   flex: 1 1 22rem;
@@ -4376,6 +4391,31 @@ button.badge.level-filter-btn.active {
   gap: 0.5rem;
 }
 
+.inv-alert {
+  padding: 0.95rem 1.05rem;
+  border: 1px solid var(--sev-high-border);
+  border-left: 4px solid var(--sev-high);
+  border-radius: var(--radius);
+  background: rgb(255 102 0 / 0.12);
+}
+
+.inv-alert.high {
+  border-color: var(--sev-critical-border);
+  border-left-color: var(--sev-critical);
+  background: rgb(255 31 31 / 0.14);
+}
+
+.inv-alert strong {
+  display: block;
+  font-size: 1.05rem;
+  letter-spacing: 0.01em;
+}
+
+.inv-alert p {
+  margin: 0.3rem 0 0;
+  color: var(--foreground);
+}
+
 .inv-file {
   max-width: 16rem;
   overflow: hidden;
@@ -4841,4 +4881,74 @@ button.call-row:hover {
   .err-detail {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ---- Alerts ---- */
+
+.alert-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-shrink: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 0.65rem 1.25rem;
+  border-bottom: 1px solid var(--sev-high-border);
+  border-left: 4px solid var(--sev-high);
+  background: rgb(255 102 0 / 0.12);
+}
+
+.alert-rows {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.alert-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.alert-text {
+  min-width: 0;
+}
+
+.alert-text p {
+  display: flex;
+  gap: 0.5rem;
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.alert-text strong,
+.alert-row .btn {
+  flex-shrink: 0;
+}
+
+.alert-text .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.alert-count {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.tag.known-never-seen,
+.tag.known-returned {
+  border-color: var(--sev-high-border);
+  color: var(--sev-high);
+}
+
+.watch-limit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
 }
