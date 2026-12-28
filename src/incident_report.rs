@@ -1,10 +1,12 @@
 //! Incident report (PDF) and affected list (Excel). Records are masked unless full IDs are asked for.
 
-use crate::attack_map::{build, build_full, column_x, curve, AttackMap, MapFilter, Outcome, BOX_H, BOX_W};
+use crate::attack_map::{
+    build, build_full, column_x, curve, AttackMap, MapFilter, Outcome, BOX_H, BOX_W,
+};
 use crate::evidence::{mask_record, mask_tail, IpLink};
 use crate::export_pdf::{
-    assemble_pdf, fill_rect, stroke_line, text, text_width, wrap_text, Layout, CONTENT_BOTTOM, MARGIN,
-    PAGE_H, PAGE_W,
+    assemble_pdf, fill_rect, stroke_line, text, text_width, wrap_text, Layout, CONTENT_BOTTOM,
+    MARGIN, PAGE_H, PAGE_W,
 };
 use crate::format::clock;
 use crate::investigate::{source_name, Affected, Impact, Incident, ACROSS_SOURCES};
@@ -68,12 +70,20 @@ impl IncidentReport {
     /// `2026-01-05 05:25:00`, which sorts correctly in Excel.
     fn stamp(&self, ms: i64) -> String {
         chrono::DateTime::from_timestamp_millis(ms)
-            .map(|t| (t + chrono::Duration::minutes(i64::from(self.tz))).format("%Y-%m-%d %H:%M:%S").to_string())
+            .map(|t| {
+                (t + chrono::Duration::minutes(i64::from(self.tz)))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
             .unwrap_or_default()
     }
 
     fn record(&self, a: &Affected) -> String {
-        if self.full_ids { a.record.value.clone() } else { mask_record(&a.record) }
+        if self.full_ids {
+            a.record.value.clone()
+        } else {
+            mask_record(&a.record)
+        }
     }
 
     fn source(&self, label: &str) -> String {
@@ -91,7 +101,11 @@ impl IncidentReport {
     fn review(&self, key: &str) -> String {
         let mark = self.marks.get(key);
         let verdict = mark.verdict.map(|v| v.label()).unwrap_or("");
-        [verdict, &mark.note].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ")
+        [verdict, &mark.note]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(": ")
     }
 
     fn masking_note(&self) -> &'static str {
@@ -108,7 +122,16 @@ impl IncidentReport {
             IpLink::Unknown => c
                 .user
                 .as_ref()
-                .map(|u| format!("User {}", if self.full_ids { u.clone() } else { mask_tail(u) }))
+                .map(|u| {
+                    format!(
+                        "User {}",
+                        if self.full_ids {
+                            u.clone()
+                        } else {
+                            mask_tail(u)
+                        }
+                    )
+                })
                 .unwrap_or_else(|| "Address not logged".into()),
             IpLink::Ambiguous(ips) => format!("One of {} addresses", ips.len()),
             link => format!("{} ({})", link.ip().unwrap_or(""), link.label()),
@@ -144,7 +167,8 @@ const MUTED: (f32, f32, f32) = (0.40, 0.40, 0.43);
 pub fn write_incident_pdf(path: &Path, report: &IncidentReport) -> Result<(), String> {
     let pages = draw(report);
     let mut doc = assemble_pdf(&pages.pages, "Serilog Analyzer - Incident report")?;
-    doc.save(path).map_err(|e| format!("Could not save PDF: {e}"))?;
+    doc.save(path)
+        .map_err(|e| format!("Could not save PDF: {e}"))?;
     Ok(())
 }
 
@@ -152,7 +176,15 @@ fn draw(r: &IncidentReport) -> Layout {
     let mut p = Layout::new("Incident report");
     let i = &r.incident;
     let calls = &r.analysis.inv.calls;
-    text(&mut p.buf, MARGIN, p.y, "F2", 18.0, "Incident report", (0.08, 0.08, 0.09));
+    text(
+        &mut p.buf,
+        MARGIN,
+        p.y,
+        "F2",
+        18.0,
+        "Incident report",
+        (0.08, 0.08, 0.09),
+    );
     p.y -= 18.0;
     p.muted_line(&format!(
         "Written {}. Times are UTC{:+}.",
@@ -172,10 +204,21 @@ fn draw(r: &IncidentReport) -> Layout {
     );
     p.wrapped_text(&format!("Logs: {}", r.files.join(", ")), "F1", 9.0, MUTED);
     if let Some(edge) = &r.analysis.edge {
-        p.wrapped_text(&format!("Client addresses from: {}", edge.file_name), "F1", 9.0, MUTED);
+        p.wrapped_text(
+            &format!("Client addresses from: {}", edge.file_name),
+            "F1",
+            9.0,
+            MUTED,
+        );
     }
 
-    let overview = build(&r.analysis.inv, i, &MapFilter::default(), &BTreeSet::new(), !r.full_ids);
+    let overview = build(
+        &r.analysis.inv,
+        i,
+        &MapFilter::default(),
+        &BTreeSet::new(),
+        !r.full_ids,
+    );
     let map = build_full(&r.analysis.inv, i, !r.full_ids);
     let map_steps = map.boxes.iter().filter(|b| b.stage.is_some()).count();
     if !i.sources.is_empty() {
@@ -188,19 +231,38 @@ fn draw(r: &IncidentReport) -> Layout {
         ("Changed", n(Impact::Changed), rgb(Outcome::Changed)),
         ("Likely exposed", n(Impact::Exposed), rgb(Outcome::Exposed)),
         ("Possible", n(Impact::Possible), rgb(Outcome::Source)),
-        ("Attempted only", n(Impact::Attempted), rgb(Outcome::Rejected)),
-        ("Sources", format_count(i.sources.len()), rgb(Outcome::Source)),
+        (
+            "Attempted only",
+            n(Impact::Attempted),
+            rgb(Outcome::Rejected),
+        ),
+        (
+            "Sources",
+            format_count(i.sources.len()),
+            rgb(Outcome::Source),
+        ),
     ]);
     let mut lines = vec![
         format!("First suspicious call: {}", r.stamp(i.first_ms)),
         format!("Last activity: {}", r.stamp(i.last_ms)),
-        format!("{} findings, {} steps on the attack map.", format_count(i.findings.len()), format_count(map_steps)),
+        format!(
+            "{} findings, {} steps on the attack map.",
+            format_count(i.findings.len()),
+            format_count(map_steps)
+        ),
     ];
     if let Some(c) = i.way_in.map(|c| &calls[c]) {
-        lines.insert(1, format!(
-            "Likely way in: {} {} at {} ({}, answered {})",
-            c.method, c.route, r.stamp(c.time_ms), c.attack.unwrap_or("first success"), c.status
-        ));
+        lines.insert(
+            1,
+            format!(
+                "Likely way in: {} {} at {} ({}, answered {})",
+                c.method,
+                c.route,
+                r.stamp(c.time_ms),
+                c.attack.unwrap_or("first success"),
+                c.status
+            ),
+        );
     }
     p.y -= 8.0;
     for line in lines {
@@ -221,7 +283,17 @@ fn draw(r: &IncidentReport) -> Layout {
     }
     for f in i.findings.iter().take(PDF_FINDINGS) {
         p.ensure(40.0);
-        p.wrapped_text(&format!("{} - {} ({})", r.time(f.first_ms), f.title, r.source_label(&f.source)), "F2", 9.0, INK);
+        p.wrapped_text(
+            &format!(
+                "{} - {} ({})",
+                r.time(f.first_ms),
+                f.title,
+                r.source_label(&f.source)
+            ),
+            "F2",
+            9.0,
+            INK,
+        );
         p.wrapped_text(&f.detail, "F1", 8.5, INK);
         let review = r.review(&f.key);
         if !review.is_empty() {
@@ -230,14 +302,29 @@ fn draw(r: &IncidentReport) -> Layout {
         p.y -= 4.0;
     }
     if i.findings.len() > PDF_FINDINGS {
-        p.muted_line(&format!("{} more findings are in the app.", format_count(i.findings.len() - PDF_FINDINGS)));
+        p.muted_line(&format!(
+            "{} more findings are in the app.",
+            format_count(i.findings.len() - PDF_FINDINGS)
+        ));
     }
     if !i.set_aside.is_empty() {
         p.heading("Set aside");
-        p.muted_line("Marked legitimate or ruled out. Their calls are left out of the map and the counts.");
+        p.muted_line(
+            "Marked legitimate or ruled out. Their calls are left out of the map and the counts.",
+        );
         for f in &i.set_aside {
             p.ensure(36.0);
-            p.wrapped_text(&format!("{} - {} ({})", r.time(f.first_ms), f.title, r.source_label(&f.source)), "F2", 9.0, INK);
+            p.wrapped_text(
+                &format!(
+                    "{} - {} ({})",
+                    r.time(f.first_ms),
+                    f.title,
+                    r.source_label(&f.source)
+                ),
+                "F2",
+                9.0,
+                INK,
+            );
             p.wrapped_text(&f.detail, "F1", 8.5, INK);
             let review = r.review(&f.key);
             if !review.is_empty() {
@@ -252,29 +339,61 @@ fn draw(r: &IncidentReport) -> Layout {
         if rows.is_empty() {
             continue;
         }
-        p.heading(&format!("{} ({})", impact.label(), format_count(rows.len())));
+        p.heading(&format!(
+            "{} ({})",
+            impact.label(),
+            format_count(rows.len())
+        ));
         p.wrapped_text(&format!("{}.", impact.meaning()), "F1", 9.0, MUTED);
         p.y -= 6.0;
         let cells = rows
             .iter()
             .take(PDF_ROWS)
-            .map(|a| vec![
-                a.record.kind.label().to_string(),
-                r.record(a),
-                a.routes.join(", "),
-                format_count(a.calls.len()),
-                r.time(a.first_ms),
-                r.marks.verdict(&a.key).map(|v| v.label().to_string()).unwrap_or_default(),
-            ])
+            .map(|a| {
+                vec![
+                    a.record.kind.label().to_string(),
+                    r.record(a),
+                    a.routes.join(", "),
+                    format_count(a.calls.len()),
+                    r.time(a.first_ms),
+                    r.marks
+                        .verdict(&a.key)
+                        .map(|v| v.label().to_string())
+                        .unwrap_or_default(),
+                ]
+            })
             .collect();
-        table(&mut p, &[("Kind", 78.0), ("Record", 108.0), ("Where", 140.0), ("Calls", 34.0), ("First", 80.0), ("Review", 75.0)], cells);
+        table(
+            &mut p,
+            &[
+                ("Kind", 78.0),
+                ("Record", 108.0),
+                ("Where", 140.0),
+                ("Calls", 34.0),
+                ("First", 80.0),
+                ("Review", 75.0),
+            ],
+            cells,
+        );
         if rows.len() > PDF_ROWS {
-            p.muted_line(&format!("{} more are in the Excel list.", format_count(rows.len() - PDF_ROWS)));
+            p.muted_line(&format!(
+                "{} more are in the Excel list.",
+                format_count(rows.len() - PDF_ROWS)
+            ));
         }
         for a in rows.iter().take(PDF_ROWS) {
             let note = r.marks.get(&a.key).note;
             if !note.is_empty() {
-                p.wrapped_text(&format!("Note on {} {}: {note}", a.record.kind.label().to_lowercase(), r.record(a)), "F1", 8.5, INK);
+                p.wrapped_text(
+                    &format!(
+                        "Note on {} {}: {note}",
+                        a.record.kind.label().to_lowercase(),
+                        r.record(a)
+                    ),
+                    "F1",
+                    8.5,
+                    INK,
+                );
             }
         }
     }
@@ -292,12 +411,35 @@ fn draw(r: &IncidentReport) -> Layout {
                 }
                 signs.push_str(&s.notes.join(". "));
             }
-            vec![r.source(&s.label), signs, s.score.to_string(), format_count(s.calls.len()), r.time(s.first_ms), r.time(s.last_ms), r.review(&s.key)]
+            vec![
+                r.source(&s.label),
+                signs,
+                s.score.to_string(),
+                format_count(s.calls.len()),
+                r.time(s.first_ms),
+                r.time(s.last_ms),
+                r.review(&s.key),
+            ]
         })
         .collect();
-    table(&mut p, &[("Source", 110.0), ("Signs", 145.0), ("Score", 36.0), ("Calls", 36.0), ("First", 78.0), ("Last", 78.0), ("Review", 52.0)], rows);
+    table(
+        &mut p,
+        &[
+            ("Source", 110.0),
+            ("Signs", 145.0),
+            ("Score", 36.0),
+            ("Calls", 36.0),
+            ("First", 78.0),
+            ("Last", 78.0),
+            ("Review", 52.0),
+        ],
+        rows,
+    );
     if i.sources.len() > PDF_ROWS {
-        p.muted_line(&format!("{} more sources are in the Excel list.", format_count(i.sources.len() - PDF_ROWS)));
+        p.muted_line(&format!(
+            "{} more sources are in the Excel list.",
+            format_count(i.sources.len() - PDF_ROWS)
+        ));
     }
     if !i.addresses.is_empty() {
         p.heading("Client addresses, from Cloudflare");
@@ -308,7 +450,11 @@ fn draw(r: &IncidentReport) -> Layout {
             .map(|a| {
                 vec![
                     a.ip.clone(),
-                    format!("{} exact, {} likely", format_count(a.exact), format_count(a.calls.len() - a.exact)),
+                    format!(
+                        "{} exact, {} likely",
+                        format_count(a.exact),
+                        format_count(a.calls.len() - a.exact)
+                    ),
                     a.country.clone(),
                     format_count(a.calls.len()),
                     r.time(a.first_ms),
@@ -317,9 +463,24 @@ fn draw(r: &IncidentReport) -> Layout {
                 ]
             })
             .collect();
-        table(&mut p, &[("Address", 110.0), ("Match", 90.0), ("Country", 50.0), ("Calls", 36.0), ("First", 78.0), ("Last", 78.0), ("Review", 73.0)], rows);
+        table(
+            &mut p,
+            &[
+                ("Address", 110.0),
+                ("Match", 90.0),
+                ("Country", 50.0),
+                ("Calls", 36.0),
+                ("First", 78.0),
+                ("Last", 78.0),
+                ("Review", 73.0),
+            ],
+            rows,
+        );
         if i.addresses.len() > PDF_ROWS {
-            p.muted_line(&format!("{} more addresses are in the Excel list.", format_count(i.addresses.len() - PDF_ROWS)));
+            p.muted_line(&format!(
+                "{} more addresses are in the Excel list.",
+                format_count(i.addresses.len() - PDF_ROWS)
+            ));
         }
     }
     p.finish_page();
@@ -328,30 +489,67 @@ fn draw(r: &IncidentReport) -> Layout {
 
 fn draw_alert(p: &mut Layout, r: &IncidentReport) {
     let i = &r.incident;
-    let high = i.findings.iter().any(|f| f.severity == crate::investigate::Severity::High);
-    let fill = if high { (0.98, 0.90, 0.90) } else { (1.0, 0.94, 0.88) };
-    let bar = if high { (0.85, 0.12, 0.12) } else { (0.90, 0.40, 0.05) };
-    let mut lines = vec![
-        format!(
-            "{} suspicious {}, {} {}. First call {}.",
-            format_count(i.sources.len()),
-            if i.sources.len() == 1 { "source" } else { "sources" },
-            format_count(i.findings.len()),
-            if i.findings.len() == 1 { "finding" } else { "findings" },
-            r.stamp(i.first_ms)
-        ),
-    ];
+    let high = i
+        .findings
+        .iter()
+        .any(|f| f.severity == crate::investigate::Severity::High);
+    let fill = if high {
+        (0.98, 0.90, 0.90)
+    } else {
+        (1.0, 0.94, 0.88)
+    };
+    let bar = if high {
+        (0.85, 0.12, 0.12)
+    } else {
+        (0.90, 0.40, 0.05)
+    };
+    let mut lines = vec![format!(
+        "{} suspicious {}, {} {}. First call {}.",
+        format_count(i.sources.len()),
+        if i.sources.len() == 1 {
+            "source"
+        } else {
+            "sources"
+        },
+        format_count(i.findings.len()),
+        if i.findings.len() == 1 {
+            "finding"
+        } else {
+            "findings"
+        },
+        r.stamp(i.first_ms)
+    )];
     if let Some(c) = i.way_in.map(|c| &r.analysis.inv.calls[c]) {
-        lines.push(format!("Likely way in: {} {} at {}.", c.method, c.route, r.stamp(c.time_ms)));
+        lines.push(format!(
+            "Likely way in: {} {} at {}.",
+            c.method,
+            c.route,
+            r.stamp(c.time_ms)
+        ));
     }
     let height = 28.0 + lines.len() as f32 * 13.0;
     p.ensure(height + 10.0);
     p.y -= 6.0;
     let top = p.y;
     let bottom = top - height;
-    fill_rect(&mut p.buf, MARGIN, bottom, PAGE_W - MARGIN * 2.0, height, fill);
+    fill_rect(
+        &mut p.buf,
+        MARGIN,
+        bottom,
+        PAGE_W - MARGIN * 2.0,
+        height,
+        fill,
+    );
     fill_rect(&mut p.buf, MARGIN, bottom, 4.0, height, bar);
-    text(&mut p.buf, MARGIN + 14.0, top - 16.0, "F2", 12.0, "ALERT  Attack activity found", bar);
+    text(
+        &mut p.buf,
+        MARGIN + 14.0,
+        top - 16.0,
+        "F2",
+        12.0,
+        "ALERT  Attack activity found",
+        bar,
+    );
     let mut y = top - 32.0;
     for line in &lines {
         text(&mut p.buf, MARGIN + 14.0, y, "F1", 9.0, line, INK);
@@ -395,13 +593,32 @@ fn draw_flow(r: &IncidentReport, p: &mut Layout, map: &AttackMap) {
             INK,
         );
         let noun = if b.calls.len() == 1 { "call" } else { "calls" };
-        p.wrapped_text(&format!("{} {noun}, {span}. {}", format_count(b.calls.len()), b.results), "F1", 8.5, MUTED);
+        p.wrapped_text(
+            &format!(
+                "{} {noun}, {span}. {}",
+                format_count(b.calls.len()),
+                b.results
+            ),
+            "F1",
+            8.5,
+            MUTED,
+        );
 
-        let reasons: Vec<_> = r.incident.findings.iter().filter(|f| f.calls.iter().any(|c| members.contains(c))).collect();
+        let reasons: Vec<_> = r
+            .incident
+            .findings
+            .iter()
+            .filter(|f| f.calls.iter().any(|c| members.contains(c)))
+            .collect();
         if !reasons.is_empty() {
             p.wrapped_text("Why it is here", "F2", 8.5, INK);
             for f in reasons {
-                p.wrapped_text(&format!("{} ({})", f.title, r.source_label(&f.source)), "F1", 8.5, INK);
+                p.wrapped_text(
+                    &format!("{} ({})", f.title, r.source_label(&f.source)),
+                    "F1",
+                    8.5,
+                    INK,
+                );
                 p.wrapped_text(&f.detail, "F1", 8.0, MUTED);
             }
         }
@@ -414,13 +631,26 @@ fn draw_flow(r: &IncidentReport, p: &mut Layout, map: &AttackMap) {
                 .iter()
                 .take(16)
                 .map(|rec| {
-                    let value = if r.full_ids { rec.value.clone() } else { mask_record(rec) };
+                    let value = if r.full_ids {
+                        rec.value.clone()
+                    } else {
+                        mask_record(rec)
+                    };
                     format!("{} {value}", rec.kind.label())
                 })
                 .collect();
             let extra = records.len().saturating_sub(16);
-            let more = if extra == 0 { String::new() } else { format!(" and {} more", format_count(extra)) };
-            p.wrapped_text(&format!("Records: {}{more}", shown.join(", ")), "F1", 8.0, INK);
+            let more = if extra == 0 {
+                String::new()
+            } else {
+                format!(" and {} more", format_count(extra))
+            };
+            p.wrapped_text(
+                &format!("Records: {}{more}", shown.join(", ")),
+                "F1",
+                8.0,
+                INK,
+            );
         }
 
         let links: Vec<String> = map
@@ -456,14 +686,24 @@ fn draw_flow(r: &IncidentReport, p: &mut Layout, map: &AttackMap) {
         for &c in b.calls.iter().take(PDF_STEP_CALLS) {
             let call = &calls[c];
             p.wrapped_text(
-                &format!("{}  {}  {} {}  {}", r.time(call.time_ms), call.status, call.method, call.route, r.who(c)),
+                &format!(
+                    "{}  {}  {} {}  {}",
+                    r.time(call.time_ms),
+                    call.status,
+                    call.method,
+                    call.route,
+                    r.who(c)
+                ),
                 "F1",
                 8.0,
                 INK,
             );
         }
         if b.calls.len() > PDF_STEP_CALLS {
-            p.muted_line(&format!("{} more calls in this step.", format_count(b.calls.len() - PDF_STEP_CALLS)));
+            p.muted_line(&format!(
+                "{} more calls in this step.",
+                format_count(b.calls.len() - PDF_STEP_CALLS)
+            ));
         }
         p.y -= 8.0;
     }
@@ -473,7 +713,14 @@ fn table(p: &mut Layout, columns: &[(&str, f32)], rows: Vec<Vec<String>>) {
     const SIZE: f32 = 8.0;
     let header = |p: &mut Layout| {
         p.ensure(36.0);
-        fill_rect(&mut p.buf, MARGIN, p.y - 5.0, PAGE_W - MARGIN * 2.0, 16.0, (0.12, 0.12, 0.13));
+        fill_rect(
+            &mut p.buf,
+            MARGIN,
+            p.y - 5.0,
+            PAGE_W - MARGIN * 2.0,
+            16.0,
+            (0.12, 0.12, 0.13),
+        );
         let mut x = MARGIN + 4.0;
         for (name, width) in columns {
             text(&mut p.buf, x, p.y, "F2", SIZE, name, (1.0, 1.0, 1.0));
@@ -499,7 +746,14 @@ fn table(p: &mut Layout, columns: &[(&str, f32)], rows: Vec<Vec<String>>) {
             header(p);
         }
         if n % 2 == 1 {
-            fill_rect(&mut p.buf, MARGIN, p.y - row_h + 10.0, PAGE_W - MARGIN * 2.0, row_h, (0.96, 0.96, 0.97));
+            fill_rect(
+                &mut p.buf,
+                MARGIN,
+                p.y - row_h + 10.0,
+                PAGE_W - MARGIN * 2.0,
+                row_h,
+                (0.96, 0.96, 0.97),
+            );
         }
         let mut x = MARGIN + 4.0;
         for (cell_lines, (_, width)) in wrapped.iter().zip(columns) {
@@ -532,7 +786,9 @@ fn draw_maps(r: &IncidentReport, map: &AttackMap, full_steps: usize) -> Vec<Vec<
     let fit = if map.boxes.is_empty() {
         1.0
     } else {
-        (room_w / map.width as f32).min(room_h / map.height as f32).min(1.0)
+        (room_w / map.width as f32)
+            .min(room_h / map.height as f32)
+            .min(1.0)
     };
     vec![map_page(r, map, fit, full_steps)]
 }
@@ -541,7 +797,15 @@ fn draw_maps(r: &IncidentReport, map: &AttackMap, full_steps: usize) -> Vec<Vec<
 fn map_page(r: &IncidentReport, map: &AttackMap, k: f32, full_steps: usize) -> Vec<u8> {
     let (page_w, page_h) = (PAGE_H, PAGE_W);
     let mut buf = Vec::new();
-    text(&mut buf, MARGIN, page_h - 40.0, "F2", 15.0, "Attack map", INK);
+    text(
+        &mut buf,
+        MARGIN,
+        page_h - 40.0,
+        "F2",
+        15.0,
+        "Attack map",
+        INK,
+    );
     let folded = map.boxes.iter().any(|b| b.folded > 0);
     let note = if folded {
         format!(
@@ -549,7 +813,8 @@ fn map_page(r: &IncidentReport, map: &AttackMap, k: f32, full_steps: usize) -> V
             format_count(full_steps)
         )
     } else {
-        "Left to right in time order. Solid lines are shown by the logs, dashed lines are inferred.".into()
+        "Left to right in time order. Solid lines are shown by the logs, dashed lines are inferred."
+            .into()
     };
     text(&mut buf, MARGIN, page_h - 55.0, "F1", 9.0, &note, MUTED);
     let mut x = MARGIN;
@@ -559,7 +824,15 @@ fn map_page(r: &IncidentReport, map: &AttackMap, k: f32, full_steps: usize) -> V
         x += 24.0 + text_width(outcome.label(), 8.0, false);
     }
     if map.boxes.is_empty() {
-        text(&mut buf, MARGIN, page_h - 90.0, "F1", 10.0, "No steps left after review.", MUTED);
+        text(
+            &mut buf,
+            MARGIN,
+            page_h - 90.0,
+            "F1",
+            10.0,
+            "No steps left after review.",
+            MUTED,
+        );
         return buf;
     }
     let room_w = page_w - MARGIN * 2.0;
@@ -584,7 +857,12 @@ fn map_page(r: &IncidentReport, map: &AttackMap, k: f32, full_steps: usize) -> V
         buf.extend_from_slice(
             format!(
                 "0.55 0.56 0.60 rg {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l f\n",
-                d.0 + 5.0 * k, d.1, d.0 - 2.0 * k, d.1 + 3.5 * k, d.0 - 2.0 * k, d.1 - 3.5 * k
+                d.0 + 5.0 * k,
+                d.1,
+                d.0 - 2.0 * k,
+                d.1 + 3.5 * k,
+                d.0 - 2.0 * k,
+                d.1 - 3.5 * k
             )
             .as_bytes(),
         );
@@ -594,17 +872,54 @@ fn map_page(r: &IncidentReport, map: &AttackMap, k: f32, full_steps: usize) -> V
         let (x, y) = at((b.x, b.y));
         fill_rect(&mut buf, x, y - h, w, h, (0.97, 0.97, 0.98));
         fill_rect(&mut buf, x, y - h, 3.0 * k, h, rgb(b.outcome));
-        for (x1, y1, x2, y2) in [(x, y, x + w, y), (x, y - h, x + w, y - h), (x + w, y, x + w, y - h), (x, y, x, y - h)] {
+        for (x1, y1, x2, y2) in [
+            (x, y, x + w, y),
+            (x, y - h, x + w, y - h),
+            (x + w, y, x + w, y - h),
+            (x, y, x, y - h),
+        ] {
             stroke_line(&mut buf, x1, y1, x2, y2, (0.80, 0.80, 0.83));
         }
         let left = x + 12.0 * k;
         let title_chars = ((w - 18.0) / (11.5 * k * 0.54)).floor().max(8.0) as usize;
-        text(&mut buf, left, y - 22.0 * k, "F2", (11.5 * k).max(7.0), &crate::attack_map::short_title(&b.title, title_chars), INK);
+        text(
+            &mut buf,
+            left,
+            y - 22.0 * k,
+            "F2",
+            (11.5 * k).max(7.0),
+            &crate::attack_map::short_title(&b.title, title_chars),
+            INK,
+        );
         let noun = if b.calls.len() == 1 { "call" } else { "calls" };
-        let when = format!("{} {noun}, from {}", format_count(b.calls.len()), r.time(b.first_ms));
-        text(&mut buf, left, y - 41.0 * k, "F1", (10.5 * k).max(6.5), &when, MUTED);
-        let line = if b.folded > 0 { "The attack flow lists them" } else { b.results.as_str() };
-        text(&mut buf, left, y - 58.0 * k, "F1", (10.5 * k).max(6.5), line, MUTED);
+        let when = format!(
+            "{} {noun}, from {}",
+            format_count(b.calls.len()),
+            r.time(b.first_ms)
+        );
+        text(
+            &mut buf,
+            left,
+            y - 41.0 * k,
+            "F1",
+            (10.5 * k).max(6.5),
+            &when,
+            MUTED,
+        );
+        let line = if b.folded > 0 {
+            "The attack flow lists them"
+        } else {
+            b.results.as_str()
+        };
+        text(
+            &mut buf,
+            left,
+            y - 58.0 * k,
+            "F1",
+            (10.5 * k).max(6.5),
+            line,
+            MUTED,
+        );
     }
     buf
 }
@@ -619,14 +934,25 @@ pub fn write_affected_xlsx(path: &Path, report: &IncidentReport) -> Result<(), S
 
 fn build_workbook(r: &IncidentReport) -> Result<Workbook, XlsxError> {
     let mut book = Workbook::new();
-    let head = Format::new().set_bold().set_font_color(Color::White).set_background_color(Color::RGB(0x1A1A1C));
+    let head = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0x1A1A1C));
     let bold = Format::new().set_bold();
 
     let sheet = book.add_worksheet();
     sheet.set_name("Affected")?;
     let columns = [
-        ("Impact", 16.0), ("Kind", 18.0), ("Record", 40.0), ("Calls", 8.0), ("First", 18.0), ("Last", 18.0),
-        ("Endpoints", 60.0), ("Sources", 40.0), ("Review", 14.0), ("Note", 40.0),
+        ("Impact", 16.0),
+        ("Kind", 18.0),
+        ("Record", 40.0),
+        ("Calls", 8.0),
+        ("First", 18.0),
+        ("Last", 18.0),
+        ("Endpoints", 60.0),
+        ("Sources", 40.0),
+        ("Review", 14.0),
+        ("Note", 40.0),
     ];
     for (c, (name, width)) in columns.iter().enumerate() {
         sheet.write_string_with_format(0, c as u16, *name, &head)?;
@@ -648,7 +974,9 @@ fn build_workbook(r: &IncidentReport) -> Result<Workbook, XlsxError> {
                 r.stamp(a.last_ms),
                 a.routes.join(", "),
                 sources.join(", "),
-                mark.verdict.map(|v| v.label().to_string()).unwrap_or_default(),
+                mark.verdict
+                    .map(|v| v.label().to_string())
+                    .unwrap_or_default(),
                 mark.note,
             ];
             for (c, cell) in cells.iter().enumerate().filter(|(_, c)| !c.is_empty()) {
@@ -662,7 +990,14 @@ fn build_workbook(r: &IncidentReport) -> Result<Workbook, XlsxError> {
 
     let sheet = book.add_worksheet();
     sheet.set_name("Sources")?;
-    let columns = [("Source", 40.0), ("Score", 8.0), ("Calls", 8.0), ("First", 18.0), ("Last", 18.0), ("Review", 40.0)];
+    let columns = [
+        ("Source", 40.0),
+        ("Score", 8.0),
+        ("Calls", 8.0),
+        ("First", 18.0),
+        ("Last", 18.0),
+        ("Review", 40.0),
+    ];
     for (c, (name, width)) in columns.iter().enumerate() {
         sheet.write_string_with_format(0, c as u16, *name, &head)?;
         sheet.set_column_width(c as u16, *width)?;
@@ -681,7 +1016,16 @@ fn build_workbook(r: &IncidentReport) -> Result<Workbook, XlsxError> {
     if !r.incident.addresses.is_empty() {
         let sheet = book.add_worksheet();
         sheet.set_name("Addresses")?;
-        let columns = [("Address", 40.0), ("Country", 12.0), ("Calls", 8.0), ("Exact matches", 14.0), ("First", 18.0), ("Last", 18.0), ("Days seen before", 16.0), ("Review", 40.0)];
+        let columns = [
+            ("Address", 40.0),
+            ("Country", 12.0),
+            ("Calls", 8.0),
+            ("Exact matches", 14.0),
+            ("First", 18.0),
+            ("Last", 18.0),
+            ("Days seen before", 16.0),
+            ("Review", 40.0),
+        ];
         for (c, (name, width)) in columns.iter().enumerate() {
             sheet.write_string_with_format(0, c as u16, *name, &head)?;
             sheet.set_column_width(c as u16, *width)?;
@@ -708,7 +1052,11 @@ fn build_workbook(r: &IncidentReport) -> Result<Workbook, XlsxError> {
     lines.push(("Logs".into(), r.files.join(", ")));
     lines.push(("Times".into(), format!("UTC{:+}", r.tz / 60)));
     lines.extend(Impact::ALL.map(|i| (i.label().to_string(), format!("{}.", i.meaning()))));
-    lines.extend(limits(&r.incident, r.analysis.inv.matched).into_iter().map(|l| ("Not in the logs".to_string(), l)));
+    lines.extend(
+        limits(&r.incident, r.analysis.inv.matched)
+            .into_iter()
+            .map(|l| ("Not in the logs".to_string(), l)),
+    );
     for (n, (name, value)) in lines.iter().enumerate() {
         sheet.write_string_with_format(n as u32, 0, name, &bold)?;
         sheet.write_string(n as u32, 1, value)?;
@@ -729,14 +1077,27 @@ mod tests {
         let mut marks = Marks::default();
         marks.set_verdict("record:Client:c4", Some(Verdict::Legitimate));
         marks.set_note("record:User:u-9", "Checked with support");
-        IncidentReport { incident: analysis.inv.reviewed(&marks), analysis, marks, files: vec!["made-up.json".into()], full_ids, tz: 120 }
+        IncidentReport {
+            incident: analysis.inv.reviewed(&marks),
+            analysis,
+            marks,
+            files: vec!["made-up.json".into()],
+            full_ids,
+            tz: 120,
+        }
     }
 
     fn cells(r: &IncidentReport, name: &str) -> Vec<Vec<String>> {
-        let path = std::env::temp_dir().join(format!("affected-{name}-{}.xlsx", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("affected-{name}-{}.xlsx", std::process::id()));
         write_affected_xlsx(&path, r).unwrap();
         let mut book = open_workbook_auto(&path).unwrap();
-        let rows = book.worksheet_range("Affected").unwrap().rows().map(|r| r.iter().map(|c| c.to_string()).collect()).collect();
+        let rows = book
+            .worksheet_range("Affected")
+            .unwrap()
+            .rows()
+            .map(|r| r.iter().map(|c| c.to_string()).collect())
+            .collect();
         let _ = std::fs::remove_file(&path);
         rows
     }
@@ -760,16 +1121,32 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         assert!(bytes.starts_with(b"%PDF"));
-        let all = doc.extract_text(&(1..=doc.get_pages().len() as u32).collect::<Vec<_>>()).unwrap();
-        for expected in ["ALERT", "Attack activity found", "Attack map", "Attack flow", "Likely way in", "Findings", "Why it is here", "Checked with support", "Burst of rejected calls"] {
+        let all = doc
+            .extract_text(&(1..=doc.get_pages().len() as u32).collect::<Vec<_>>())
+            .unwrap();
+        for expected in [
+            "ALERT",
+            "Attack activity found",
+            "Attack map",
+            "Attack flow",
+            "Likely way in",
+            "Findings",
+            "Why it is here",
+            "Checked with support",
+            "Burst of rejected calls",
+        ] {
             assert!(all.contains(expected), "{expected} missing");
         }
         assert!(!all.contains("u-9"));
-        let wide = doc.get_pages().values().filter(|id| {
-            let page = doc.get_dictionary(**id).unwrap();
-            let size = page.get(b"MediaBox").unwrap().as_array().unwrap();
-            size[2].as_float().unwrap() > size[3].as_float().unwrap()
-        }).count();
+        let wide = doc
+            .get_pages()
+            .values()
+            .filter(|id| {
+                let page = doc.get_dictionary(**id).unwrap();
+                let size = page.get(b"MediaBox").unwrap().as_array().unwrap();
+                size[2].as_float().unwrap() > size[3].as_float().unwrap()
+            })
+            .count();
         assert!(wide >= 1);
     }
 

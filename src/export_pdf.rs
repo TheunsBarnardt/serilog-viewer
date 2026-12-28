@@ -38,7 +38,8 @@ pub struct ErrorReport {
 
 pub fn write_summary_pdf(path: &Path, report: &SummaryExport) -> Result<(), String> {
     let mut doc = build_document(report)?;
-    doc.save(path).map_err(|e| format!("Could not save PDF: {e}"))?;
+    doc.save(path)
+        .map_err(|e| format!("Could not save PDF: {e}"))?;
     Ok(())
 }
 
@@ -82,7 +83,11 @@ pub(crate) fn assemble_pdf(pages: &[Page], title: &str) -> Result<Document, Stri
     let mut kids = Vec::new();
     let page_count = pages.len().max(1);
     for (i, content) in pages.iter().enumerate() {
-        let (width, height) = if content.landscape { (PAGE_H, PAGE_W) } else { (PAGE_W, PAGE_H) };
+        let (width, height) = if content.landscape {
+            (PAGE_H, PAGE_W)
+        } else {
+            (PAGE_W, PAGE_H)
+        };
         let mut stream = content.stream.clone();
         write_footer(&mut stream, i + 1, page_count, width);
         let content_id = doc.add_object(Stream::new(Dictionary::new(), stream));
@@ -150,8 +155,22 @@ impl Layout {
 
     pub(crate) fn start_page(&mut self) {
         self.buf = Vec::new();
-        fill_rect(&mut self.buf, 0.0, PAGE_H - HEADER_H, PAGE_W, HEADER_H, (0.07, 0.07, 0.08));
-        fill_rect(&mut self.buf, 0.0, PAGE_H - HEADER_H, PAGE_W, 3.0, (0.98, 0.45, 0.09));
+        fill_rect(
+            &mut self.buf,
+            0.0,
+            PAGE_H - HEADER_H,
+            PAGE_W,
+            HEADER_H,
+            (0.07, 0.07, 0.08),
+        );
+        fill_rect(
+            &mut self.buf,
+            0.0,
+            PAGE_H - HEADER_H,
+            PAGE_W,
+            3.0,
+            (0.98, 0.45, 0.09),
+        );
         text(
             &mut self.buf,
             MARGIN,
@@ -175,7 +194,10 @@ impl Layout {
 
     pub(crate) fn finish_page(&mut self) {
         if !self.buf.is_empty() {
-            self.pages.push(Page { stream: std::mem::take(&mut self.buf), landscape: false });
+            self.pages.push(Page {
+                stream: std::mem::take(&mut self.buf),
+                landscape: false,
+            });
         }
     }
 
@@ -183,7 +205,10 @@ impl Layout {
     pub(crate) fn landscape_pages(&mut self, streams: Vec<Vec<u8>>) {
         self.finish_page();
         for stream in streams {
-            self.pages.push(Page { stream, landscape: true });
+            self.pages.push(Page {
+                stream,
+                landscape: true,
+            });
         }
         self.start_page();
     }
@@ -199,7 +224,15 @@ impl Layout {
         // Keep the title with the start of the following table/content.
         self.ensure(72.0);
         self.y -= 8.0;
-        text(&mut self.buf, MARGIN, self.y, "F2", 13.0, title, (0.10, 0.10, 0.11));
+        text(
+            &mut self.buf,
+            MARGIN,
+            self.y,
+            "F2",
+            13.0,
+            title,
+            (0.10, 0.10, 0.11),
+        );
         self.y -= 6.0;
         stroke_line(
             &mut self.buf,
@@ -387,10 +420,7 @@ impl Layout {
     fn draw_error(&mut self, number: usize, error: &ErrorReport) {
         self.ensure(48.0);
         self.y -= 4.0;
-        let title = format!(
-            "#{number}  {}  {}",
-            error.timestamp, error.level
-        );
+        let title = format!("#{number}  {}  {}", error.timestamp, error.level);
         self.wrapped_text(&title, "F2", 10.0, (0.55, 0.12, 0.12));
         self.wrapped_text(&error.message, "F1", 9.0, (0.14, 0.14, 0.16));
         let mut meta = Vec::new();
@@ -427,7 +457,13 @@ impl Layout {
         self.y -= 6.0;
     }
 
-    pub(crate) fn wrapped_text(&mut self, value: &str, font: &str, size: f32, rgb: (f32, f32, f32)) {
+    pub(crate) fn wrapped_text(
+        &mut self,
+        value: &str,
+        font: &str,
+        size: f32,
+        rgb: (f32, f32, f32),
+    ) {
         let max_chars = wrap_chars(size, font == "F2");
         for line in wrap_text(value, max_chars) {
             self.ensure(size + 4.0);
@@ -436,7 +472,12 @@ impl Layout {
         }
     }
 
-    fn draw_wrapped_count_table(&mut self, items: &[NamedCount], name_head: &str, value_head: &str) {
+    fn draw_wrapped_count_table(
+        &mut self,
+        items: &[NamedCount],
+        name_head: &str,
+        value_head: &str,
+    ) {
         if items.is_empty() {
             self.muted_line("No data.");
             return;
@@ -775,7 +816,14 @@ pub(crate) fn fill_rect(buf: &mut Vec<u8>, x: f32, y: f32, w: f32, h: f32, rgb: 
     );
 }
 
-pub(crate) fn stroke_line(buf: &mut Vec<u8>, x1: f32, y1: f32, x2: f32, y2: f32, rgb: (f32, f32, f32)) {
+pub(crate) fn stroke_line(
+    buf: &mut Vec<u8>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    rgb: (f32, f32, f32),
+) {
     buf.extend_from_slice(
         format!(
             "{:.3} {:.3} {:.3} RG\n0.6 w\n{:.2} {:.2} m {:.2} {:.2} l S\n",
@@ -785,7 +833,15 @@ pub(crate) fn stroke_line(buf: &mut Vec<u8>, x1: f32, y1: f32, x2: f32, y2: f32,
     );
 }
 
-pub(crate) fn text(buf: &mut Vec<u8>, x: f32, y: f32, font: &str, size: f32, s: &str, rgb: (f32, f32, f32)) {
+pub(crate) fn text(
+    buf: &mut Vec<u8>,
+    x: f32,
+    y: f32,
+    font: &str,
+    size: f32,
+    s: &str,
+    rgb: (f32, f32, f32),
+) {
     buf.extend_from_slice(
         format!(
             "BT\n/{font} {size:.1} Tf\n{:.3} {:.3} {:.3} rg\n{:.2} {:.2} Td\n({}) Tj\nET\n",

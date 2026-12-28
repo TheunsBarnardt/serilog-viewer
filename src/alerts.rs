@@ -97,7 +97,10 @@ impl Tracker {
     pub fn observe(&mut self, now: &Snapshot) -> Vec<Alert> {
         let baseline = self.load_id != Some(now.load_id);
         if baseline {
-            *self = Self { load_id: Some(now.load_id), ..Self::default() };
+            *self = Self {
+                load_id: Some(now.load_id),
+                ..Self::default()
+            };
         }
         let mut out = self.findings(now);
         out.extend(self.errors(now));
@@ -147,7 +150,11 @@ impl Tracker {
             let state = self
                 .errors
                 .entry(c.fingerprint.clone())
-                .or_insert_with(|| ErrorState { new: true, last_ms: i64::MIN, ..Default::default() });
+                .or_insert_with(|| ErrorState {
+                    new: true,
+                    last_ms: i64::MIN,
+                    ..Default::default()
+                });
             // Fixed, or known by now. The next time is news again.
             if known != Some(Known::Returned) {
                 state.told.remove(&News::Returned);
@@ -162,19 +169,36 @@ impl Tracker {
                 (News::Returned, known == Some(Known::Returned)),
                 (News::NeverSeen, known == Some(Known::NeverSeen)),
                 (News::New, state.new && c.trend == Trend::New),
-                (News::Spiking, c.trend == Trend::Spiking && state.spike_day != today),
+                (
+                    News::Spiking,
+                    c.trend == Trend::Spiking && state.spike_day != today,
+                ),
             ];
-            let mut told = news.iter().filter(|(n, is)| *is && (*n == News::Spiking || !state.told.contains(n)));
+            let mut told = news
+                .iter()
+                .filter(|(n, is)| *is && (*n == News::Spiking || !state.told.contains(n)));
             let first = told.next().map(|(n, _)| *n);
-            state.told.extend(news.iter().filter(|(_, is)| *is).map(|(n, _)| *n));
+            state
+                .told
+                .extend(news.iter().filter(|(_, is)| *is).map(|(n, _)| *n));
             if c.trend == Trend::Spiking {
                 state.spike_day = today;
             }
             // `New` only adds something when nothing was said about this group yet.
             let repeated = first == Some(News::New) && state.told.iter().any(|n| *n != News::New);
             if let Some(news) = first.filter(|_| !repeated) {
-                let kind = c.exception_type.rsplit('.').next().unwrap_or(&c.exception_type);
-                add(&mut out, Page::Errors, news.title(), 1, format!("{kind} on {}", c.endpoint()));
+                let kind = c
+                    .exception_type
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&c.exception_type);
+                add(
+                    &mut out,
+                    Page::Errors,
+                    news.title(),
+                    1,
+                    format!("{kind} on {}", c.endpoint()),
+                );
             }
         }
         if first_look {
@@ -186,18 +210,31 @@ impl Tracker {
 
     fn rules(&mut self, now: &Snapshot) -> Vec<Alert> {
         let mut out = Vec::new();
-        self.rules.retain(|id, _| now.rules.iter().any(|r| r.enabled && r.id == *id));
+        self.rules
+            .retain(|id, _| now.rules.iter().any(|r| r.enabled && r.id == *id));
         for rule in now.rules.iter().filter(|r| r.enabled) {
             let matches = matching_calls(now.entries, rule);
             // A new or edited rule starts from what is already loaded.
-            let known = self.rules.get(&rule.id).is_some_and(|s| same_rule(&s.rule, rule));
+            let known = self
+                .rules
+                .get(&rule.id)
+                .is_some_and(|s| same_rule(&s.rule, rule));
             if !known {
-                let state = RuleState { rule: rule.clone(), seen: HashSet::new(), reached_ms: i64::MIN };
+                let state = RuleState {
+                    rule: rule.clone(),
+                    seen: HashSet::new(),
+                    reached_ms: i64::MIN,
+                };
                 self.rules.insert(rule.id.clone(), state);
             }
-            let Some(state) = self.rules.get_mut(&rule.id) else { continue };
+            let Some(state) = self.rules.get_mut(&rule.id) else {
+                continue;
+            };
             state.rule.name.clone_from(&rule.name);
-            let fresh = matches.iter().filter(|(id, _)| !state.seen.contains(id)).count();
+            let fresh = matches
+                .iter()
+                .filter(|(id, _)| !state.seen.contains(id))
+                .count();
             state.seen.extend(matches.iter().map(|(id, _)| *id));
             match rule.limit() {
                 Some((calls, minutes)) => {
@@ -206,12 +243,25 @@ impl Tracker {
                     let reached = starts.iter().filter(|t| **t > state.reached_ms).count();
                     state.reached_ms = state.reached_ms.max(last);
                     if known && fresh > 0 && reached > 0 {
-                        let detail = format!("{}: at least {calls} calls within {minutes} min", rule.name);
-                        add(&mut out, Page::Watch, "Watch limit reached", reached, detail);
+                        let detail =
+                            format!("{}: at least {calls} calls within {minutes} min", rule.name);
+                        add(
+                            &mut out,
+                            Page::Watch,
+                            "Watch limit reached",
+                            reached,
+                            detail,
+                        );
                     }
                 }
                 None if known && fresh > 0 => {
-                    add(&mut out, Page::Watch, "New Watch match", fresh, format!("{}: {}", rule.name, format_count(fresh)));
+                    add(
+                        &mut out,
+                        Page::Watch,
+                        "New Watch match",
+                        fresh,
+                        format!("{}: {}", rule.name, format_count(fresh)),
+                    );
                 }
                 None => {}
             }
@@ -227,7 +277,13 @@ fn hash(value: &impl Hash) -> u64 {
 }
 
 fn same_rule(a: &WatchRule, b: &WatchRule) -> bool {
-    WatchRule { name: String::new(), ..a.clone() } == WatchRule { name: String::new(), ..b.clone() }
+    WatchRule {
+        name: String::new(),
+        ..a.clone()
+    } == WatchRule {
+        name: String::new(),
+        ..b.clone()
+    }
 }
 
 /// Matching calls as ID and time, oldest first. The log file and Blackbox can both hold a
@@ -238,7 +294,11 @@ fn matching_calls(entries: &[LogEntry], rule: &WatchRule) -> Vec<(u64, i64)> {
         .iter()
         .filter(|e| rule_matches(rule, e))
         .filter_map(|e| {
-            let id = hash(&(EventSet::key_of(e), e.request_method(), e.request_path_base()));
+            let id = hash(&(
+                EventSet::key_of(e),
+                e.request_method(),
+                e.request_path_base(),
+            ));
             let time = e.timestamp?.timestamp_millis();
             seen.insert(id).then_some((id, time))
         })
@@ -274,7 +334,12 @@ fn add(list: &mut Vec<Alert>, page: Page, title: &str, count: usize, detail: Str
             a.count += count;
             a.detail = detail;
         }
-        None => list.push(Alert { page, title: title.to_string(), count, detail }),
+        None => list.push(Alert {
+            page,
+            title: title.to_string(),
+            count,
+            detail,
+        }),
     }
 }
 
@@ -290,9 +355,16 @@ pub fn merge(shown: &mut Vec<Alert>, new: Vec<Alert>) {
 /// Heading and one line per kind of alert. Only types and counts.
 pub fn notification_text(alerts: &[Alert]) -> (String, String) {
     let total: usize = alerts.iter().map(|a| a.count).sum();
-    let heading = format!("Serilog Analyzer: {} new alert{}", format_count(total), if total == 1 { "" } else { "s" });
-    let mut lines: Vec<String> =
-        alerts.iter().take(3).map(|a| format!("{}: {}", a.title, format_count(a.count))).collect();
+    let heading = format!(
+        "Serilog Analyzer: {} new alert{}",
+        format_count(total),
+        if total == 1 { "" } else { "s" }
+    );
+    let mut lines: Vec<String> = alerts
+        .iter()
+        .take(3)
+        .map(|a| format!("{}: {}", a.title, format_count(a.count)))
+        .collect();
     if alerts.len() > 3 {
         lines.push(format!("and {} more", alerts.len() - 3));
     }
@@ -324,11 +396,26 @@ pub fn AlertBar(alerts: Signal<Vec<Alert>>, on_open: EventHandler<Page>) -> Elem
     if alerts.read().is_empty() {
         return rsx! {};
     }
-    let rows: Vec<(Page, &str, Vec<Alert>)> = [(Page::Investigate, "Investigate"), (Page::Errors, "Errors"), (Page::Watch, "Watch")]
-        .into_iter()
-        .map(|(page, name)| (page, name, alerts.read().iter().filter(|a| a.page == page).cloned().collect()))
-        .filter(|(_, _, list): &(_, _, Vec<Alert>)| !list.is_empty())
-        .collect();
+    let rows: Vec<(Page, &str, Vec<Alert>)> = [
+        (Page::Investigate, "Investigate"),
+        (Page::Errors, "Errors"),
+        (Page::Watch, "Watch"),
+    ]
+    .into_iter()
+    .map(|(page, name)| {
+        (
+            page,
+            name,
+            alerts
+                .read()
+                .iter()
+                .filter(|a| a.page == page)
+                .cloned()
+                .collect(),
+        )
+    })
+    .filter(|(_, _, list): &(_, _, Vec<Alert>)| !list.is_empty())
+    .collect();
     rsx! {
         div { class: "alert-bar", role: "alert",
             div { class: "alert-rows",
@@ -400,7 +487,10 @@ mod tests {
     fn call(minute: u32, status: i64, exception: &str) -> String {
         let (level, exception) = match exception {
             "" => ("Information", String::new()),
-            e => ("Error", format!(",\"Exception\":\"Shop.{e}: jane@example.com failed\"")),
+            e => (
+                "Error",
+                format!(",\"Exception\":\"Shop.{e}: jane@example.com failed\""),
+            ),
         };
         format!(
             "{{\"Timestamp\":\"2026-01-05T{:02}:{:02}:00Z\",\"Level\":\"{level}\",\"MessageTemplate\":\"x\"{exception},\"Properties\":{{\"RequestId\":\"r{minute}\",\"RequestMethod\":\"POST\",\"RequestPath\":\"/Shop/Pay\",\"StatusCode\":{status}}}}}",
@@ -416,14 +506,20 @@ mod tests {
     fn first_look_is_silent_and_a_new_attack_alerts_once() {
         let attack = attack_log(Some("203.0.113.5"));
         let mut t = Test::default();
-        assert!(t.look(1, &attack).is_empty(), "already there when the logs were loaded");
+        assert!(
+            t.look(1, &attack).is_empty(),
+            "already there when the logs were loaded"
+        );
 
         let mut t = Test::default();
         assert!(t.look(1, &attack[..5]).is_empty());
         let found = t.look(1, &attack);
         assert!(titles(&found).contains(&"Query injection"), "{found:?}");
         assert!(t.look(1, &attack).is_empty(), "the same refresh again");
-        assert!(t.look(2, &attack).is_empty(), "another day is a new baseline");
+        assert!(
+            t.look(2, &attack).is_empty(),
+            "another day is a new baseline"
+        );
     }
 
     #[test]
@@ -434,7 +530,10 @@ mod tests {
         let part = t.look(1, &attack[..30]);
         assert!(!titles(&part).is_empty());
         for title in titles(&t.look(1, &attack)) {
-            assert!(!titles(&part).contains(&title), "{title} was reported twice");
+            assert!(
+                !titles(&part).contains(&title),
+                "{title} was reported twice"
+            );
         }
     }
 
@@ -443,10 +542,17 @@ mod tests {
         let attack = attack_log(Some("203.0.113.5"));
         let mut t = Test::default();
         t.look(1, &attack[..5]);
-        t.marks.set_verdict("ip:203.0.113.5", Some(Verdict::Legitimate));
-        assert!(t.look(1, &attack).iter().all(|a| a.page != Page::Investigate));
+        t.marks
+            .set_verdict("ip:203.0.113.5", Some(Verdict::Legitimate));
+        assert!(t
+            .look(1, &attack)
+            .iter()
+            .all(|a| a.page != Page::Investigate));
         t.marks.set_verdict("ip:203.0.113.5", None);
-        assert!(t.look(1, &attack).iter().all(|a| a.page != Page::Investigate));
+        assert!(t
+            .look(1, &attack)
+            .iter()
+            .all(|a| a.page != Page::Investigate));
     }
 
     #[test]
@@ -465,8 +571,17 @@ mod tests {
 
         lines.push(call(123, 500, "OldError"));
         let all = entries(&lines);
-        let old = cluster_errors(&all, &[]).into_iter().find(|c| c.exception_type.contains("Old")).unwrap();
-        t.known.insert(old.fingerprint, Status { known: Some(Known::Returned), fixed_ms: None });
+        let old = cluster_errors(&all, &[])
+            .into_iter()
+            .find(|c| c.exception_type.contains("Old"))
+            .unwrap();
+        t.known.insert(
+            old.fingerprint,
+            Status {
+                known: Some(Known::Returned),
+                fixed_ms: None,
+            },
+        );
         assert_eq!(titles(&t.look(1, &all)), vec!["Error returned"]);
         assert!(t.look(1, &all).is_empty());
     }
@@ -498,14 +613,23 @@ mod tests {
 
     #[test]
     fn a_rule_without_a_limit_alerts_on_each_new_match() {
-        let mut t = Test { rules: vec![rule(0, 0)], ..Default::default() };
+        let mut t = Test {
+            rules: vec![rule(0, 0)],
+            ..Default::default()
+        };
         let mut lines = vec![call(0, 400, ""), call(1, 400, "")];
         assert!(t.look(1, &entries(&lines)).is_empty());
         lines.extend([call(2, 400, ""), call(3, 200, "")]);
         // The same request again, as Blackbox stores it.
-        lines.push(call(2, 400, "").replace("\"Properties\":{", "\"Properties\":{\"Collection\":\"api_requests\","));
+        lines.push(call(2, 400, "").replace(
+            "\"Properties\":{",
+            "\"Properties\":{\"Collection\":\"api_requests\",",
+        ));
         let found = t.look(1, &entries(&lines));
-        assert_eq!((titles(&found), found[0].count), (vec!["New Watch match"], 1));
+        assert_eq!(
+            (titles(&found), found[0].count),
+            (vec!["New Watch match"], 1)
+        );
         assert!(t.look(1, &entries(&lines)).is_empty());
 
         // Another day has its own count, higher or lower.
@@ -515,15 +639,27 @@ mod tests {
 
     #[test]
     fn a_limit_alerts_when_reached_and_again_only_after_a_pause() {
-        let mut t = Test { rules: vec![rule(3, 5)], ..Default::default() };
+        let mut t = Test {
+            rules: vec![rule(3, 5)],
+            ..Default::default()
+        };
         let mut lines = vec![call(0, 400, ""), call(1, 400, "")];
         t.look(1, &entries(&lines));
         lines.push(call(10, 400, ""));
-        assert!(t.look(1, &entries(&lines)).is_empty(), "three calls, but not within five minutes");
+        assert!(
+            t.look(1, &entries(&lines)).is_empty(),
+            "three calls, but not within five minutes"
+        );
         lines.extend([call(11, 400, ""), call(12, 400, "")]);
-        assert_eq!(titles(&t.look(1, &entries(&lines))), vec!["Watch limit reached"]);
+        assert_eq!(
+            titles(&t.look(1, &entries(&lines))),
+            vec!["Watch limit reached"]
+        );
         lines.push(call(13, 400, ""));
-        assert!(t.look(1, &entries(&lines)).is_empty(), "still the same burst");
+        assert!(
+            t.look(1, &entries(&lines)).is_empty(),
+            "still the same burst"
+        );
         lines.extend([call(40, 400, ""), call(41, 400, ""), call(42, 400, "")]);
         assert_eq!(t.look(1, &entries(&lines)).len(), 1);
     }
@@ -531,7 +667,13 @@ mod tests {
     #[test]
     fn an_edited_or_enabled_rule_starts_from_a_new_baseline() {
         let lines = entries(&[call(0, 400, ""), call(1, 400, ""), call(2, 400, "")]);
-        let mut t = Test { rules: vec![WatchRule { enabled: false, ..rule(0, 0) }], ..Default::default() };
+        let mut t = Test {
+            rules: vec![WatchRule {
+                enabled: false,
+                ..rule(0, 0)
+            }],
+            ..Default::default()
+        };
         t.look(1, &lines);
         t.rules = vec![rule(0, 0)];
         assert!(t.look(1, &lines).is_empty());
@@ -541,7 +683,10 @@ mod tests {
 
     #[test]
     fn notifications_hold_only_types_and_counts() {
-        let mut t = Test { rules: vec![rule(0, 0)], ..Default::default() };
+        let mut t = Test {
+            rules: vec![rule(0, 0)],
+            ..Default::default()
+        };
         let mut lines: Vec<String> = (0..120).map(|m| call(m, 200, "")).collect();
         t.look(1, &entries(&lines));
         lines.extend([call(121, 500, "FreshError"), call(122, 400, "")]);

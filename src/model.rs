@@ -157,7 +157,9 @@ impl LogEntry {
 
     pub fn raw_pretty(&self) -> String {
         match serde_json::from_str::<Value>(&self.raw_line) {
-            Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| self.raw_line.clone()),
+            Ok(value) => {
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| self.raw_line.clone())
+            }
             Err(_) => self.raw_line.clone(),
         }
     }
@@ -261,13 +263,7 @@ impl LogEntry {
     pub fn request_path(&self) -> Option<&str> {
         prop_str(
             &self.properties,
-            &[
-                "RequestPath",
-                "Path",
-                "ClientRequestPath",
-                "Uri",
-                "Url",
-            ],
+            &["RequestPath", "Path", "ClientRequestPath", "Uri", "Url"],
         )
     }
 
@@ -280,7 +276,12 @@ impl LogEntry {
     pub fn request_method(&self) -> Option<&str> {
         prop_str(
             &self.properties,
-            &["RequestMethod", "Method", "ClientRequestMethod", "HttpMethod"],
+            &[
+                "RequestMethod",
+                "Method",
+                "ClientRequestMethod",
+                "HttpMethod",
+            ],
         )
     }
 
@@ -395,11 +396,7 @@ impl LogEntry {
         self.properties
             .get("RequestId")
             .and_then(|v| v.as_str())
-            .or_else(|| {
-                self.properties
-                    .get("ConnectionId")
-                    .and_then(|v| v.as_str())
-            })
+            .or_else(|| self.properties.get("ConnectionId").and_then(|v| v.as_str()))
     }
 
     /// Prefer TraceId, then RequestId — used to find all related events for one call.
@@ -425,6 +422,46 @@ impl LogEntry {
             (Some(m), Some(p)) => format!("{m} {p}"),
             (None, Some(p)) => p.to_string(),
             _ => self.message.clone(),
+        }
+    }
+
+    /// Stage label for a related event in the call flow.
+    pub fn flow_kind(&self) -> &'static str {
+        match self.collection_name() {
+            Some("api_requests") if self.message.to_ascii_lowercase().contains("outbound") => {
+                "HTTP"
+            }
+            Some("api_requests") if self.status_code().is_some() => "Completed",
+            Some("api_requests") => "Request",
+            Some("security_events") => "Security",
+            Some("database_operations") => "Database",
+            Some("api_exceptions") => "Exception",
+            Some("performance_metrics") => "Performance",
+            _ => match self.level.as_str() {
+                "Error" | "Fatal" => "Error",
+                "Warning" => "Warning",
+                _ => "Log",
+            },
+        }
+    }
+
+    /// What this step actually did: the rendered message, then the HTTP call.
+    pub fn flow_action(&self) -> String {
+        let message = self
+            .message
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let message = message
+            .split(" StackTrace:")
+            .next()
+            .unwrap_or(message)
+            .trim();
+        if message.is_empty() {
+            self.http_label()
+        } else {
+            message.to_string()
         }
     }
 
@@ -539,7 +576,11 @@ fn prop_f64(props: &BTreeMap<String, Value>, key: &str) -> Option<f64> {
 
 fn prop_str<'a>(props: &'a BTreeMap<String, Value>, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
-        if let Some(s) = props.get(*key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(s) = props
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             return Some(s);
         }
     }
@@ -569,10 +610,7 @@ mod tests {
             strip_path_params("/WealthApi/Auth/TokenAuthenticate?token=abc.def"),
             "/WealthApi/Auth/TokenAuthenticate"
         );
-        assert_eq!(
-            strip_path_params("/Auth/Login?x=1&y=2#frag"),
-            "/Auth/Login"
-        );
+        assert_eq!(strip_path_params("/Auth/Login?x=1&y=2#frag"), "/Auth/Login");
         assert_eq!(strip_path_params("/Auth/Login"), "/Auth/Login");
         assert_eq!(strip_path_params("/Auth/Login/"), "/Auth/Login");
         assert_eq!(strip_path_params("/"), "/");

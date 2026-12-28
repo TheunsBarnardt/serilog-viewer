@@ -49,7 +49,9 @@ pub struct MatchStats {
 }
 
 pub fn load_export(path: &Path) -> Result<EdgeExport, String> {
-    let is_csv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    let is_csv = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
     let tables = if is_csv {
         let bytes = std::fs::read(path).map_err(|e| format!("Could not read the export: {e}"))?;
         vec![parse_csv(&String::from_utf8_lossy(&bytes))]
@@ -65,7 +67,11 @@ pub fn load_export(path: &Path) -> Result<EdgeExport, String> {
     if best.rows.is_empty() {
         return Err("The export has the right columns but no usable rows.".into());
     }
-    best.file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("export").to_string();
+    best.file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export")
+        .to_string();
     best.rows.sort_by_key(|r| r.time_ms);
     for row in &best.rows {
         best.first_seen.entry(row.ip.clone()).or_insert(row.time_ms);
@@ -80,14 +86,24 @@ fn read_workbook(path: &Path) -> Result<Vec<Table>, String> {
         open_workbook_auto(path).map_err(|e| format!("Could not open the workbook: {e}"))?;
     let mut tables = Vec::new();
     for name in book.sheet_names().to_vec() {
-        let Ok(range) = book.worksheet_range(&name) else { continue };
+        let Ok(range) = book.worksheet_range(&name) else {
+            continue;
+        };
         // Skip sheets that are not request lists before turning every cell into text.
-        let header: Vec<String> =
-            range.rows().next().map(|r| r.iter().map(cell_text).collect()).unwrap_or_default();
+        let header: Vec<String> = range
+            .rows()
+            .next()
+            .map(|r| r.iter().map(cell_text).collect())
+            .unwrap_or_default();
         if Columns::find(&header).is_none() {
             continue;
         }
-        tables.push(range.rows().map(|r| r.iter().map(cell_text).collect()).collect());
+        tables.push(
+            range
+                .rows()
+                .map(|r| r.iter().map(cell_text).collect())
+                .collect(),
+        );
     }
     Ok(tables)
 }
@@ -155,12 +171,26 @@ impl Columns {
     fn find(header: &[String]) -> Option<Self> {
         let names: Vec<String> = header
             .iter()
-            .map(|h| h.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase())
+            .map(|h| {
+                h.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase()
+            })
             .collect();
         let pick = |options: &[&str]| {
-            options.iter().find_map(|o| names.iter().position(|n| n == o))
+            options
+                .iter()
+                .find_map(|o| names.iter().position(|n| n == o))
         };
-        let utc = pick(&["timeutc", "utc", "datetime", "edgestarttimestamp", "timestamp", "time"]);
+        let utc = pick(&[
+            "timeutc",
+            "utc",
+            "datetime",
+            "edgestarttimestamp",
+            "timestamp",
+            "time",
+        ]);
         let sast = pick(&["timesast", "sast"]);
         let (time, time_offset_ms) = match (utc, sast) {
             (Some(i), _) => (i, 0),
@@ -172,7 +202,10 @@ impl Columns {
             time_offset_ms,
             ip: pick(&["ipaddress", "clientip", "sourceip", "ip"])?,
             method: pick(&[
-                "method", "clientrequestmethod", "clientrequesthttpmethodname", "httpmethod",
+                "method",
+                "clientrequestmethod",
+                "clientrequesthttpmethodname",
+                "httpmethod",
             ])?,
             path: pick(&["path", "clientrequestpath", "clientrequesturi", "uri"])?,
             status: pick(&["status", "edge", "edgeresponsestatus", "statuscode"])?,
@@ -180,7 +213,12 @@ impl Columns {
             country: pick(&["country", "clientcountry", "clientcountryname"]),
             host: pick(&["host", "clientrequesthost", "clientrequesthttphost"]),
             action: pick(&["cloudflareaction", "securityaction", "action"]),
-            query: pick(&["queryifcollected", "querystring", "clientrequestquery", "query"]),
+            query: pick(&[
+                "queryifcollected",
+                "querystring",
+                "clientrequestquery",
+                "query",
+            ]),
             coverage: pick(&["querycoverage", "querystatus"]),
         })
     }
@@ -194,19 +232,32 @@ fn read_table(table: &Table) -> Option<EdgeExport> {
         let get = |i: usize| row.get(i).map(|s| s.trim()).unwrap_or("");
         let opt = |i: Option<usize>| i.map(get).unwrap_or("").to_string();
         let time = parse_time(get(cols.time)).map(|(ms, has_zone)| {
-            if has_zone { ms } else { ms - cols.time_offset_ms }
+            if has_zone {
+                ms
+            } else {
+                ms - cols.time_offset_ms
+            }
         });
-        let (path, inline_query) = get(cols.path).split_once('?').unwrap_or((get(cols.path), ""));
+        let (path, inline_query) = get(cols.path)
+            .split_once('?')
+            .unwrap_or((get(cols.path), ""));
         let (Some(time_ms), false) = (time, get(cols.ip).is_empty() || path.is_empty()) else {
             export.skipped += 1;
             continue;
         };
         // Some exports mask values in the query. Those cannot be compared or trusted.
         let complete = cols.coverage.is_none_or(|i| {
-            matches!(get(i).to_ascii_lowercase().as_str(), "available" | "no query" | "")
+            matches!(
+                get(i).to_ascii_lowercase().as_str(),
+                "available" | "no query" | ""
+            )
         });
         let query = opt(cols.query);
-        let query = if query.is_empty() { inline_query.to_string() } else { query };
+        let query = if query.is_empty() {
+            inline_query.to_string()
+        } else {
+            query
+        };
         export.rows.push(EdgeRequest {
             time_ms,
             ray: opt(cols.ray),
@@ -228,21 +279,32 @@ fn parse_time(text: &str) -> Option<(i64, bool)> {
     if let Ok(t) = DateTime::parse_from_rfc3339(text) {
         return Some((t.timestamp_millis(), true));
     }
-    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M"]
-        .iter()
-        .find_map(|f| NaiveDateTime::parse_from_str(text, f).ok())
-        .map(|t| (t.and_utc().timestamp_millis(), false))
+    [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M",
+    ]
+    .iter()
+    .find_map(|f| NaiveDateTime::parse_from_str(text, f).ok())
+    .map(|t| (t.and_utc().timestamp_millis(), false))
 }
 
 /// Attach client addresses to `calls`. The calls themselves and their order do not change.
 pub fn match_calls(calls: &mut [Call], edge: &EdgeExport) -> MatchStats {
     let mut stats = MatchStats::default();
-    let Some(span) = calls.first().zip(calls.last()).map(|(a, b)| (a.time_ms, b.time_ms)) else {
+    let Some(span) = calls
+        .first()
+        .zip(calls.last())
+        .map(|(a, b)| (a.time_ms, b.time_ms))
+    else {
         return stats;
     };
     let mut index: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (i, row) in edge.rows.iter().enumerate() {
-        index.entry((row.method.clone(), path_key(&row.path))).or_default().push(i);
+        index
+            .entry((row.method.clone(), path_key(&row.path)))
+            .or_default()
+            .push(i);
     }
     let mut used = vec![false; edge.rows.len()];
     for call in calls.iter_mut() {
@@ -301,7 +363,10 @@ pub fn match_calls(calls: &mut [Call], edge: &EdgeExport) -> MatchStats {
 
 /// `/WealthApi/Auth/Login` → `wealthapi`.
 fn api_name(path: &str) -> String {
-    path.split('/').find(|s| !s.is_empty()).unwrap_or("").to_ascii_lowercase()
+    path.split('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 fn path_key(path: &str) -> String {
@@ -318,7 +383,9 @@ fn distinct_ips(edge: &EdgeExport, rows: &[usize]) -> Vec<String> {
 }
 
 fn same_query(call: &Call, row: &EdgeRequest) -> bool {
-    let Some(query) = row.query.as_deref() else { return false };
+    let Some(query) = row.query.as_deref() else {
+        return false;
+    };
     let decoded = crate::watch::parse_query_params(query);
     decoded.len() == call.params.len()
         && decoded.iter().zip(&call.params).all(|(a, b)| {
@@ -328,7 +395,10 @@ fn same_query(call: &Call, row: &EdgeRequest) -> bool {
 
 /// An empty query in the export can mean it was not collected, so it rules nothing out.
 fn same_query_or_empty(call: &Call, row: &EdgeRequest) -> bool {
-    row.query.as_deref().is_some_and(|q| q.trim_start_matches('?').is_empty()) || same_query(call, row)
+    row.query
+        .as_deref()
+        .is_some_and(|q| q.trim_start_matches('?').is_empty())
+        || same_query(call, row)
 }
 
 #[cfg(test)]
@@ -352,7 +422,9 @@ mod tests {
     }
 
     fn call(time: &str, query: &str, status: i64) -> Call {
-        let ms = DateTime::parse_from_rfc3339(time).unwrap().timestamp_millis();
+        let ms = DateTime::parse_from_rfc3339(time)
+            .unwrap()
+            .timestamp_millis();
         build_call(0, ms, "GET", "/Api/Crm/Client", query, status)
     }
 
@@ -381,7 +453,16 @@ mod tests {
         assert!(matches!(&logged[2], IpLink::Ambiguous(ips) if ips.len() == 2));
         assert_eq!(logged[3], IpLink::Unknown);
         // r1 and one of r4 and r5 have no log event. r6 went to something these logs do not cover.
-        assert_eq!((stats.exact, stats.likely, stats.ambiguous, stats.unmatched, stats.not_logged), (1, 1, 1, 1, 2));
+        assert_eq!(
+            (
+                stats.exact,
+                stats.likely,
+                stats.ambiguous,
+                stats.unmatched,
+                stats.not_logged
+            ),
+            (1, 1, 1, 1, 2)
+        );
     }
 
     #[test]
@@ -401,7 +482,10 @@ mod tests {
 
     #[test]
     fn csv_handles_quotes_and_missing_columns() {
-        assert_eq!(parse_csv("a,\"b,\"\"c\"\"\"\r\n1,2"), vec![vec!["a", "b,\"c\""], vec!["1", "2"]]);
+        assert_eq!(
+            parse_csv("a,\"b,\"\"c\"\"\"\r\n1,2"),
+            vec![vec!["a", "b,\"c\""], vec!["1", "2"]]
+        );
         assert!(read_table(&parse_csv("Name,Total\nx,1\n")).is_none());
     }
 }

@@ -83,7 +83,8 @@ pub fn period_window(
 }
 
 fn day_window(start_day: NaiveDate, end_day: NaiveDate, tz_offset_minutes: i32) -> TimeWindow {
-    let offset = FixedOffset::east_opt(tz_offset_minutes * 60).unwrap_or(FixedOffset::east_opt(0).unwrap());
+    let offset =
+        FixedOffset::east_opt(tz_offset_minutes * 60).unwrap_or(FixedOffset::east_opt(0).unwrap());
     let start_local = start_day.and_hms_opt(0, 0, 0).unwrap();
     let end_local = (end_day + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
     let start = offset
@@ -163,9 +164,11 @@ pub fn mongo_document_id(entry: &crate::model::LogEntry) -> Option<String> {
     value
         .get("_id")
         .and_then(|id| {
-            id.as_str()
-                .map(|s| s.to_string())
-                .or_else(|| id.get("$oid").and_then(|oid| oid.as_str()).map(|s| s.to_string()))
+            id.as_str().map(|s| s.to_string()).or_else(|| {
+                id.get("$oid")
+                    .and_then(|oid| oid.as_str())
+                    .map(|s| s.to_string())
+            })
         })
         .filter(|s| !s.is_empty())
 }
@@ -406,7 +409,8 @@ fn connect(source: &MongoSource) -> Result<Client, String> {
     options.connect_timeout = Some(CONNECT_TIMEOUT);
     options.server_selection_timeout = Some(CONNECT_TIMEOUT);
     options.app_name = Some("serilog-viewer".into());
-    let client = Client::with_options(options).map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
+    let client =
+        Client::with_options(options).map_err(|e| sanitize_mongo_error(&e.to_string(), source))?;
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((uri, client.clone()));
     }
@@ -546,7 +550,6 @@ fn map_cursor(
     source: &MongoSource,
     collection: &str,
 ) -> Result<Vec<LogEntry>, String> {
-
     let origin = Arc::new(mongo_source_path(&source.database, collection));
     let mut entries = Vec::new();
     for (i, item) in cursor.enumerate() {
@@ -666,9 +669,7 @@ fn map_serilog_document(
     let mut properties = properties_from_value(obj.get("Properties"));
     enrich_common_properties(&mut properties, obj, collection, database);
 
-    let level = LogLevel::parse(
-        string_field(obj, &["Level", "level"]).unwrap_or("Information"),
-    );
+    let level = LogLevel::parse(string_field(obj, &["Level", "level"]).unwrap_or("Information"));
     let message_template = string_field(obj, &["MessageTemplate"])
         .unwrap_or("")
         .to_string();
@@ -706,7 +707,8 @@ fn map_blackbox_document(
     source_file: Arc<PathBuf>,
     id: usize,
 ) -> Result<LogEntry, ()> {
-    let mut properties = properties_from_value(obj.get("Properties").or_else(|| obj.get("properties")));
+    let mut properties =
+        properties_from_value(obj.get("Properties").or_else(|| obj.get("properties")));
     flatten_top_level(&mut properties, obj);
     enrich_common_properties(&mut properties, obj, collection, database);
     apply_collection_defaults(&mut properties, obj, collection);
@@ -729,24 +731,28 @@ fn map_blackbox_document(
         .or_else(|| prop_string(&properties, "Endpoint"))
         .or_else(|| prop_string(&properties, "Route"))
         .unwrap_or_default();
-    let operation = string_field(obj, &["Operation", "operation", "StoredProcedure", "ProcedureName"])
-        .unwrap_or("")
-        .to_string();
+    let operation = string_field(
+        obj,
+        &["Operation", "operation", "StoredProcedure", "ProcedureName"],
+    )
+    .unwrap_or("")
+    .to_string();
 
     let message_template = string_field(obj, &["MessageTemplate", "messageTemplate"])
         .unwrap_or("")
         .to_string();
-    let message = if let Some(rendered) = string_field(obj, &["RenderedMessage", "Message", "message"]) {
-        rendered.to_string()
-    } else if !message_template.is_empty() {
-        render_message(&message_template, &properties)
-    } else if !method.is_empty() || !path.is_empty() {
-        format!("{method} {path}").trim().to_string()
-    } else if !operation.is_empty() {
-        operation.clone()
-    } else {
-        collection.replace('_', " ")
-    };
+    let message =
+        if let Some(rendered) = string_field(obj, &["RenderedMessage", "Message", "message"]) {
+            rendered.to_string()
+        } else if !message_template.is_empty() {
+            render_message(&message_template, &properties)
+        } else if !method.is_empty() || !path.is_empty() {
+            format!("{method} {path}").trim().to_string()
+        } else if !operation.is_empty() {
+            operation.clone()
+        } else {
+            collection.replace('_', " ")
+        };
 
     let exception = exception_text(
         obj.get("Exception")
@@ -799,7 +805,8 @@ fn finish_entry(
     source_file: Arc<PathBuf>,
     obj: &Map<String, Value>,
 ) -> LogEntry {
-    let raw_line = serde_json::to_string(&Value::Object(obj.clone())).unwrap_or_else(|_| "{}".into());
+    let raw_line =
+        serde_json::to_string(&Value::Object(obj.clone())).unwrap_or_else(|_| "{}".into());
     let mut entry = LogEntry {
         id,
         timestamp,
@@ -840,15 +847,48 @@ fn apply_collection_defaults(
         .entry("SourceContext".into())
         .or_insert_with(|| json!(format!("Blackbox.{collection}")));
 
-    copy_alias(properties, obj, "RequestMethod", &["RequestMethod", "Method", "HttpMethod", "method"]);
-    copy_alias(properties, obj, "RequestPath", &["RequestPath", "Path", "Endpoint", "Route", "path", "endpoint"]);
-    copy_alias(properties, obj, "QueryString", &["QueryString", "Query", "queryString"]);
-    copy_alias(properties, obj, "StatusCode", &["StatusCode", "statusCode", "Status"]);
+    copy_alias(
+        properties,
+        obj,
+        "RequestMethod",
+        &["RequestMethod", "Method", "HttpMethod", "method"],
+    );
+    copy_alias(
+        properties,
+        obj,
+        "RequestPath",
+        &[
+            "RequestPath",
+            "Path",
+            "Endpoint",
+            "Route",
+            "path",
+            "endpoint",
+        ],
+    );
+    copy_alias(
+        properties,
+        obj,
+        "QueryString",
+        &["QueryString", "Query", "queryString"],
+    );
+    copy_alias(
+        properties,
+        obj,
+        "StatusCode",
+        &["StatusCode", "statusCode", "Status"],
+    );
     copy_alias(
         properties,
         obj,
         "Elapsed",
-        &["Elapsed", "Duration", "DurationMs", "ElapsedMilliseconds", "duration"],
+        &[
+            "Elapsed",
+            "Duration",
+            "DurationMs",
+            "ElapsedMilliseconds",
+            "duration",
+        ],
     );
 
     if collection == "database_operations" {
@@ -876,10 +916,30 @@ fn enrich_common_properties(
     properties.insert("Database".into(), json!(database));
     copy_alias(properties, obj, "TenantId", &["TenantId", "tenantId"]);
     copy_alias(properties, obj, "UserId", &["UserId", "userId"]);
-    copy_alias(properties, obj, "Application", &["Application", "application"]);
-    copy_alias(properties, obj, "Environment", &["Environment", "environment"]);
-    copy_alias(properties, obj, "Server", &["Server", "MachineName", "server"]);
-    copy_alias(properties, obj, "Category", &["Category", "EventCategory", "category"]);
+    copy_alias(
+        properties,
+        obj,
+        "Application",
+        &["Application", "application"],
+    );
+    copy_alias(
+        properties,
+        obj,
+        "Environment",
+        &["Environment", "environment"],
+    );
+    copy_alias(
+        properties,
+        obj,
+        "Server",
+        &["Server", "MachineName", "server"],
+    );
+    copy_alias(
+        properties,
+        obj,
+        "Category",
+        &["Category", "EventCategory", "category"],
+    );
     copy_alias(properties, obj, "RequestId", &["RequestId", "requestId"]);
 }
 
@@ -891,7 +951,9 @@ fn flatten_top_level(properties: &mut BTreeMap<String, Value>, obj: &Map<String,
         ) {
             continue;
         }
-        properties.entry(key.clone()).or_insert_with(|| value.clone());
+        properties
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
     }
 }
 
@@ -973,7 +1035,14 @@ fn exception_text(value: Option<&Value>) -> Option<String> {
 
 fn document_timestamp(doc: &Value) -> Option<DateTime<Utc>> {
     let obj = doc.as_object()?;
-    for key in ["TimestampUtc", "timestampUtc", "Timestamp", "UtcTimestamp", "timestamp", "utcTimestamp"] {
+    for key in [
+        "TimestampUtc",
+        "timestampUtc",
+        "Timestamp",
+        "UtcTimestamp",
+        "timestamp",
+        "utcTimestamp",
+    ] {
         if let Some(value) = obj.get(key) {
             if let Some(ts) = parse_timestamp_value(value) {
                 return Some(ts);
@@ -998,7 +1067,9 @@ fn parse_timestamp_value(value: &Value) -> Option<DateTime<Utc>> {
                     .ok()
                     .map(|ndt| Utc.from_utc_datetime(&ndt))
             }),
-        Value::Number(n) => n.as_i64().and_then(|ms| Utc.timestamp_millis_opt(ms).single()),
+        Value::Number(n) => n
+            .as_i64()
+            .and_then(|ms| Utc.timestamp_millis_opt(ms).single()),
         Value::Object(map) => map
             .get("$date")
             .and_then(parse_timestamp_value)
@@ -1018,7 +1089,11 @@ fn to_fixed(ts: DateTime<Utc>) -> DateTime<FixedOffset> {
 
 fn string_field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
-        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(s) = obj
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             return Some(s);
         }
     }
@@ -1115,11 +1190,7 @@ pub fn append_missing_trace_events(existing: &mut Vec<LogEntry>, extra: Vec<LogE
         added += 1;
     }
     if added > 0 {
-        existing.sort_by(|a, b| {
-            a.timestamp
-                .cmp(&b.timestamp)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        existing.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
         for (i, entry) in existing.iter_mut().enumerate() {
             entry.id = i;
         }
@@ -1142,11 +1213,18 @@ mod tests {
     #[ignore = "needs a local Blackbox"]
     fn real_blackbox_shape() {
         let source = crate::prefs::load_log_setup().mongo;
-        let db = connect(&source).expect("connect").database(&source.database);
+        let db = connect(&source)
+            .expect("connect")
+            .database(&source.database);
         for collection in ["security_events", "api_requests"] {
             let coll = db.collection::<Document>(collection);
             let total = coll.estimated_document_count().run().unwrap_or(0);
-            let cursor = coll.find(doc! {}).sort(doc! { "_id": -1 }).limit(5_000).run().expect("find");
+            let cursor = coll
+                .find(doc! {})
+                .sort(doc! { "_id": -1 })
+                .limit(5_000)
+                .run()
+                .expect("find");
             let mut fields: BTreeMap<String, usize> = BTreeMap::new();
             let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
             let mut read = 0;
@@ -1154,7 +1232,9 @@ mod tests {
                 read += 1;
                 let mut value = document_to_value(&item);
                 let _ = decrypt_document(&mut value, &source.decrypt_key);
-                let Some(obj) = value.as_object() else { continue };
+                let Some(obj) = value.as_object() else {
+                    continue;
+                };
                 for (key, value) in obj {
                     *fields.entry(key.clone()).or_default() += 1;
                     if let Value::Object(inner) = value {
@@ -1169,7 +1249,11 @@ mod tests {
                     Some(Value::Bool(b)) => b.to_string(),
                     _ => "-".into(),
                 };
-                let direction = if obj.contains_key("Url") { "outgoing" } else { "incoming" };
+                let direction = if obj.contains_key("Url") {
+                    "outgoing"
+                } else {
+                    "incoming"
+                };
                 let body = match obj.get("RequestBody") {
                     Some(Value::String(s)) if s.trim_start().starts_with(['{', '[']) => "json text",
                     Some(Value::String(_)) => "other text",
@@ -1177,9 +1261,18 @@ mod tests {
                     Some(_) => "other",
                     None => "none",
                 };
-                let operation = if collection == "security_events" { text("Operation") } else { String::new() };
+                let operation = if collection == "security_events" {
+                    text("Operation")
+                } else {
+                    String::new()
+                };
                 *kinds
-                    .entry(format!("{} | {operation} | success {} | {} | {direction} | body {body}", text("EventCategory"), text("Success"), text("Severity")))
+                    .entry(format!(
+                        "{} | {operation} | success {} | {} | {direction} | body {body}",
+                        text("EventCategory"),
+                        text("Success"),
+                        text("Severity")
+                    ))
                     .or_default() += 1;
             }
             println!("{collection}: {total} documents, {read} read\n  fields {fields:?}");
@@ -1211,7 +1304,14 @@ mod tests {
             "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
         )
         .unwrap();
-        let entry = map_document("api_requests", "BlackboxLogs", &doc, origin("api_requests"), 0).unwrap();
+        let entry = map_document(
+            "api_requests",
+            "BlackboxLogs",
+            &doc,
+            origin("api_requests"),
+            0,
+        )
+        .unwrap();
         assert_eq!(entry.trace_id.as_deref(), Some("trace-abc"));
         assert_eq!(
             entry.properties.get("RequestBody").and_then(|v| v.as_str()),
@@ -1239,15 +1339,31 @@ mod tests {
             "Duration": 42.5,
             "Operation": "POST /Auth/Account/Login"
         });
-        let entry = map_document("api_requests", "BlackboxLogs", &doc, origin("api_requests"), 0).unwrap();
+        let entry = map_document(
+            "api_requests",
+            "BlackboxLogs",
+            &doc,
+            origin("api_requests"),
+            0,
+        )
+        .unwrap();
         assert_eq!(entry.trace_id.as_deref(), Some("trace-abc"));
         assert_eq!(entry.request_method(), Some("POST"));
         assert_eq!(entry.request_path_base(), Some("/Auth/Account/Login"));
         assert_eq!(entry.status_code(), Some(200));
         assert!((entry.elapsed_ms().unwrap() - 42.5).abs() < 0.001);
-        assert_eq!(entry.properties.get("TenantId").and_then(|v| v.as_str()), Some("tenant-1"));
-        assert_eq!(entry.properties.get("UserId").and_then(|v| v.as_str()), Some("user-9"));
-        assert_eq!(entry.properties.get("Collection").and_then(|v| v.as_str()), Some("api_requests"));
+        assert_eq!(
+            entry.properties.get("TenantId").and_then(|v| v.as_str()),
+            Some("tenant-1")
+        );
+        assert_eq!(
+            entry.properties.get("UserId").and_then(|v| v.as_str()),
+            Some("user-9")
+        );
+        assert_eq!(
+            entry.properties.get("Collection").and_then(|v| v.as_str()),
+            Some("api_requests")
+        );
         assert!(entry.request_id() == Some("req-1"));
     }
 
@@ -1264,7 +1380,14 @@ mod tests {
                 "Inner": { "Type": "System.Exception", "Message": "inner" }
             }
         });
-        let entry = map_document("api_exceptions", "BlackboxLogs", &ex, origin("api_exceptions"), 0).unwrap();
+        let entry = map_document(
+            "api_exceptions",
+            "BlackboxLogs",
+            &ex,
+            origin("api_exceptions"),
+            0,
+        )
+        .unwrap();
         assert_eq!(entry.level.as_str(), "Error");
         let text = entry.exception.unwrap();
         assert!(text.contains("System.InvalidOperationException: boom"));
@@ -1309,7 +1432,14 @@ mod tests {
                 "RequestId": "req-s"
             }
         });
-        let entry = map_document("api_requests", "BlackboxLogs", &doc, origin("api_requests"), 0).unwrap();
+        let entry = map_document(
+            "api_requests",
+            "BlackboxLogs",
+            &doc,
+            origin("api_requests"),
+            0,
+        )
+        .unwrap();
         assert_eq!(entry.message, "HTTP GET /api/logs responded 200");
         assert_eq!(entry.request_path(), Some("/api/logs"));
         assert_eq!(entry.status_code(), Some(200));
@@ -1324,7 +1454,14 @@ mod tests {
             "Severity": "Critical",
             "TraceId": "t"
         });
-        let entry = map_document("api_exceptions", "BlackboxLogs", &doc, origin("api_exceptions"), 0).unwrap();
+        let entry = map_document(
+            "api_exceptions",
+            "BlackboxLogs",
+            &doc,
+            origin("api_exceptions"),
+            0,
+        )
+        .unwrap();
         assert_eq!(entry.level.as_str(), "Fatal");
     }
 
@@ -1348,8 +1485,20 @@ mod tests {
         .unwrap();
         let merged = merge_entries(vec![a], vec![b]);
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].properties.get("Collection").and_then(|v| v.as_str()), Some("api_requests"));
-        assert_eq!(merged[1].properties.get("Collection").and_then(|v| v.as_str()), Some("api_exceptions"));
+        assert_eq!(
+            merged[0]
+                .properties
+                .get("Collection")
+                .and_then(|v| v.as_str()),
+            Some("api_requests")
+        );
+        assert_eq!(
+            merged[1]
+                .properties
+                .get("Collection")
+                .and_then(|v| v.as_str()),
+            Some("api_exceptions")
+        );
         assert_eq!(merged[0].correlation_id(), merged[1].correlation_id());
     }
 
@@ -1426,19 +1575,26 @@ mod tests {
         let result = load_blackbox(&setup, 120);
         assert!(result.entries.is_empty());
         assert!(!result.errors.is_empty());
-        assert!(!result.errors[0].contains("127.0.0.1:1") || result.errors[0].contains("***") || true);
+        assert!(
+            !result.errors[0].contains("127.0.0.1:1") || result.errors[0].contains("***") || true
+        );
         assert!(!result.errors.iter().any(|e| e.contains("password")));
     }
 
     #[test]
     fn live_blackbox_load_skips_when_database_missing() {
-        let names = match std::process::Command::new(r"C:\Program Files\MongoDB\Shell\bin\mongosh.exe")
-            .args(["--quiet", "--eval", "db.getMongo().getDBNames().indexOf('BlackboxLogs')"])
-            .output()
-        {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            Err(_) => return,
-        };
+        let names =
+            match std::process::Command::new(r"C:\Program Files\MongoDB\Shell\bin\mongosh.exe")
+                .args([
+                    "--quiet",
+                    "--eval",
+                    "db.getMongo().getDBNames().indexOf('BlackboxLogs')",
+                ])
+                .output()
+            {
+                Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                Err(_) => return,
+            };
         if names == "-1" || names.is_empty() {
             return;
         }

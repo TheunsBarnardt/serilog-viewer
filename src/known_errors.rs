@@ -38,8 +38,12 @@ impl Known {
 
     pub fn meaning(self) -> &'static str {
         match self {
-            Self::NeverSeen => "First recorded in the last 24 hours of the logs. No earlier log you loaded has it",
-            Self::Returned => "Seen again after you marked it as fixed, or after 7 loaded days without it",
+            Self::NeverSeen => {
+                "First recorded in the last 24 hours of the logs. No earlier log you loaded has it"
+            }
+            Self::Returned => {
+                "Seen again after you marked it as fixed, or after 7 loaded days without it"
+            }
         }
     }
 }
@@ -97,7 +101,11 @@ impl Store {
                     seen.last_ms = seen.last_ms.max(c.last_ms);
                 }
                 None => {
-                    let seen = Seen { first_ms: c.first_ms, last_ms: c.last_ms, ..Seen::default() };
+                    let seen = Seen {
+                        first_ms: c.first_ms,
+                        last_ms: c.last_ms,
+                        ..Seen::default()
+                    };
                     self.errors.insert(hash_key(&c.fingerprint), seen);
                 }
             }
@@ -109,7 +117,9 @@ impl Store {
     }
 
     fn status(&self, cluster: &ErrorCluster, end_ms: i64) -> Status {
-        let Some(seen) = self.errors.get(&hash_key(&cluster.fingerprint)) else { return Status::default() };
+        let Some(seen) = self.errors.get(&hash_key(&cluster.fingerprint)) else {
+            return Status::default();
+        };
         let recent = |ms: i64| ms >= end_ms - DAY && ms <= end_ms;
         let after_fix = seen.fixed_ms.is_some_and(|fixed| cluster.last_ms > fixed);
         let known = if after_fix || seen.returned_ms.is_some_and(recent) {
@@ -119,14 +129,21 @@ impl Store {
         } else {
             None
         };
-        Status { known, fixed_ms: seen.fixed_ms }
+        Status {
+            known,
+            fixed_ms: seen.fixed_ms,
+        }
     }
 }
 
 /// Loaded days strictly between two times.
 fn quiet_days(days: &BTreeSet<i64>, from_ms: i64, to_ms: i64) -> usize {
     let (from, to) = (day_of(from_ms) + 1, day_of(to_ms));
-    if from >= to { 0 } else { days.range(from..to).count() }
+    if from >= to {
+        0
+    } else {
+        days.range(from..to).count()
+    }
 }
 
 // ---- File ----
@@ -140,7 +157,8 @@ fn store_path() -> Option<PathBuf> {
 
 fn read(path: &Path) -> Result<Store, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("Could not read the error history: {e}")),
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Could not read the error history: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
         Err(e) => Err(format!("Could not read the error history: {e}")),
     }
@@ -166,12 +184,21 @@ fn change<T>(path: &Path, edit: impl FnOnce(&mut Store) -> T) -> Result<T, Strin
 }
 
 /// Add the loaded groups to the history and return what is special about them.
-pub fn learn(clusters: &[ErrorCluster], days: &BTreeSet<i64>, end_ms: i64) -> Result<Statuses, String> {
+pub fn learn(
+    clusters: &[ErrorCluster],
+    days: &BTreeSet<i64>,
+    end_ms: i64,
+) -> Result<Statuses, String> {
     let path = store_path().ok_or("No folder to save the error history in.")?;
     learn_at(&path, clusters, days, end_ms)
 }
 
-fn learn_at(path: &Path, clusters: &[ErrorCluster], days: &BTreeSet<i64>, end_ms: i64) -> Result<Statuses, String> {
+fn learn_at(
+    path: &Path,
+    clusters: &[ErrorCluster],
+    days: &BTreeSet<i64>,
+    end_ms: i64,
+) -> Result<Statuses, String> {
     if days.is_empty() {
         return Ok(Statuses::default());
     }
@@ -227,7 +254,8 @@ mod tests {
 
     impl File {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("known-{name}-{}.json", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("known-{name}-{}.json", std::process::id()));
             let _ = std::fs::remove_file(&path);
             Self(path)
         }
@@ -251,10 +279,25 @@ mod tests {
     fn the_first_load_only_learns_and_saves_no_text() {
         let file = File::new("first");
         assert_eq!(file.load(&[group("Old", &[0.5])], 0..1), None);
-        assert_eq!(file.load(&[group("Old", &[1.5])], 1..2), None, "seen before");
-        assert_eq!(file.load(&[group("Fresh", &[1.6])], 1..2), Some(Known::NeverSeen));
-        assert_eq!(file.load(&[group("Fresh", &[1.6, 1.7])], 1..2), Some(Known::NeverSeen), "still new on a refresh");
-        assert_eq!(file.load(&[group("Fresh", &[1.6, 2.9])], 1..3), None, "a day later it is known");
+        assert_eq!(
+            file.load(&[group("Old", &[1.5])], 1..2),
+            None,
+            "seen before"
+        );
+        assert_eq!(
+            file.load(&[group("Fresh", &[1.6])], 1..2),
+            Some(Known::NeverSeen)
+        );
+        assert_eq!(
+            file.load(&[group("Fresh", &[1.6, 1.7])], 1..2),
+            Some(Known::NeverSeen),
+            "still new on a refresh"
+        );
+        assert_eq!(
+            file.load(&[group("Fresh", &[1.6, 2.9])], 1..3),
+            None,
+            "a day later it is known"
+        );
         let text = std::fs::read_to_string(&file.0).unwrap();
         assert!(!text.contains("Fresh") && !text.contains("jane") && !text.contains("Shop"));
     }
@@ -264,24 +307,46 @@ mod tests {
         let file = File::new("older");
         file.load(&[group("A", &[20.5])], 20..21);
         assert_eq!(file.load(&[group("A", &[3.5])], 3..4), None);
-        assert_eq!(file.load(&[group("B", &[3.5])], 3..4), None, "older than what was learned");
+        assert_eq!(
+            file.load(&[group("B", &[3.5])], 3..4),
+            None,
+            "older than what was learned"
+        );
         let store = read(&file.0).unwrap();
         let seen = &store.errors[&hash_key(&group("A", &[0.0]).fingerprint)];
-        assert_eq!((day_of(seen.first_ms), day_of(seen.last_ms)), (START / DAY + 3, START / DAY + 20));
+        assert_eq!(
+            (day_of(seen.first_ms), day_of(seen.last_ms)),
+            (START / DAY + 3, START / DAY + 20)
+        );
     }
 
     #[test]
     fn returned_needs_quiet_days_that_were_loaded() {
         let file = File::new("quiet");
         file.load(&[group("A", &[0.5])], 0..1);
-        assert_eq!(file.load(&[group("A", &[10.5])], 10..11), None, "nobody looked at the days between");
+        assert_eq!(
+            file.load(&[group("A", &[10.5])], 10..11),
+            None,
+            "nobody looked at the days between"
+        );
 
         let file = File::new("quiet2");
         file.load(&[group("A", &[0.5])], 0..1);
         file.load(&[], 1..9);
-        assert_eq!(file.load(&[group("A", &[9.5])], 9..10), Some(Known::Returned));
-        assert_eq!(file.load(&[group("A", &[9.5, 10.9])], 9..11), None, "not news a day later");
-        assert_eq!(file.load(&[group("A", &[9.5, 10.9, 25.5])], 9..26), Some(Known::Returned), "the gap can be inside one load");
+        assert_eq!(
+            file.load(&[group("A", &[9.5])], 9..10),
+            Some(Known::Returned)
+        );
+        assert_eq!(
+            file.load(&[group("A", &[9.5, 10.9])], 9..11),
+            None,
+            "not news a day later"
+        );
+        assert_eq!(
+            file.load(&[group("A", &[9.5, 10.9, 25.5])], 9..26),
+            Some(Known::Returned),
+            "the gap can be inside one load"
+        );
     }
 
     #[test]
@@ -290,8 +355,15 @@ mod tests {
         let a = group("A", &[0.5]);
         file.load(std::slice::from_ref(&a), 0..1);
         set_fixed_at(&file.0, &a.fingerprint, Some(START + DAY)).unwrap();
-        assert_eq!(file.load(&[group("A", &[0.5])], 0..1), None, "before the fix");
-        assert_eq!(file.load(&[group("A", &[1.2])], 1..2), Some(Known::Returned));
+        assert_eq!(
+            file.load(&[group("A", &[0.5])], 0..1),
+            None,
+            "before the fix"
+        );
+        assert_eq!(
+            file.load(&[group("A", &[1.2])], 1..2),
+            Some(Known::Returned)
+        );
         set_fixed_at(&file.0, &a.fingerprint, None).unwrap();
         assert_eq!(file.load(&[group("A", &[1.2])], 1..2), None);
     }

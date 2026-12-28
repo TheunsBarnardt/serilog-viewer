@@ -18,10 +18,7 @@ const MIN_LIST_WIDTH: i32 = 180;
 const MAX_LIST_WIDTH: i32 = 640;
 
 #[component]
-pub fn AnalyticsPage(
-    analytics: AnalyticsResource,
-    on_filter: EventHandler<LogFilters>,
-) -> Element {
+pub fn AnalyticsPage(analytics: AnalyticsResource, on_filter: EventHandler<LogFilters>) -> Element {
     let selected = use_signal(|| 0usize);
     let mut list_width = use_signal(|| {
         load_ui_prefs()

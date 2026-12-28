@@ -53,7 +53,9 @@ impl Query {
         if self.groups.is_empty() {
             return true;
         }
-        self.groups.iter().any(|group| group.iter().all(|c| clause_matches(c, entry)))
+        self.groups
+            .iter()
+            .any(|group| group.iter().all(|c| clause_matches(c, entry)))
     }
 }
 
@@ -115,7 +117,8 @@ fn build_clause(field: &str, cmp: Cmp, value: &str) -> Result<Clause, String> {
 
 fn unquote(value: &str) -> String {
     let v = value.trim();
-    let quoted = (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"'));
+    let quoted =
+        (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"'));
     if quoted && v.len() >= 2 {
         v[1..v.len() - 1].to_string()
     } else {
@@ -136,7 +139,10 @@ fn field_text(entry: &LogEntry, field: &str) -> String {
             .effective_status()
             .map(|c| c.to_string())
             .unwrap_or_default(),
-        "elapsed" => entry.elapsed_ms().map(|v| v.to_string()).unwrap_or_default(),
+        "elapsed" => entry
+            .elapsed_ms()
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
         "traceid" => entry.trace_id.clone().unwrap_or_default(),
         "requestid" => entry.request_id().unwrap_or("").to_string(),
         other => entry
@@ -199,7 +205,12 @@ mod tests {
 
     #[test]
     fn half_typed_query_does_not_panic() {
-        for input in ["Level = '", "Level = \"", "Message = café and Level = Error", "é"] {
+        for input in [
+            "Level = '",
+            "Level = \"",
+            "Message = café and Level = Error",
+            "é",
+        ] {
             let _ = Query::parse(input);
         }
     }

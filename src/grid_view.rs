@@ -6,11 +6,11 @@ use crate::data_grid::{
 };
 use crate::export_xlsx::{default_events_xlsx_name, write_events_xlsx};
 use crate::filter::{LogFilters, TextPattern};
-use crate::model::{LogEntry, LogLevel};
 use crate::json_view::split_search_hits;
+use crate::model::{LogEntry, LogLevel};
 use crate::prefs::{
-    load_ui_prefs, reorder_columns, resolve_column_order, save_grid_prefs, swap_columns, SavedFilters,
-    SavedView,
+    load_ui_prefs, reorder_columns, resolve_column_order, save_grid_prefs, swap_columns,
+    SavedFilters, SavedView,
 };
 use crate::query::Query;
 use crate::redact::redact_text;
@@ -182,7 +182,10 @@ impl SerilogColumn {
 }
 
 /// Keep the current column list when new events do not add property keys.
-pub fn merge_serilog_columns(existing: &[SerilogColumn], entries: &[LogEntry]) -> Vec<SerilogColumn> {
+pub fn merge_serilog_columns(
+    existing: &[SerilogColumn],
+    entries: &[LogEntry],
+) -> Vec<SerilogColumn> {
     let mut known: BTreeSet<String> = existing
         .iter()
         .filter_map(|col| match col {
@@ -247,18 +250,14 @@ pub(crate) fn http_method_css_class(method: &str) -> &'static str {
 
 /// HTTP status color class by family (`status-2xx`, `status-4xx`, …).
 pub(crate) fn http_status_css_class(status: &str) -> &'static str {
-    let code = status
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .or_else(|| {
-            status
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse()
-                .ok()
-        });
+    let code = status.trim().parse::<i64>().ok().or_else(|| {
+        status
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()
+    });
     match code {
         Some(c) if (100..200).contains(&c) => "status-1xx",
         Some(c) if (200..300).contains(&c) => "status-2xx",
@@ -276,10 +275,7 @@ fn default_column_order(columns: &[SerilogColumn]) -> Vec<String> {
 fn columns_in_order(all: &[SerilogColumn], order: &[String]) -> Vec<SerilogColumn> {
     let mut by_id: HashMap<String, SerilogColumn> =
         all.iter().map(|c| (c.id(), c.clone())).collect();
-    order
-        .iter()
-        .filter_map(|id| by_id.remove(id))
-        .collect()
+    order.iter().filter_map(|id| by_id.remove(id)).collect()
 }
 
 fn cmp_property(left: &LogEntry, right: &LogEntry, name: &str) -> std::cmp::Ordering {
@@ -410,7 +406,11 @@ fn pinned_left(
     left
 }
 
-fn cell_style(col: &SerilogColumn, visible: &[SerilogColumn], widths: &HashMap<String, i32>) -> String {
+fn cell_style(
+    col: &SerilogColumn,
+    visible: &[SerilogColumn],
+    widths: &HashMap<String, i32>,
+) -> String {
     let width = resolved_width(col, widths);
     if col.pinned() {
         let left = pinned_left(visible, col, widths);
@@ -676,9 +676,7 @@ pub fn SerilogDataGridPanel(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let row_filters_active = row_filters()
-        .values()
-        .any(|v| !v.trim().is_empty());
+    let row_filters_active = row_filters().values().any(|v| !v.trim().is_empty());
     let filtered = filters.drill_summary().is_some() || row_filters_active;
     let advanced_count = advanced_filter_count(&filters);
     let query_error = Query::parse(&filters.query).err();
@@ -1941,14 +1939,12 @@ mod tests {
         props.insert("StatusCode".into(), json!(200));
         let cols = discover_serilog_columns(&[entry_with_props(props)]);
         assert!(cols.iter().any(|c| matches!(c, SerilogColumn::Timestamp)));
-        assert!(
-            cols.iter()
-                .any(|c| matches!(c, SerilogColumn::Property(n) if n == "RequestMethod"))
-        );
-        assert!(
-            cols.iter()
-                .any(|c| matches!(c, SerilogColumn::Property(n) if n == "StatusCode"))
-        );
+        assert!(cols
+            .iter()
+            .any(|c| matches!(c, SerilogColumn::Property(n) if n == "RequestMethod")));
+        assert!(cols
+            .iter()
+            .any(|c| matches!(c, SerilogColumn::Property(n) if n == "StatusCode")));
     }
 
     #[test]

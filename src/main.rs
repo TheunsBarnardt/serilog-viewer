@@ -1,6 +1,7 @@
 mod alerts;
 mod analytics;
 mod attack_map;
+mod blackbox_crypto;
 mod charts;
 mod cloudflare;
 mod clusters;
@@ -21,16 +22,15 @@ mod investigate_view;
 mod json_view;
 mod known_errors;
 mod load;
-mod marks;
-mod blackbox_crypto;
-mod mongo;
-mod query;
-mod redact;
 #[cfg(test)]
 mod load_tests;
+mod marks;
 mod model;
+mod mongo;
 mod parse;
 mod prefs;
+mod query;
+mod redact;
 mod setup;
 mod sources;
 mod stats;
@@ -45,17 +45,17 @@ use crate::errors_view::ErrorsPage;
 use crate::event_report::{build_event_report, default_event_pdf_name, write_event_pdf};
 use crate::export_pdf::{default_summary_pdf_name, write_summary_pdf, ErrorReport, SummaryExport};
 use crate::filter::{filter_indices, LogFilters};
-use serde_json::Value as JsonValue;
 use crate::grid_view::SerilogDataGridPanel;
 use crate::investigate_view::{use_investigate_state, Analysis, InvestigatePage};
 use crate::load::{
-    expand_loaded_files, load_paths_incremental, loaded_sources_unchanged, IncrementalPrev, LoadResult,
+    expand_loaded_files, load_paths_incremental, loaded_sources_unchanged, IncrementalPrev,
+    LoadResult,
 };
+use crate::model::LogEntry;
 use crate::mongo::{
     append_missing_trace_events, fetch_trace, is_mongo_entry, is_mongo_path, load_blackbox,
     merge_entries, mongo_document_id, tail_blackbox,
 };
-use crate::model::LogEntry;
 use crate::prefs::{
     load_log_setup, load_ui_prefs, load_watch_rules, save_log_setup, save_ui_prefs, LogSetup,
     SavedFilters, SavedView,
@@ -69,9 +69,9 @@ use crate::ui::{
 };
 use crate::watch::WatchPage;
 use dioxus::prelude::*;
+use serde_json::Value as JsonValue;
 use std::path::PathBuf;
 use std::sync::Arc;
-
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppView {
@@ -124,9 +124,7 @@ fn main() {
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             dioxus::desktop::Config::new()
-                .with_window(
-                    dioxus::desktop::WindowBuilder::new().with_title("Serilog Analyzer"),
-                )
+                .with_window(dioxus::desktop::WindowBuilder::new().with_title("Serilog Analyzer"))
                 .with_background_color((11, 11, 12, 255)),
         )
         .launch(App);
@@ -160,7 +158,8 @@ fn App() -> Element {
     let mut selected_id = use_signal(|| None::<usize>);
     let mut view = use_signal(|| AppView::Overview);
     let mut loading = use_signal(|| false);
-    let mut status = use_signal(|| "Open Serilog NDJSON .json file(s) or a folder to begin.".to_string());
+    let mut status =
+        use_signal(|| "Open Serilog NDJSON .json file(s) or a folder to begin.".to_string());
     let mut last_dir = use_signal(|| PathBuf::from(DEFAULT_DIR));
     let mut loaded_from_setup = use_signal(|| false);
     let mut startup_done = use_signal(|| false);
@@ -180,6 +179,7 @@ fn App() -> Element {
     let mut fetched_trace = use_signal(|| None::<String>);
     let mut last_updated = use_signal(|| None::<chrono::DateTime<chrono::Utc>>);
     let mut event_open = use_signal(|| false);
+    let mut event_maximized = use_signal(|| false);
     let mut events_kept = use_signal(|| false);
     let investigate = use_investigate_state();
     let mut analysis = use_signal(|| None::<Analysis>);
@@ -257,7 +257,9 @@ fn App() -> Element {
             return;
         }
         let Some(id) = selected_id() else { return };
-        let Some(entry) = app.entries.get(id) else { return };
+        let Some(entry) = app.entries.get(id) else {
+            return;
+        };
         let Some(trace) = entry.correlation_id().map(|s| s.to_string()) else {
             return;
         };
@@ -278,8 +280,8 @@ fn App() -> Element {
                 return;
             }
             let Some(app) = data() else { return };
-            let selected_key = selected_id()
-                .and_then(|id| app.entries.get(id).map(|entry| entry.bookmark_key()));
+            let selected_key =
+                selected_id().and_then(|id| app.entries.get(id).map(|entry| entry.bookmark_key()));
             let entries_for_merge = app.entries.clone();
             let columns_for_merge = app.grid_columns.clone();
             let merged = tokio::task::spawn_blocking(move || {
@@ -324,6 +326,9 @@ fn App() -> Element {
         if selected_id().is_none() && event_open() {
             event_open.set(false);
         }
+        if !event_open() && event_maximized() {
+            event_maximized.set(false);
+        }
     });
 
     use_effect(move || {
@@ -349,11 +354,9 @@ fn App() -> Element {
     let mut filter_gen = use_signal(|| 0u64);
     let mut stats_key = use_signal(|| None::<(usize, usize)>);
 
-    use_effect(move || {
-        match data() {
-            Some(app) => all_indices.set(Arc::new((0..app.entries.len()).collect())),
-            None => all_indices.set(Arc::new(Vec::new())),
-        }
+    use_effect(move || match data() {
+        Some(app) => all_indices.set(Arc::new((0..app.entries.len()).collect())),
+        None => all_indices.set(Arc::new(Vec::new())),
     });
 
     use_effect(move || {
@@ -369,6 +372,11 @@ fn App() -> Element {
                 if (e.ctrlKey || e.metaKey || e.altKey) return;
                 if (e.key === 'Enter' && (tag === 'BUTTON' || e.target.closest?.('[role="button"]'))) return;
                 if (e.key === 'Escape' && document.querySelector('.menu-panel')) return;
+                if (e.key === 'Escape' && document.querySelector('.step-drawer')) {
+                  e.preventDefault();
+                  document.querySelector('.step-drawer-close')?.click();
+                  return;
+                }
                 try { dioxus.send({ key: e.key }); } catch (_) {}
               });
             }
@@ -376,8 +384,12 @@ fn App() -> Element {
         );
         spawn(async move {
             loop {
-                let Ok(detail) = eval.recv::<JsonValue>().await else { break };
-                let Some(key) = detail.get("key").and_then(|v| v.as_str()) else { continue };
+                let Ok(detail) = eval.recv::<JsonValue>().await else {
+                    break;
+                };
+                let Some(key) = detail.get("key").and_then(|v| v.as_str()) else {
+                    continue;
+                };
                 match key {
                     "/" => {
                         event_open.set(false);
@@ -390,8 +402,11 @@ fn App() -> Element {
                         });
                     }
                     "j" | "k" => {
-                        let ids = current_event_indices(data(), filtered_source(), filtered_indices());
-                        if ids.is_empty() { continue; }
+                        let ids =
+                            current_event_indices(data(), filtered_source(), filtered_indices());
+                        if ids.is_empty() {
+                            continue;
+                        }
                         let pos = selected_id().and_then(|id| ids.iter().position(|&i| i == id));
                         let next = match pos {
                             Some(p) if key == "j" => (p + 1).min(ids.len() - 1),
@@ -401,7 +416,12 @@ fn App() -> Element {
                         selected_id.set(Some(ids[next]));
                     }
                     "Enter" => {
-                        if view() == AppView::Events && selected_id().is_some_and(|id| current_event_indices(data(), filtered_source(), filtered_indices()).contains(&id)) {
+                        if view() == AppView::Events
+                            && selected_id().is_some_and(|id| {
+                                current_event_indices(data(), filtered_source(), filtered_indices())
+                                    .contains(&id)
+                            })
+                        {
                             event_open.set(true);
                         }
                     }
@@ -494,17 +514,26 @@ fn App() -> Element {
             return;
         }
         let edge = (investigate.edge)();
-        let Some((entries, load_id)) = data.read().as_ref().map(|app| (app.entries.clone(), app.load_id)) else {
+        let Some((entries, load_id)) = data
+            .read()
+            .as_ref()
+            .map(|app| (app.entries.clone(), app.load_id))
+        else {
             analysis.set(None);
             return;
         };
-        if analysis.peek().as_ref().is_some_and(|a| a.is_for(&entries, &edge)) {
+        if analysis
+            .peek()
+            .as_ref()
+            .is_some_and(|a| a.is_for(&entries, &edge))
+        {
             return;
         }
         analysing.set(true);
         let tracker = tracker.clone();
         spawn(async move {
-            let done = tokio::task::spawn_blocking(move || Analysis::run_and_learn(entries, edge)).await;
+            let done =
+                tokio::task::spawn_blocking(move || Analysis::run_and_learn(entries, edge)).await;
             match done {
                 Ok(result) => {
                     known_errors.set(result.known.clone());
@@ -513,23 +542,30 @@ fn App() -> Element {
                     let marks = investigate.marks.peek().clone();
                     let new = tokio::task::spawn_blocking(move || {
                         let rules = load_watch_rules();
-                        tracker.lock().unwrap_or_else(|e| e.into_inner()).observe(&Snapshot {
-                            load_id,
-                            entries: &result.entries,
-                            inv: &result.inv,
-                            clusters: &result.clusters,
-                            known: &result.known,
-                            marks: &marks,
-                            rules: &rules,
-                        })
+                        tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe(&Snapshot {
+                                load_id,
+                                entries: &result.entries,
+                                inv: &result.inv,
+                                clusters: &result.clusters,
+                                known: &result.known,
+                                marks: &marks,
+                                rules: &rules,
+                            })
                     })
                     .await
                     .unwrap_or_default();
-                    let same_load = data.peek().as_ref().is_some_and(|app| app.load_id == load_id);
+                    let same_load = data
+                        .peek()
+                        .as_ref()
+                        .is_some_and(|app| app.load_id == load_id);
                     if !new.is_empty() && same_load && *alerts_enabled.peek() {
                         crate::alerts::merge(&mut alerts.write(), new.clone());
                         // The bar in the app shows the same, so a failure here loses nothing.
-                        let shown = tokio::task::spawn_blocking(move || crate::alerts::notify(&new)).await;
+                        let shown =
+                            tokio::task::spawn_blocking(move || crate::alerts::notify(&new)).await;
                         if let Ok(Err(e)) = shown {
                             status.set(e);
                         }
@@ -626,24 +662,20 @@ fn App() -> Element {
                     .unwrap_or("")
                     .trim();
                 // Execution-time labels may be truncated with "…" — strip so search still hits.
-                let search_label = label
-                    .trim_end_matches('…')
-                    .trim_end_matches("...")
-                    .trim();
+                let search_label = label.trim_end_matches('…').trim_end_matches("...").trim();
                 let next = match kind {
                     "level" | "timeline" if !series.is_empty() => LogFilters::for_level(series),
-                    "level" | "timeline" if !label.is_empty()
-                        && matches!(
-                            label,
-                            "Information" | "Warning" | "Error" | "Fatal" | "Debug" | "Verbose"
-                        ) =>
+                    "level" | "timeline"
+                        if !label.is_empty()
+                            && matches!(
+                                label,
+                                "Information" | "Warning" | "Error" | "Fatal" | "Debug" | "Verbose"
+                            ) =>
                     {
                         LogFilters::for_level(label)
                     }
                     "path" if !label.is_empty() => LogFilters::for_path(label),
-                    "source_context" if !label.is_empty() => {
-                        LogFilters::for_source_context(label)
-                    }
+                    "source_context" if !label.is_empty() => LogFilters::for_source_context(label),
                     _ if !search_label.is_empty() => LogFilters::for_search(search_label),
                     _ => continue,
                 };
@@ -659,12 +691,15 @@ fn App() -> Element {
     // Keep a count on Errors after the page is opened. Groups match the Errors page;
     // until that analysis finishes, count Error and Fatal events so the badge is not blank.
     let error_badge = analysis().map(|a| a.clusters.len()).unwrap_or_else(|| {
-        data().as_ref().map(|app| {
-            app.entries
-                .iter()
-                .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
-                .count()
-        }).unwrap_or(0)
+        data()
+            .as_ref()
+            .map(|app| {
+                app.entries
+                    .iter()
+                    .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
+                    .count()
+            })
+            .unwrap_or(0)
     });
     let error_badge_title = if analysis().is_some() {
         "Error groups in the loaded logs"
@@ -1373,11 +1408,14 @@ fn App() -> Element {
                         on_close: move |_| event_open.set(false),
                         DialogContent {
                             class: "dialog-event".to_string(),
+                            maximized: event_maximized(),
+                            on_toggle_maximize: move |_| event_maximized.toggle(),
                             DialogBody {
+                                class: "dialog-event-body".to_string(),
                                 DialogHeader {
                                     DialogTitle { "Event analysis" }
                                     DialogDescription {
-                                        "Selected event, related calls, and the request waterfall."
+                                        "Selected event and the call flow in time order."
                                     }
                                 }
                                 EventDetailPage {
@@ -1391,11 +1429,13 @@ fn App() -> Element {
                                     ),
                                     search: filters().search,
                                     redact: redact(),
+                                    maximized: event_maximized(),
                                     on_close: move |_| event_open.set(false),
                                     on_open: move |id| {
                                         selected_id.set(Some(id));
                                         event_open.set(true);
                                     },
+                                    on_toggle_maximize: move |_| event_maximized.toggle(),
                                     on_filter: move |f: LogFilters| {
                                         filters.set(f);
                                         event_open.set(false);
@@ -1449,7 +1489,10 @@ async fn compute_overview_stats(
     let entries_for_stats = entries;
     let stats_indices = indices;
     let computed = tokio::task::spawn_blocking(move || {
-        let refs: Vec<&LogEntry> = stats_indices.iter().map(|&i| &entries_for_stats[i]).collect();
+        let refs: Vec<&LogEntry> = stats_indices
+            .iter()
+            .map(|&i| &entries_for_stats[i])
+            .collect();
         compute(&refs)
     })
     .await
@@ -1473,14 +1516,13 @@ async fn apply_load(
         entries: app.entries.clone(),
         stamps: app.stamps.clone(),
     });
-    let result = tokio::task::spawn_blocking(move || {
-        load_paths_incremental(&paths, previous.as_ref())
-    })
-        .await
-        .unwrap_or_else(|e| LoadResult {
-            errors: vec![format!("Load task failed: {e}")],
-            ..Default::default()
-        });
+    let result =
+        tokio::task::spawn_blocking(move || load_paths_incremental(&paths, previous.as_ref()))
+            .await
+            .unwrap_or_else(|e| LoadResult {
+                errors: vec![format!("Load task failed: {e}")],
+                ..Default::default()
+            });
     let msg = if result.errors.is_empty() {
         format!(
             "Loaded {} event(s) from {} file(s) ({}).",
@@ -1600,7 +1642,11 @@ async fn run_live_refresh(
         }
     } else {
         if let (Some(key), Some(app)) = (selected_key, data()) {
-            if let Some(id) = app.entries.iter().position(|entry| entry.bookmark_key() == key) {
+            if let Some(id) = app
+                .entries
+                .iter()
+                .position(|entry| entry.bookmark_key() == key)
+            {
                 selected_id.set(Some(id));
             }
         }
@@ -1685,11 +1731,11 @@ async fn apply_tail_refresh(
             });
             mongo
         })
-            .await
-            .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
-                errors: vec![format!("MongoDB tail task failed: {e}")],
-                ..Default::default()
-            });
+        .await
+        .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
+            errors: vec![format!("MongoDB tail task failed: {e}")],
+            ..Default::default()
+        });
         mongo_ok = mongo.errors.is_empty() || !mongo.entries.is_empty();
         mongo_new = mongo.entries;
         mongo_sources = mongo.sources;
@@ -1765,7 +1811,10 @@ async fn apply_tail_refresh(
     next_files.sort();
     prev_files.sort();
     let stamps_changed = result.stamps != app.stamps;
-    if result.entries.len() == before && next_files == prev_files && mongo_added == 0 && !stamps_changed
+    if result.entries.len() == before
+        && next_files == prev_files
+        && mongo_added == 0
+        && !stamps_changed
     {
         return TailOutcome { grew: false };
     }
@@ -1842,12 +1891,17 @@ fn maybe_redact(value: &str) -> String {
     }
 }
 
-async fn export_clusters_csv(clusters: Vec<crate::clusters::ErrorCluster>, tz: i32) -> Option<String> {
+async fn export_clusters_csv(
+    clusters: Vec<crate::clusters::ErrorCluster>,
+    tz: i32,
+) -> Option<String> {
     let dialog = rfd::AsyncFileDialog::new()
         .add_filter("CSV", &["csv"])
         .set_file_name("error-groups.csv");
     let handle = dialog.save_file().await?;
-    let mut out = String::from("requests,events,trend,exception,message,frame,endpoints,affected,first,last,sql\n");
+    let mut out = String::from(
+        "requests,events,trend,exception,message,frame,endpoints,affected,first,last,sql\n",
+    );
     for c in clusters {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{},{}\n",
@@ -1857,7 +1911,12 @@ async fn export_clusters_csv(clusters: Vec<crate::clusters::ErrorCluster>, tz: i
             csv(&maybe_redact(&c.exception_type)),
             csv(&maybe_redact(&c.message)),
             csv(&c.frame),
-            csv(&c.endpoints.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join("; ")),
+            csv(&c
+                .endpoints
+                .iter()
+                .map(|(e, _)| e.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")),
             c.affected,
             csv(&crate::format::clock(c.first_ms, tz, true)),
             csv(&crate::format::clock(c.last_ms, tz, true)),
@@ -1892,7 +1951,8 @@ async fn export_event_pdf(
     };
     let path = handle.path().to_path_buf();
     status.set("Writing Event analysis PDF…".into());
-    let result = tokio::task::spawn_blocking(move || write_event_pdf(&path, &report).map(|_| path)).await;
+    let result =
+        tokio::task::spawn_blocking(move || write_event_pdf(&path, &report).map(|_| path)).await;
     match result {
         Ok(Ok(saved)) => {
             status.set(format!("Event analysis PDF saved: {}", saved.display()));
@@ -1908,12 +1968,16 @@ async fn export_trace_csv(
     corr_index: Arc<std::collections::HashMap<String, Vec<usize>>>,
     event_id: usize,
 ) {
-    let Some(entry) = entries.get(event_id) else { return };
-    let idxs = stats::related_indices_with_index(&entries, entry, Some(&corr_index));
+    let Some(entry) = entries.get(event_id) else {
+        return;
+    };
+    let idxs = stats::related_indices_in_time_order(&entries, entry, Some(&corr_index));
     let dialog = rfd::AsyncFileDialog::new()
         .add_filter("CSV", &["csv"])
         .set_file_name("trace.csv");
-    let Some(handle) = dialog.save_file().await else { return };
+    let Some(handle) = dialog.save_file().await else {
+        return;
+    };
     let mut out = String::from("time,level,message,elapsed,path\n");
     for i in idxs {
         let e = &entries[i];
@@ -2287,10 +2351,7 @@ fn rate_severity(pct: f64) -> (&'static str, &'static str) {
 }
 
 #[component]
-fn StatusAndCompare(
-    aggregates: Arc<Aggregates>,
-    on_filter: EventHandler<LogFilters>,
-) -> Element {
+fn StatusAndCompare(aggregates: Arc<Aggregates>, on_filter: EventHandler<LogFilters>) -> Element {
     let status = aggregates.status.clone();
     let cmp = aggregates.day_compare.clone();
     let has_yesterday = cmp.yesterday_events > 0;
@@ -2795,9 +2856,8 @@ fn TimelineStackedBars(
     let labels: Vec<&str> = buckets.iter().map(|b| b.label.as_str()).collect();
 
     // Stack bottom → top: Information, Warning, Error, Fatal (Critical on top)
-    let json_values =
-        serde_json::to_string(&[info_series, warn_series, err_series, fatal_series])
-            .unwrap_or_default();
+    let json_values = serde_json::to_string(&[info_series, warn_series, err_series, fatal_series])
+        .unwrap_or_default();
     let json_labels = serde_json::to_string(&labels).unwrap_or_default();
     let series_names =
         serde_json::to_string(&["Information", "Warning", "Error", "Fatal"]).unwrap_or_default();
@@ -2895,7 +2955,9 @@ fn build_summary_export(
     let mut time_from: Option<String> = None;
     let mut time_to: Option<String> = None;
     for &i in indices {
-        let Some(entry) = entries.get(i) else { continue };
+        let Some(entry) = entries.get(i) else {
+            continue;
+        };
         let Some(ts) = entry.timestamp else { continue };
         let label = ts.format("%Y-%m-%d %H:%M:%S").to_string();
         if time_from.is_none() {
@@ -2969,11 +3031,7 @@ fn error_report(entry: &LogEntry) -> ErrorReport {
 }
 
 #[component]
-fn BarList(
-    items: Vec<NamedCount>,
-    accent: String,
-    on_filter: EventHandler<String>,
-) -> Element {
+fn BarList(items: Vec<NamedCount>, accent: String, on_filter: EventHandler<String>) -> Element {
     if items.is_empty() {
         return rsx! { div { class: "muted", "No data." } };
     }
@@ -3004,7 +3062,6 @@ fn BarList(
         }
     }
 }
-
 
 #[cfg(test)]
 mod summary_tests {

@@ -25,8 +25,13 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub const ALL: [Outcome; 5] =
-        [Self::Source, Self::Rejected, Self::Succeeded, Self::Changed, Self::Exposed];
+    pub const ALL: [Outcome; 5] = [
+        Self::Source,
+        Self::Rejected,
+        Self::Succeeded,
+        Self::Changed,
+        Self::Exposed,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -125,7 +130,14 @@ pub fn build(
 
 /// Every source and endpoint, with nothing folded. Used by the incident PDF.
 pub fn build_full(inv: &Investigation, incident: &Incident, redact: bool) -> AttackMap {
-    build_inner(inv, incident, &MapFilter::default(), &BTreeSet::new(), redact, true)
+    build_inner(
+        inv,
+        incident,
+        &MapFilter::default(),
+        &BTreeSet::new(),
+        redact,
+        true,
+    )
 }
 
 fn build_inner(
@@ -143,11 +155,15 @@ fn build_inner(
     }
     let only: Option<HashSet<usize>> = filter.record.as_ref().map(|key| {
         let item = incident.affected.iter().find(|a| &a.key == key);
-        item.map(|a| a.calls.iter().copied().collect()).unwrap_or_default()
+        item.map(|a| a.calls.iter().copied().collect())
+            .unwrap_or_default()
     });
     let steps = incident.steps.iter().filter(|(i, _)| {
         let source = source_of.get(i).map(|&n| incident.sources[n].key.as_str());
-        filter.source.as_deref().is_none_or(|want| source == Some(want))
+        filter
+            .source
+            .as_deref()
+            .is_none_or(|want| source == Some(want))
             && only.as_ref().is_none_or(|set| set.contains(i))
     });
 
@@ -157,7 +173,12 @@ fn build_inner(
         if let Some(&n) = source_of.get(&i) {
             by_source.entry(n).or_default().push(i);
         }
-        by_stage.entry(stage).or_default().entry(&calls[i].route_key).or_default().push(i);
+        by_stage
+            .entry(stage)
+            .or_default()
+            .entry(&calls[i].route_key)
+            .or_default()
+            .push(i);
     }
 
     let mut map = AttackMap::default();
@@ -236,7 +257,11 @@ impl AttackMap {
         };
         groups.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.id.cmp(&b.id)));
         // Folding a single box would save no room.
-        let rest = if groups.len() > limit { groups.split_off(limit - 1) } else { Vec::new() };
+        let rest = if groups.len() > limit {
+            groups.split_off(limit - 1)
+        } else {
+            Vec::new()
+        };
         groups.sort_by_key(|g| calls[g.calls[0]].time_ms);
 
         let outcome = stage.map(Outcome::of).unwrap_or(Outcome::Source);
@@ -263,10 +288,20 @@ impl AttackMap {
         }
         if !rest.is_empty() {
             let folded = rest.len();
-            let noun = if stage.is_some() { "endpoints" } else { "sources" };
+            let noun = if stage.is_some() {
+                "endpoints"
+            } else {
+                "sources"
+            };
             let mut idx: Vec<usize> = rest.into_iter().flat_map(|g| g.calls).collect();
             idx.sort_unstable();
-            push(format!("{header}:more"), format!("{} more {noun}", format_count(folded)), idx, None, folded);
+            push(
+                format!("{header}:more"),
+                format!("{} more {noun}", format_count(folded)),
+                idx,
+                None,
+                folded,
+            );
         }
     }
 
@@ -307,7 +342,9 @@ fn note<T: Ord>(seen: &mut Seen<T>, value: T, ms: i64) {
 
 /// A value that both have, where `a` had it before `b` did.
 fn carried<T: Ord + Copy>(a: &Seen<T>, b: &Seen<T>) -> Option<T> {
-    a.iter().find(|(v, from)| b.get(v).is_some_and(|to| from.0 <= to.1)).map(|(v, _)| *v)
+    a.iter()
+        .find(|(v, from)| b.get(v).is_some_and(|to| from.0 <= to.1))
+        .map(|(v, _)| *v)
 }
 
 impl<'a> Traits<'a> {
@@ -349,25 +386,48 @@ struct Relation {
 }
 
 fn relate(a: &Traits, b: &Traits, redact: bool) -> Relation {
-    let proven = |strength, reason| Relation { strength, proven: true, reason };
+    let proven = |strength, reason| Relation {
+        strength,
+        proven: true,
+        reason,
+    };
     if carried(&a.tokens, &b.tokens).is_some() {
         return proven(5, "Same login token".to_string());
     }
     if let Some(user) = carried(&a.users, &b.users) {
-        let user = if redact { mask_tail(user) } else { user.to_string() };
+        let user = if redact {
+            mask_tail(user)
+        } else {
+            user.to_string()
+        };
         return proven(4, format!("Same user ID: {user}"));
     }
     if let Some(record) = carried(&a.records, &b.records) {
-        let value = if redact { mask_record(record) } else { record.value.clone() };
-        return proven(3, format!("Same {}: {value}", record.kind.label().to_lowercase()));
+        let value = if redact {
+            mask_record(record)
+        } else {
+            record.value.clone()
+        };
+        return proven(
+            3,
+            format!("Same {}: {value}", record.kind.label().to_lowercase()),
+        );
     }
     if let Some(ip) = carried(&a.recorded_ips, &b.recorded_ips) {
         return proven(2, format!("Same address: {ip}"));
     }
     if let Some(ip) = carried(&a.any_ips, &b.any_ips) {
-        return Relation { strength: 1, proven: false, reason: format!("Probably the same address: {ip}") };
+        return Relation {
+            strength: 1,
+            proven: false,
+            reason: format!("Probably the same address: {ip}"),
+        };
     }
-    Relation { strength: 0, proven: false, reason: "Timing only: this came next".into() }
+    Relation {
+        strength: 0,
+        proven: false,
+        reason: "Timing only: this came next".into(),
+    }
 }
 
 /// Each box gets its strongest earlier link, plus up to two more that the logs prove.
@@ -397,7 +457,12 @@ fn link_boxes(calls: &[Call], boxes: &[MapBox], redact: bool) -> Vec<Link> {
         });
         for (n, (from, relation)) in options.into_iter().take(3).enumerate() {
             if n == 0 || relation.strength >= 3 {
-                links.push(Link { from, to, proven: relation.proven, reason: relation.reason });
+                links.push(Link {
+                    from,
+                    to,
+                    proven: relation.proven,
+                    reason: relation.reason,
+                });
             }
         }
     }
@@ -409,10 +474,17 @@ fn link_boxes(calls: &[Call], boxes: &[MapBox], redact: bool) -> Vec<Link> {
         let first = boxes
             .iter()
             .enumerate()
-            .filter_map(|(to, b)| Some((to, b.first_ms, b.stage.and(made_calls(calls, source, b))?)))
+            .filter_map(|(to, b)| {
+                Some((to, b.first_ms, b.stage.and(made_calls(calls, source, b))?))
+            })
             .min_by_key(|(_, first_ms, _)| *first_ms);
         if let Some((to, _, relation)) = first {
-            links.push(Link { from, to, proven: relation.proven, reason: relation.reason });
+            links.push(Link {
+                from,
+                to,
+                proven: relation.proven,
+                reason: relation.reason,
+            });
         }
     }
     links
@@ -421,16 +493,31 @@ fn link_boxes(calls: &[Call], boxes: &[MapBox], redact: bool) -> Vec<Link> {
 /// Calls of a source inside another box.
 fn made_calls(calls: &[Call], source: &MapBox, target: &MapBox) -> Option<Relation> {
     let set: HashSet<usize> = source.calls.iter().copied().collect();
-    let shared: Vec<usize> = target.calls.iter().copied().filter(|i| set.contains(i)).collect();
+    let shared: Vec<usize> = target
+        .calls
+        .iter()
+        .copied()
+        .filter(|i| set.contains(i))
+        .collect();
     if shared.is_empty() {
         return None;
     }
     let n = format_count(shared.len());
-    let known = shared.iter().any(|&i| matches!(calls[i].ip, IpLink::Recorded(_)) || calls[i].user.is_some());
+    let known = shared
+        .iter()
+        .any(|&i| matches!(calls[i].ip, IpLink::Recorded(_)) || calls[i].user.is_some());
     Some(if known {
-        Relation { strength: 2, proven: true, reason: format!("Made {n} of these calls") }
+        Relation {
+            strength: 2,
+            proven: true,
+            reason: format!("Made {n} of these calls"),
+        }
     } else {
-        Relation { strength: 0, proven: false, reason: "Grouped by time. The logs do not say who made these calls".into() }
+        Relation {
+            strength: 0,
+            proven: false,
+            reason: "Grouped by time. The logs do not say who made these calls".into(),
+        }
     })
 }
 
@@ -442,8 +529,11 @@ fn results(calls: &[Call], idx: &[usize]) -> String {
     }
     let mut list: Vec<_> = counts.into_iter().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut parts: Vec<String> =
-        list.iter().take(3).map(|(s, n)| format!("{s} x{}", format_count(*n))).collect();
+    let mut parts: Vec<String> = list
+        .iter()
+        .take(3)
+        .map(|(s, n)| format!("{s} x{}", format_count(*n)))
+        .collect();
     if list.len() > 3 {
         parts.push("...".into());
     }
@@ -490,22 +580,33 @@ pub fn AttackMapView(
     on_unfold: EventHandler<String>,
 ) -> Element {
     // Changes when boxes appear or move, so the view is fitted again.
-    let shape: String = map.boxes.iter().map(|b| b.id.as_str()).collect::<Vec<_>>().join("|");
+    let shape: String = map
+        .boxes
+        .iter()
+        .map(|b| b.id.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
     use_effect(use_reactive((&shape,), |(shape,)| {
         let shape = serde_json::to_string(&shape).unwrap_or_default();
-        let _ = document::eval(&format!("window.attackMap && window.attackMap.sync({shape});"));
+        let _ = document::eval(&format!(
+            "window.attackMap && window.attackMap.sync({shape});"
+        ));
     }));
 
     use_effect(use_reactive((&selected,), |(selected,)| {
         if let Some(id) = selected {
             let id = serde_json::to_string(&id).unwrap_or_default();
             // The side panel is drawn in the same render, so wait for its layout.
-            let _ = document::eval(&format!("requestAnimationFrame(() => window.attackMap && window.attackMap.reveal({id}));"));
+            let _ = document::eval(&format!(
+                "requestAnimationFrame(() => window.attackMap && window.attackMap.reveal({id}));"
+            ));
         }
     }));
 
     let hidden = |b: usize| step.is_some_and(|s| map.boxes[b].order >= s);
-    let picked = selected.as_ref().and_then(|id| map.boxes.iter().position(|b| &b.id == id));
+    let picked = selected
+        .as_ref()
+        .and_then(|id| map.boxes.iter().position(|b| &b.id == id));
     rsx! {
         svg {
             id: "attack-map",
@@ -613,7 +714,13 @@ fn box_action(
     header: String,
     folded: bool,
 ) -> impl Fn() + Clone + 'static {
-    move || if folded { on_unfold.call(header.clone()) } else { on_select.call(id.clone()) }
+    move || {
+        if folded {
+            on_unfold.call(header.clone())
+        } else {
+            on_select.call(id.clone())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -623,16 +730,31 @@ mod tests {
 
     fn sample(filter: MapFilter) -> (Investigation, AttackMap) {
         let inv = analyze(&attack_log(Some("203.0.113.5")), None);
-        let map = build(&inv, &inv.incident(Source::suspicious), &filter, &BTreeSet::new(), true);
+        let map = build(
+            &inv,
+            &inv.incident(Source::suspicious),
+            &filter,
+            &BTreeSet::new(),
+            true,
+        );
         (inv, map)
     }
 
     #[test]
     fn runs_left_to_right_and_every_box_has_calls() {
         let (inv, map) = sample(MapFilter::default());
-        assert_eq!(map.headers, vec!["Source", "Probing", "Way in", "Changed", "Data read"]);
-        assert!(map.boxes.iter().all(|b| !b.calls.is_empty() && b.calls.iter().all(|&i| i < inv.calls.len())));
-        assert!(map.links.iter().all(|l| map.boxes[l.from].column < map.boxes[l.to].column));
+        assert_eq!(
+            map.headers,
+            vec!["Source", "Probing", "Way in", "Changed", "Data read"]
+        );
+        assert!(map
+            .boxes
+            .iter()
+            .all(|b| !b.calls.is_empty() && b.calls.iter().all(|&i| i < inv.calls.len())));
+        assert!(map
+            .links
+            .iter()
+            .all(|l| map.boxes[l.from].column < map.boxes[l.to].column));
         let linked: HashSet<usize> = map.links.iter().flat_map(|l| [l.from, l.to]).collect();
         assert_eq!(linked.len(), map.boxes.len(), "no box is left hanging");
     }
@@ -642,28 +764,58 @@ mod tests {
         let (_, map) = sample(MapFilter::default());
         assert!(map.links.iter().all(|l| l.proven));
         let inv = analyze(&attack_log(None), None);
-        let map = build(&inv, &inv.incident(Source::suspicious), &MapFilter::default(), &BTreeSet::new(), true);
+        let map = build(
+            &inv,
+            &inv.incident(Source::suspicious),
+            &MapFilter::default(),
+            &BTreeSet::new(),
+            true,
+        );
         assert!(map.links.iter().any(|l| !l.proven));
     }
 
     #[test]
     fn a_link_needs_the_shared_value_to_come_first() {
         let (inv, map) = sample(MapFilter::default());
-        let of = |title: &str| Traits::of(&inv.calls, &map.boxes.iter().find(|b| b.title == title && b.stage != Some(Stage::Probing)).unwrap().calls);
-        let (role, read) = (of("/Api/Admin/AddUserRoles"), of("/Api/Portfolio/Dashboard"));
+        let of = |title: &str| {
+            Traits::of(
+                &inv.calls,
+                &map.boxes
+                    .iter()
+                    .find(|b| b.title == title && b.stage != Some(Stage::Probing))
+                    .unwrap()
+                    .calls,
+            )
+        };
+        let (role, read) = (
+            of("/Api/Admin/AddUserRoles"),
+            of("/Api/Portfolio/Dashboard"),
+        );
         assert!(relate(&role, &read, true).proven);
-        assert!(!relate(&read, &role, true).proven, "reading came after the role change");
+        assert!(
+            !relate(&read, &role, true).proven,
+            "reading came after the role change"
+        );
     }
 
     #[test]
     fn record_filter_keeps_only_its_calls() {
-        let filter = MapFilter { record: Some("record:Client:77".into()), source: None };
+        let filter = MapFilter {
+            record: Some("record:Client:77".into()),
+            source: None,
+        };
         let (inv, map) = sample(filter);
         assert!(!map.boxes.is_empty());
         for b in &map.boxes {
-            assert!(b.calls.iter().all(|&i| inv.calls[i].records.iter().any(|r| r.value == "77")));
+            assert!(b
+                .calls
+                .iter()
+                .all(|&i| inv.calls[i].records.iter().any(|r| r.value == "77")));
         }
-        let none = MapFilter { record: Some("record:Client:nobody".into()), source: None };
+        let none = MapFilter {
+            record: Some("record:Client:nobody".into()),
+            source: None,
+        };
         assert_eq!(sample(none).1, AttackMap::default());
     }
 
@@ -675,14 +827,40 @@ mod tests {
                 char::from(b'a' + (n % 26) as u8).to_string().repeat(1 + n / 26)
             ))
             .collect();
-        let entries = crate::parse::parse_ndjson(&lines.join("\n"), std::path::Path::new("t.json"), 0).entries;
+        let entries =
+            crate::parse::parse_ndjson(&lines.join("\n"), std::path::Path::new("t.json"), 0)
+                .entries;
         let inv = analyze(&entries, None);
         let incident = inv.incident(Source::suspicious);
-        let total = |map: &AttackMap| map.boxes.iter().filter(|b| b.stage.is_some()).map(|b| b.calls.len()).sum::<usize>();
-        let folded = build(&inv, &incident, &MapFilter::default(), &BTreeSet::new(), true);
-        assert_eq!(folded.boxes.iter().filter(|b| b.column == 1).count(), PER_COLUMN);
-        assert_eq!(folded.boxes.iter().map(|b| b.folded).sum::<usize>(), 30 - (PER_COLUMN - 1));
-        let open = build(&inv, &incident, &MapFilter::default(), &BTreeSet::from(["Way in".to_string()]), true);
+        let total = |map: &AttackMap| {
+            map.boxes
+                .iter()
+                .filter(|b| b.stage.is_some())
+                .map(|b| b.calls.len())
+                .sum::<usize>()
+        };
+        let folded = build(
+            &inv,
+            &incident,
+            &MapFilter::default(),
+            &BTreeSet::new(),
+            true,
+        );
+        assert_eq!(
+            folded.boxes.iter().filter(|b| b.column == 1).count(),
+            PER_COLUMN
+        );
+        assert_eq!(
+            folded.boxes.iter().map(|b| b.folded).sum::<usize>(),
+            30 - (PER_COLUMN - 1)
+        );
+        let open = build(
+            &inv,
+            &incident,
+            &MapFilter::default(),
+            &BTreeSet::from(["Way in".to_string()]),
+            true,
+        );
         assert_eq!(open.boxes.iter().filter(|b| b.column == 1).count(), 30);
         assert_eq!((total(&folded), total(&open)), (30, 30));
         let full = build_full(&inv, &incident, true);
@@ -694,7 +872,13 @@ mod tests {
     #[test]
     fn long_routes_keep_their_end() {
         assert_eq!(short_title("/A/B", 20), "/A/B");
-        assert_eq!(short_title("/WealthApi/Auth/CheckSomething", 24), "…/Auth/CheckSomething");
-        assert_eq!(short_title("203.0.113.5 and a long name", 12), "203.0.113.5…");
+        assert_eq!(
+            short_title("/WealthApi/Auth/CheckSomething", 24),
+            "…/Auth/CheckSomething"
+        );
+        assert_eq!(
+            short_title("203.0.113.5 and a long name", 12),
+            "203.0.113.5…"
+        );
     }
 }

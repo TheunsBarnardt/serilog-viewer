@@ -116,27 +116,39 @@ pub fn SetupPage(
                             let name = source.name.clone();
                             let path = source.path.clone();
                             let id_toggle = id.clone();
+                            let id_button = id.clone();
                             let id_name = id.clone();
                             let id_remove = id.clone();
+                            let enable_label = if enabled { "Enabled" } else { "Disabled" };
+                            let toggle_label = if enabled { "Disable" } else { "Enable" };
                             rsx! {
                                 div {
                                     key: "{id}",
                                     class: if enabled { "card setup-row" } else { "card setup-row disabled" },
-                                    label { class: "watch-check setup-enable",
+                                    label {
+                                        class: "watch-check setup-enable",
+                                        title: if enabled {
+                                            "Disable this folder. It stays saved and can be enabled again."
+                                        } else {
+                                            "Enable this folder so preset loads include it again."
+                                        },
                                         input {
                                             r#type: "checkbox",
                                             checked: enabled,
-                                            onchange: move |e| {
-                                                let checked = e.checked();
-                                                setup.with_mut(|s| {
-                                                    if let Some(item) = s.sources.iter_mut().find(|x| x.id == id_toggle) {
-                                                        item.enabled = checked;
-                                                    }
-                                                });
-                                                save_log_setup(&setup());
-                                                on_changed.call(());
-                                                on_load.call(());
+                                            "aria-label": "Include {name} when loading preset logs",
+                                            onclick: move |e| {
+                                                e.prevent_default();
+                                                set_source_enabled(
+                                                    &mut setup,
+                                                    &id_toggle,
+                                                    !enabled,
+                                                    on_changed,
+                                                    on_load,
+                                                );
                                             },
+                                        }
+                                        span { class: if enabled { "setup-enable-label" } else { "setup-enable-label off" },
+                                            "{enable_label}"
                                         }
                                     }
                                     div { class: "setup-row-main",
@@ -163,15 +175,35 @@ pub fn SetupPage(
                                             "{files_label}"
                                         }
                                     }
-                                    button {
-                                        class: "btn watch-danger",
-                                        onclick: move |_| {
-                                            setup.with_mut(|s| s.sources.retain(|x| x.id != id_remove));
-                                            save_log_setup(&setup());
-                                            on_changed.call(());
-                                            on_load.call(());
-                                        },
-                                        "Remove"
+                                    div { class: "setup-row-actions",
+                                        button {
+                                            class: "btn",
+                                            title: if enabled {
+                                                "Stop loading this folder without removing it"
+                                            } else {
+                                                "Load this folder again"
+                                            },
+                                            onclick: move |_| {
+                                                set_source_enabled(
+                                                    &mut setup,
+                                                    &id_button,
+                                                    !enabled,
+                                                    on_changed,
+                                                    on_load,
+                                                );
+                                            },
+                                            "{toggle_label}"
+                                        }
+                                        button {
+                                            class: "btn watch-danger",
+                                            onclick: move |_| {
+                                                setup.with_mut(|s| s.sources.retain(|x| x.id != id_remove));
+                                                save_log_setup(&setup());
+                                                on_changed.call(());
+                                                on_load.call(());
+                                            },
+                                            "Remove"
+                                        }
                                     }
                                 }
                             }
@@ -555,10 +587,37 @@ pub fn PresetDayPicker(
     }
 }
 
+fn set_source_enabled(
+    setup: &mut Signal<LogSetup>,
+    id: &str,
+    enabled: bool,
+    on_changed: EventHandler<()>,
+    on_load: EventHandler<()>,
+) {
+    let mut changed = false;
+    setup.with_mut(|s| {
+        if let Some(item) = s.sources.iter_mut().find(|x| x.id == id) {
+            if item.enabled != enabled {
+                item.enabled = enabled;
+                changed = true;
+            }
+        }
+    });
+    if !changed {
+        return;
+    }
+    save_log_setup(&setup());
+    on_changed.call(());
+    on_load.call(());
+}
+
 fn add_source(setup: &mut Signal<LogSetup>, path: PathBuf) {
     let path_text = path.display().to_string();
     setup.with_mut(|s| {
-        if s.sources.iter().any(|item| paths_equal(&item.path, &path_text)) {
+        if s.sources
+            .iter()
+            .any(|item| paths_equal(&item.path, &path_text))
+        {
             return;
         }
         let name = path
@@ -582,7 +641,10 @@ fn add_detected(setup: &mut Signal<LogSetup>, root: &std::path::Path) -> usize {
     setup.with_mut(|s| {
         for (name, path) in found {
             let path_text = path.display().to_string();
-            if s.sources.iter().any(|item| paths_equal(&item.path, &path_text)) {
+            if s.sources
+                .iter()
+                .any(|item| paths_equal(&item.path, &path_text))
+            {
                 continue;
             }
             s.sources.push(LogSource {
@@ -601,7 +663,8 @@ fn add_detected(setup: &mut Signal<LogSetup>, root: &std::path::Path) -> usize {
 }
 
 fn paths_equal(a: &str, b: &str) -> bool {
-    a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"))
+    a.replace('/', "\\")
+        .eq_ignore_ascii_case(&b.replace('/', "\\"))
 }
 
 fn setup_listing_key(setup: &crate::prefs::LogSetup) -> String {

@@ -4,8 +4,8 @@ use crate::sources::date_from_filename;
 use rayon::prelude::*;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -112,7 +112,8 @@ pub fn load_paths_incremental(paths: &[PathBuf], previous: Option<&IncrementalPr
         match result {
             Ok(mut part) => {
                 if let Some(copies) = copies.as_mut() {
-                    stamp.duplicates = part.duplicates + copies.drop_copies(&entries, &mut part.entries);
+                    stamp.duplicates =
+                        part.duplicates + copies.drop_copies(&entries, &mut part.entries);
                     duplicates += stamp.duplicates;
                 }
                 skipped += part.skipped_lines;
@@ -175,7 +176,10 @@ impl CopyFinder {
             entry.raw_line.hash(&mut hasher);
             let hash = hasher.finish();
             let copy = entry.timestamp.is_some()
-                && self.seen.get(&hash).is_some_and(|&i| merged[i].raw_line == entry.raw_line);
+                && self
+                    .seen
+                    .get(&hash)
+                    .is_some_and(|&i| merged[i].raw_line == entry.raw_line);
             if !copy {
                 hashes.push(hash);
             }
@@ -196,7 +200,11 @@ struct ParseSlice {
     skipped_samples: Vec<crate::parse::SkippedLine>,
 }
 
-fn reuse_unchanged(previous: &IncrementalPrev, file: &Path, stamp: &FileStamp) -> Option<ParseSlice> {
+fn reuse_unchanged(
+    previous: &IncrementalPrev,
+    file: &Path,
+    stamp: &FileStamp,
+) -> Option<ParseSlice> {
     let prev = previous.stamps.iter().find(|s| s.path == file)?;
     if prev.len != stamp.len || prev.modified != stamp.modified {
         return None;
@@ -402,10 +410,7 @@ mod tests {
 
     #[test]
     fn expand_loaded_files_picks_up_same_day_roll() {
-        let dir = std::env::temp_dir().join(format!(
-            "serilog-viewer-roll-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("serilog-viewer-roll-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let first = dir.join("app-20261224.json");
@@ -445,10 +450,8 @@ mod tests {
 
     #[test]
     fn unchanged_files_are_detected_from_stamps() {
-        let dir = std::env::temp_dir().join(format!(
-            "serilog-viewer-unchanged-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("serilog-viewer-unchanged-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("app.json");

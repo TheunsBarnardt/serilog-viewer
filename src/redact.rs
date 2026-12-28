@@ -74,7 +74,10 @@ fn key_at(input: &str, i: usize) -> Option<(&str, usize)> {
 }
 
 fn is_delim(b: u8) -> bool {
-    matches!(b, b'&' | b' ' | b'"' | b'\'' | b',' | b'}' | b']' | b'\n' | b'\r')
+    matches!(
+        b,
+        b'&' | b' ' | b'"' | b'\'' | b',' | b'}' | b']' | b'\n' | b'\r'
+    )
 }
 
 fn redact_bearer(input: &str) -> String {
@@ -158,7 +161,10 @@ mod tests {
     #[test]
     fn redacts_temporary_passwords_id_numbers_and_loose_tokens() {
         let text = redact_text("/A?tempPass=Hello1&identityNumber=A123&page=2");
-        assert_eq!(text, "/A?tempPass=[redacted]&identityNumber=[redacted]&page=2");
+        assert_eq!(
+            text,
+            "/A?tempPass=[redacted]&identityNumber=[redacted]&page=2"
+        );
         let text = redact_text("Bearer one Bearer two eyJhbGci.eyJzdWIi.sig end");
         assert_eq!(text, "Bearer [redacted] Bearer [redacted] [redacted] end");
     }

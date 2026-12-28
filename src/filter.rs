@@ -1,6 +1,6 @@
 use crate::model::{LogEntry, LogLevel};
 use crate::query::Query;
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Offset, Timelike, TimeZone};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Offset, TimeZone, Timelike};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -39,7 +39,10 @@ pub struct EventSet {
 
 impl EventSet {
     pub fn key_of(entry: &LogEntry) -> String {
-        entry.correlation_id().map(str::to_string).unwrap_or_else(|| entry.bookmark_key())
+        entry
+            .correlation_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| entry.bookmark_key())
     }
 }
 
@@ -146,7 +149,10 @@ impl LogFilters {
 
     pub fn for_events(label: impl Into<String>, keys: HashSet<String>) -> Self {
         Self {
-            events: Some(EventSet { label: label.into(), keys: Arc::new(keys) }),
+            events: Some(EventSet {
+                label: label.into(),
+                keys: Arc::new(keys),
+            }),
             ..Self::default()
         }
     }
@@ -395,7 +401,8 @@ impl<'a> PreparedFilters<'a> {
             }
         };
 
-        let property_value = property_key.and_then(|_| SearchPattern::parse(&filters.property_value));
+        let property_value =
+            property_key.and_then(|_| SearchPattern::parse(&filters.property_value));
         let cols = &filters.columns;
 
         Self {
@@ -616,7 +623,10 @@ impl<'a> PreparedFilters<'a> {
             }
         }
 
-        if self.events.is_some_and(|keys| !keys.contains(&EventSet::key_of(entry))) {
+        if self
+            .events
+            .is_some_and(|keys| !keys.contains(&EventSet::key_of(entry)))
+        {
             return false;
         }
 
@@ -691,7 +701,10 @@ fn split_endpoint_key(key: &str) -> (Option<&str>, &str) {
     let Some((maybe_method, rest)) = key.split_once(' ') else {
         return (None, key);
     };
-    if HTTP_METHODS.iter().any(|m| maybe_method.eq_ignore_ascii_case(m)) {
+    if HTTP_METHODS
+        .iter()
+        .any(|m| maybe_method.eq_ignore_ascii_case(m))
+    {
         (Some(maybe_method), rest.trim_start())
     } else {
         (None, key)
@@ -883,7 +896,11 @@ pub(crate) fn period_label(from_ms: Option<i64>, to_ms: Option<i64>) -> Option<S
     ))
 }
 
-fn parse_day_bound(s: &str, end_of_day: bool, offset_minutes: i32) -> Option<DateTime<FixedOffset>> {
+fn parse_day_bound(
+    s: &str,
+    end_of_day: bool,
+    offset_minutes: i32,
+) -> Option<DateTime<FixedOffset>> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -1017,7 +1034,8 @@ mod tests {
             "RequestPath".into(),
             json!("/WealthApi/Auth/ChangePassword"),
         );
-        e.properties.insert("Action".into(), json!("password-change"));
+        e.properties
+            .insert("Action".into(), json!("password-change"));
         e.raw_line = json!({
             "MessageTemplate": "HTTP {RequestMethod} {RequestPath} responded {StatusCode}",
             "Properties": {
@@ -1049,8 +1067,7 @@ mod tests {
     #[test]
     fn leading_star_matches_contains_in_detail() {
         let mut e = entry(0, LogLevel::Information, "HTTP POST responded 200");
-        e.properties
-            .insert("Code".into(), json!("UsernameExist"));
+        e.properties.insert("Code".into(), json!("UsernameExist"));
         e.properties
             .insert("Message".into(), json!("already taken"));
         e.raw_line = json!({
@@ -1075,7 +1092,8 @@ mod tests {
         );
         a.properties.insert("StatusCode".into(), json!(401));
         a.properties.insert("ClientIP".into(), json!("185.99.7.32"));
-        a.properties.insert("RayId".into(), json!("a6b36e19b882b27a"));
+        a.properties
+            .insert("RayId".into(), json!("a6b36e19b882b27a"));
 
         let mut b = entry(1, LogLevel::Information, "ok");
         b.properties.insert("RequestMethod".into(), json!("GET"));
@@ -1147,7 +1165,11 @@ mod tests {
 
     #[test]
     fn failed_status_excludes_successful_health_checks() {
-        let ok = entry(0, LogLevel::Information, "Health check OK: https://example/health");
+        let ok = entry(
+            0,
+            LogLevel::Information,
+            "Health check OK: https://example/health",
+        );
         let mut failed = entry(1, LogLevel::Error, "Health check failed");
         failed.properties.insert("StatusCode".into(), json!(503));
         let entries = vec![ok, failed];

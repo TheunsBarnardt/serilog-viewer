@@ -219,7 +219,8 @@ impl Call {
             .map(|r| (r.kind, r.value.as_str()))
             .or_else(|| {
                 let user = self.user.as_deref()?;
-                (!matches!(user, "anonymous" | "unknown" | "null" | "n/a" | "-")).then_some((RecordKind::User, user))
+                (!matches!(user, "anonymous" | "unknown" | "null" | "n/a" | "-"))
+                    .then_some((RecordKind::User, user))
             })
     }
 
@@ -263,12 +264,21 @@ pub fn collect_calls(entries: &[LogEntry]) -> Vec<Call> {
             security.push(i);
             continue;
         }
-        let Some(mut call) = call_from_entry(i, entry) else { continue };
+        let Some(mut call) = call_from_entry(i, entry) else {
+            continue;
+        };
         if call.user.is_none() {
-            call.user = call.correlation.as_deref().and_then(|c| users.get(c).cloned());
+            call.user = call
+                .correlation
+                .as_deref()
+                .and_then(|c| users.get(c).cloned());
         }
         if let Some(corr) = call.correlation.clone() {
-            let key = (corr, format!("{} {}", call.method, call.route_key), call.status);
+            let key = (
+                corr,
+                format!("{} {}", call.method, call.route_key),
+                call.status,
+            );
             if let Some(&at) = seen.get(&key) {
                 calls[at].absorb(call);
                 continue;
@@ -296,7 +306,9 @@ fn add_security_events(entries: &[LogEntry], events: &[usize], calls: &mut Vec<C
     }
     for &i in events {
         let entry = &entries[i];
-        let Some(time) = entry.timestamp else { continue };
+        let Some(time) = entry.timestamp else {
+            continue;
+        };
         let kind = security_type(entry);
         let ordinary = SecurityKind::of(&kind) == SecurityKind::Ordinary;
         let mut event = build_call(
@@ -309,9 +321,15 @@ fn add_security_events(entries: &[LogEntry], events: &[usize], calls: &mut Vec<C
         );
         fill_from_entry(&mut event, entry);
         let trace = event.correlation.clone();
-        let same = trace.as_ref().and_then(|t| by_trace.get(t)).and_then(|list| {
-            list.iter().find(|&&n| calls[n].route_key == event.route_key).or(list.first()).copied()
-        });
+        let same = trace
+            .as_ref()
+            .and_then(|t| by_trace.get(t))
+            .and_then(|list| {
+                list.iter()
+                    .find(|&&n| calls[n].route_key == event.route_key)
+                    .or(list.first())
+                    .copied()
+            });
         match same {
             Some(n) => {
                 calls[n].absorb(event);
@@ -340,8 +358,14 @@ fn security_type(entry: &LogEntry) -> String {
         .trim()
         .to_ascii_lowercase();
     let plain = (1..=60).contains(&name.len())
-        && name.chars().all(|c| c.is_ascii_alphabetic() || matches!(c, '.' | '_' | '-'));
-    if plain { name } else { "unnamed".into() }
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '.' | '_' | '-'));
+    if plain {
+        name
+    } else {
+        "unnamed".into()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +402,11 @@ fn call_from_entry(index: usize, entry: &LogEntry) -> Option<Call> {
     let query = entry.query_string().unwrap_or_default();
     let mut call = build_call(index, time_ms, method, path, &query, status);
     call.start_ms = time_ms - entry.elapsed_ms().unwrap_or(0.0).max(0.0) as i64;
-    call.outgoing = entry.properties.get("EventCategory").and_then(Value::as_str) == Some("outbound_http");
+    call.outgoing = entry
+        .properties
+        .get("EventCategory")
+        .and_then(Value::as_str)
+        == Some("outbound_http");
     fill_from_entry(&mut call, entry);
     if !call.outgoing {
         if let Some(body) = entry.properties.get("RequestBody") {
@@ -410,7 +438,9 @@ fn user_agent(entry: &LogEntry) -> Option<String> {
         .find_map(|k| entry.properties.get(*k).and_then(Value::as_str));
     let header = || {
         let headers = entry.properties.get("RequestHeaders")?.as_object()?;
-        let (_, value) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))?;
+        let (_, value) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))?;
         value.as_str().or_else(|| value.get(0)?.as_str())
     };
     direct.or_else(header).map(str::to_ascii_lowercase)
@@ -418,9 +448,28 @@ fn user_agent(entry: &LogEntry) -> Option<String> {
 
 fn scanner_name(agent: &str) -> Option<&'static str> {
     const SCANNERS: &[&str] = &[
-        "sqlmap", "nikto", "nuclei", "nmap", "masscan", "zgrab", "gobuster", "dirbuster", "dirsearch",
-        "feroxbuster", "ffuf", "wfuzz", "wpscan", "acunetix", "netsparker", "nessus", "openvas", "zaproxy",
-        "burpsuite", "arachni", "havij", "jaeles",
+        "sqlmap",
+        "nikto",
+        "nuclei",
+        "nmap",
+        "masscan",
+        "zgrab",
+        "gobuster",
+        "dirbuster",
+        "dirsearch",
+        "feroxbuster",
+        "ffuf",
+        "wfuzz",
+        "wpscan",
+        "acunetix",
+        "netsparker",
+        "nessus",
+        "openvas",
+        "zaproxy",
+        "burpsuite",
+        "arachni",
+        "havij",
+        "jaeles",
     ];
     SCANNERS.iter().find(|s| agent.contains(**s)).copied()
 }
@@ -442,7 +491,10 @@ pub fn build_call(
         .iter()
         .filter_map(|(name, value)| {
             let kind = RecordKind::from_param(name)?;
-            Some(Record { kind, value: record_value(value)? })
+            Some(Record {
+                kind,
+                value: record_value(value)?,
+            })
         })
         .collect();
     records.sort();
@@ -519,7 +571,10 @@ fn read_body(call: &mut Call, body: &Value) {
     }
     let records = fields.iter().filter_map(|(path, value)| {
         let kind = RecordKind::from_param(path.rsplit('.').next().unwrap_or(path))?;
-        Some(Record { kind, value: record_value(value)? })
+        Some(Record {
+            kind,
+            value: record_value(value)?,
+        })
     });
     call.records.extend(records.take(BODY_RECORDS));
     call.records.sort();
@@ -554,7 +609,10 @@ fn walk_body(path: &str, value: &Value, depth: usize, out: &mut Vec<(String, Str
 
 fn add_field(path: &str, name: &str, value: &str, out: &mut Vec<(String, String)>) {
     if out.len() < BODY_FIELDS && !value.trim().is_empty() && !is_secret(name) {
-        let end = (0..=value.len().min(VALUE_BYTES)).rev().find(|&i| value.is_char_boundary(i)).unwrap_or(0);
+        let end = (0..=value.len().min(VALUE_BYTES))
+            .rev()
+            .find(|&i| value.is_char_boundary(i))
+            .unwrap_or(0);
         out.push((path.to_string(), value[..end].to_string()));
     }
 }
@@ -562,18 +620,35 @@ fn add_field(path: &str, name: &str, value: &str, out: &mut Vec<(String, String)
 /// The client chooses the names, so anything that does not look like a field name is hidden.
 fn field_path(parent: &str, name: &str) -> String {
     let plain = (1..=40).contains(&name.len())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         && name.chars().filter(char::is_ascii_digit).count() < 6;
     let name = if plain { name } else { "(other)" };
-    if parent.is_empty() { name.to_string() } else { format!("{parent}.{name}") }
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}.{name}")
+    }
 }
 
 fn is_secret(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    ["password", "passwd", "passcode", "secret", "token", "captcha", "signature", "credential"]
-        .iter()
-        .any(|w| lower.contains(w))
-        || camel_words(name).iter().any(|w| matches!(w.as_str(), "pwd" | "otp" | "pin" | "cvv" | "jwt" | "code"))
+    [
+        "password",
+        "passwd",
+        "passcode",
+        "secret",
+        "token",
+        "captcha",
+        "signature",
+        "credential",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+        || camel_words(name)
+            .iter()
+            .any(|w| matches!(w.as_str(), "pwd" | "otp" | "pin" | "cvv" | "jwt" | "code"))
 }
 
 /// A usable ID, or `None` for empty placeholders and attack text.
@@ -603,13 +678,23 @@ fn read_token(value: &str) -> Option<Token> {
     }
     let claims = decode_json(payload)?;
     let unsigned = decode_json(header)
-        .and_then(|h| h.get("alg").and_then(Value::as_str).map(|a| a.eq_ignore_ascii_case("none")))
+        .and_then(|h| {
+            h.get("alg")
+                .and_then(Value::as_str)
+                .map(|a| a.eq_ignore_ascii_case("none"))
+        })
         .unwrap_or(false);
     let mut user = None;
     let mut roles = Vec::new();
     for (name, value) in claims.as_object()? {
         // Long claim names are URIs such as `http://schemas…/claims/role`.
-        match name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase().as_str() {
+        match name
+            .rsplit('/')
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "nameidentifier" | "nameid" | "sub" | "userid" | "uid" => {
                 user = user.or_else(|| value.as_str().map(|s| s.to_ascii_lowercase()));
             }
@@ -627,7 +712,12 @@ fn read_token(value: &str) -> Option<Token> {
     roles.dedup();
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
-    Some(Token { key: hasher.finish(), user, roles, unsigned })
+    Some(Token {
+        key: hasher.finish(),
+        user,
+        roles,
+        unsigned,
+    })
 }
 
 fn decode_json(part: &str) -> Option<Value> {
@@ -640,24 +730,88 @@ fn decode_json(part: &str) -> Option<Value> {
 // ---- What the endpoint does ----
 
 const CHANGE_VERBS: &[&str] = &[
-    "add", "update", "edit", "delete", "remove", "insert", "reset", "activate", "deactivate",
-    "link", "delink", "unlink", "create", "set", "change", "upload", "save", "assign", "revoke",
-    "approve", "register", "import", "enable", "disable", "forgot", "resend",
+    "add",
+    "update",
+    "edit",
+    "delete",
+    "remove",
+    "insert",
+    "reset",
+    "activate",
+    "deactivate",
+    "link",
+    "delink",
+    "unlink",
+    "create",
+    "set",
+    "change",
+    "upload",
+    "save",
+    "assign",
+    "revoke",
+    "approve",
+    "register",
+    "import",
+    "enable",
+    "disable",
+    "forgot",
+    "resend",
 ];
 /// Verbs that are also matched as a prefix, for names like `Edituser`.
-const VERB_PREFIXES: &[&str] = &["edit", "delete", "update", "insert", "remove", "reset", "delink"];
+const VERB_PREFIXES: &[&str] = &[
+    "edit", "delete", "update", "insert", "remove", "reset", "delink",
+];
 const DATA_WORDS: &[&str] = &[
-    "client", "clients", "account", "accounts", "crm", "crms", "portfolio", "portfolios",
-    "dashboard", "document", "documents", "bank", "banking", "user", "users", "identity", "idor",
-    "passport", "statement", "statements", "transaction", "transactions", "holdings", "contact",
-    "contacts", "individual", "profile", "subscription", "balance", "email", "username",
+    "client",
+    "clients",
+    "account",
+    "accounts",
+    "crm",
+    "crms",
+    "portfolio",
+    "portfolios",
+    "dashboard",
+    "document",
+    "documents",
+    "bank",
+    "banking",
+    "user",
+    "users",
+    "identity",
+    "idor",
+    "passport",
+    "statement",
+    "statements",
+    "transaction",
+    "transactions",
+    "holdings",
+    "contact",
+    "contacts",
+    "individual",
+    "profile",
+    "subscription",
+    "balance",
+    "email",
+    "username",
 ];
 /// Endpoints that touch the words above but hold no personal data.
-const NOT_DATA_WORDS: &[&str] = &["faq", "lookup", "notification", "notifications", "tab", "category"];
+const NOT_DATA_WORDS: &[&str] = &[
+    "faq",
+    "lookup",
+    "notification",
+    "notifications",
+    "tab",
+    "category",
+];
 
 fn classify_route(route: &str, method: &str) -> Effect {
-    let segments: Vec<&str> = route.split('/').filter(|s| !s.is_empty() && *s != "{id}").collect();
-    let Some(last) = segments.last() else { return Effect::Other };
+    let segments: Vec<&str> = route
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "{id}")
+        .collect();
+    let Some(last) = segments.last() else {
+        return Effect::Other;
+    };
     let mut words = camel_words(last);
     // `Edituser` has no capital to split on.
     if let Some(rest) = words
@@ -702,8 +856,16 @@ fn classify_route(route: &str, method: &str) -> Effect {
         }
         return Effect::ChangeOther;
     }
-    let controller = segments.iter().rev().nth(1).map(|s| camel_words(s)).unwrap_or_default();
-    let data = words.iter().chain(&controller).any(|w| DATA_WORDS.contains(&w.as_str()));
+    let controller = segments
+        .iter()
+        .rev()
+        .nth(1)
+        .map(|s| camel_words(s))
+        .unwrap_or_default();
+    let data = words
+        .iter()
+        .chain(&controller)
+        .any(|w| DATA_WORDS.contains(&w.as_str()));
     if data && !words.iter().any(|w| NOT_DATA_WORDS.contains(&w.as_str())) {
         Effect::ReadData
     } else {
@@ -743,25 +905,42 @@ fn camel_words(name: &str) -> Vec<String> {
 fn attack_reason(path: &str, params: &[(String, String)]) -> Option<&'static str> {
     // Attackers often encode twice to get past filters.
     let path = percent_decode(&percent_decode(path)).to_ascii_lowercase();
-    let texts: Vec<String> =
-        params.iter().flat_map(|(k, v)| [percent_decode(k), percent_decode(v)]).collect();
+    let texts: Vec<String> = params
+        .iter()
+        .flat_map(|(k, v)| [percent_decode(k), percent_decode(v)])
+        .collect();
     if injection_reason(&path).is_some() || texts.iter().any(|t| injection_reason(t).is_some()) {
         return Some(INJECTION);
     }
     let lower: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
-    if let Some((reason, _)) =
-        TEXT_SIGNS.iter().find(|(_, sign)| sign(&path) || lower.iter().any(|t| sign(t)))
+    if let Some((reason, _)) = TEXT_SIGNS
+        .iter()
+        .find(|(_, sign)| sign(&path) || lower.iter().any(|t| sign(t)))
     {
         return Some(reason);
     }
-    if params.iter().any(|(name, value)| is_internal_url(name, &percent_decode(value))) {
+    if params
+        .iter()
+        .any(|(name, value)| is_internal_url(name, &percent_decode(value)))
+    {
         return Some(INTERNAL_URL);
     }
     const SCANNED: &[&str] = &[
-        ".env", ".git", ".aws", ".svn", "wp-", "phpmyadmin", "actuator", "web.config",
-        "xmlrpc.php", "cgi-bin",
+        ".env",
+        ".git",
+        ".aws",
+        ".svn",
+        "wp-",
+        "phpmyadmin",
+        "actuator",
+        "web.config",
+        "xmlrpc.php",
+        "cgi-bin",
     ];
-    if path.split('/').any(|seg| SCANNED.iter().any(|s| seg.starts_with(s))) {
+    if path
+        .split('/')
+        .any(|seg| SCANNED.iter().any(|s| seg.starts_with(s)))
+    {
         return Some("Scanner path");
     }
     None
@@ -769,9 +948,21 @@ fn attack_reason(path: &str, params: &[(String, String)]) -> Option<&'static str
 
 /// Signs that mean the same in a path, a parameter and a body. The text is lowercase.
 const TEXT_SIGNS: &[(&str, fn(&str) -> bool)] = &[
-    ("Path traversal", |t| ["../", "..\\", "/etc/passwd", "win.ini"].iter().any(|p| t.contains(p))),
-    ("Script injection", |t| ["<script", "javascript:", "onerror="].iter().any(|p| t.contains(p))),
-    (LOOKUP, |t| ["${jndi:", "${${", "${lower:", "${upper:", "${env:"].iter().any(|p| t.contains(p))),
+    ("Path traversal", |t| {
+        ["../", "..\\", "/etc/passwd", "win.ini"]
+            .iter()
+            .any(|p| t.contains(p))
+    }),
+    ("Script injection", |t| {
+        ["<script", "javascript:", "onerror="]
+            .iter()
+            .any(|p| t.contains(p))
+    }),
+    (LOOKUP, |t| {
+        ["${jndi:", "${${", "${lower:", "${upper:", "${env:"]
+            .iter()
+            .any(|p| t.contains(p))
+    }),
     (COMMAND, is_command),
 ];
 
@@ -790,35 +981,79 @@ fn body_attack(path: &str, value: &str) -> Option<&'static str> {
 /// as `curl` on its own is ordinary text.
 fn is_command(text: &str) -> bool {
     const COMMANDS: &[&str] = &[
-        "whoami", "cat /", "ls -", "ls /", "id;", "uname -", "wget http", "wget -", "curl http", "curl -",
-        "nslookup ", "ping -", "nc -", "bash -", "sh -", "/bin/", "powershell -", "powershell.exe", "cmd.exe",
-        "cmd /c", "certutil -", "ipconfig", "ifconfig", "net user",
+        "whoami",
+        "cat /",
+        "ls -",
+        "ls /",
+        "id;",
+        "uname -",
+        "wget http",
+        "wget -",
+        "curl http",
+        "curl -",
+        "nslookup ",
+        "ping -",
+        "nc -",
+        "bash -",
+        "sh -",
+        "/bin/",
+        "powershell -",
+        "powershell.exe",
+        "cmd.exe",
+        "cmd /c",
+        "certutil -",
+        "ipconfig",
+        "ifconfig",
+        "net user",
     ];
     let runs = |rest: &str| {
         let rest = rest.trim_start();
         COMMANDS.iter().any(|c| {
             rest.strip_prefix(c).is_some_and(|after| {
-                !c.ends_with(|l: char| l.is_ascii_alphanumeric()) || !after.starts_with(|n: char| n.is_ascii_alphanumeric()) || c.ends_with("http")
+                !c.ends_with(|l: char| l.is_ascii_alphanumeric())
+                    || !after.starts_with(|n: char| n.is_ascii_alphanumeric())
+                    || c.ends_with("http")
             })
-        }) || rest.strip_prefix("sleep ").is_some_and(|n| n.starts_with(|d: char| d.is_ascii_digit()))
+        }) || rest
+            .strip_prefix("sleep ")
+            .is_some_and(|n| n.starts_with(|d: char| d.is_ascii_digit()))
     };
-    [";", "|", "&", "`", "$(", "\n"].iter().any(|sep| text.match_indices(sep).any(|(i, _)| runs(&text[i + sep.len()..])))
+    [";", "|", "&", "`", "$(", "\n"].iter().any(|sep| {
+        text.match_indices(sep)
+            .any(|(i, _)| runs(&text[i + sep.len()..]))
+    })
 }
 
 /// A URL the server itself would open: cloud metadata, a local file, or a private host.
 fn is_internal_url(name: &str, value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
-    if ["169.254.169.254", "metadata.google.internal", "100.100.100.200"].iter().any(|h| value.contains(h))
-        || ["file://", "gopher://", "dict://"].iter().any(|p| value.starts_with(p))
+    if [
+        "169.254.169.254",
+        "metadata.google.internal",
+        "100.100.100.200",
+    ]
+    .iter()
+    .any(|h| value.contains(h))
+        || ["file://", "gopher://", "dict://"]
+            .iter()
+            .any(|p| value.starts_with(p))
     {
         return true;
     }
     // The browser follows these, not the server. Test sites use localhost here.
     let name = name.to_ascii_lowercase();
-    if ["return", "redirect", "callback", "refer", "origin", "logout"].iter().any(|w| name.contains(w)) {
+    if [
+        "return", "redirect", "callback", "refer", "origin", "logout",
+    ]
+    .iter()
+    .any(|w| name.contains(w))
+    {
         return false;
     }
-    let Some(rest) = value.strip_prefix("http://").or_else(|| value.strip_prefix("https://")) else {
+    let Some(rest) = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+    else {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -830,7 +1065,11 @@ fn is_internal_url(name: &str, value: &str) -> bool {
     match host.parse::<std::net::Ipv4Addr>() {
         Ok(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified(),
         // `http://2130706433` is another way to write 127.0.0.1.
-        Err(_) => host == "localhost" || host.ends_with(".internal") || (host.len() >= 8 && host.chars().all(|c| c.is_ascii_digit())),
+        Err(_) => {
+            host == "localhost"
+                || host.ends_with(".internal")
+                || (host.len() >= 8 && host.chars().all(|c| c.is_ascii_digit()))
+        }
     }
 }
 
@@ -844,7 +1083,9 @@ fn injection_in_body(value: &str) -> bool {
     if text.len() > 200 || text.contains(['<', '{']) {
         return false;
     }
-    const VERBS: &[&str] = &["drop ", "select ", "insert ", "update ", "delete ", "exec ", "declare ", "waitfor ", "--"];
+    const VERBS: &[&str] = &[
+        "drop ", "select ", "insert ", "update ", "delete ", "exec ", "declare ", "waitfor ", "--",
+    ];
     text.match_indices(['\'', '"']).any(|(i, _)| {
         let rest = text[i + 1..].trim_start_matches([' ', ')', '%']);
         if let Some(after) = rest.strip_prefix("--") {
@@ -853,21 +1094,38 @@ fn injection_in_body(value: &str) -> bool {
         if let Some(after) = rest.strip_prefix(';') {
             return VERBS.iter().any(|v| after.trim_start().starts_with(v));
         }
-        let condition = rest.strip_prefix("or ").or_else(|| rest.strip_prefix("and "));
-        condition.is_some_and(|c| c.contains('=') || c.contains("select ") || c.contains(" like '") || is_odata(c))
+        let condition = rest
+            .strip_prefix("or ")
+            .or_else(|| rest.strip_prefix("and "));
+        condition.is_some_and(|c| {
+            c.contains('=') || c.contains("select ") || c.contains(" like '") || is_odata(c)
+        })
     })
 }
 
 fn query_text(text: &str) -> String {
-    let lower = text.to_ascii_lowercase().replace("/**/", " ").replace('+', " ");
+    let lower = text
+        .to_ascii_lowercase()
+        .replace("/**/", " ")
+        .replace('+', " ");
     lower.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// OData filters, which Dynamics uses, compare with words instead of symbols.
 fn is_odata(text: &str) -> bool {
-    [" eq ", " ne ", " gt ", " lt ", " ge ", " le ", "contains(", "startswith(", "endswith("]
-        .iter()
-        .any(|p| text.contains(p))
+    [
+        " eq ",
+        " ne ",
+        " gt ",
+        " lt ",
+        " ge ",
+        " le ",
+        "contains(",
+        "startswith(",
+        "endswith(",
+    ]
+    .iter()
+    .any(|p| text.contains(p))
 }
 
 /// True when the injected text uses OData syntax rather than SQL.
@@ -879,8 +1137,16 @@ pub fn uses_odata(call: &Call) -> bool {
 }
 
 const SQL_WORDS: &[&str] = &[
-    "union select", "union all select", "waitfor delay", "information_schema", "xp_cmdshell",
-    "sysobjects", "pg_sleep(", "benchmark(", "or 1=1", "or '1'='1",
+    "union select",
+    "union all select",
+    "waitfor delay",
+    "information_schema",
+    "xp_cmdshell",
+    "sysobjects",
+    "pg_sleep(",
+    "benchmark(",
+    "or 1=1",
+    "or '1'='1",
 ];
 
 /// Conservative check. Names such as `O'Reilly` must not match.
@@ -894,7 +1160,9 @@ pub fn injection_reason(text: &str) -> Option<&'static str> {
         if rest.starts_with("--") || rest.starts_with(';') || rest.starts_with("union ") {
             return Some("SQL after a quote");
         }
-        let condition = rest.strip_prefix("or ").or_else(|| rest.strip_prefix("and "));
+        let condition = rest
+            .strip_prefix("or ")
+            .or_else(|| rest.strip_prefix("and "));
         if condition.is_some_and(|c| {
             c.contains(['=', '<', '>', '('])
                 || c.contains(" like ")
@@ -926,7 +1194,10 @@ pub fn mask_record(record: &Record) -> String {
 pub fn mask_tail(value: &str) -> String {
     let count = value.chars().count();
     let keep = (count / 3).min(4);
-    format!("***{}", value.chars().skip(count - keep).collect::<String>())
+    format!(
+        "***{}",
+        value.chars().skip(count - keep).collect::<String>()
+    )
 }
 
 #[cfg(test)]
@@ -944,26 +1215,60 @@ mod tests {
 
     #[test]
     fn injection_is_found_but_names_with_apostrophes_are_not() {
-        for bad in ["x' OR 1=1--", "a@b.c' or 'a'='a", "'; drop table t", "1 UNION/**/SELECT 1", "x') and (select 1)=1", "x' or name eq 'y", "x'\tand a ne 'b"] {
+        for bad in [
+            "x' OR 1=1--",
+            "a@b.c' or 'a'='a",
+            "'; drop table t",
+            "1 UNION/**/SELECT 1",
+            "x') and (select 1)=1",
+            "x' or name eq 'y",
+            "x'\tand a ne 'b",
+        ] {
             assert!(injection_reason(bad).is_some(), "{bad}");
         }
-        for good in ["O'Reilly", "D'Angelo and Sons", "Smiths' and Co", "the clients' or users", "union street", "a@b.com"] {
+        for good in [
+            "O'Reilly",
+            "D'Angelo and Sons",
+            "Smiths' and Co",
+            "the clients' or users",
+            "union street",
+            "a@b.com",
+        ] {
             assert!(injection_reason(good).is_none(), "{good}");
         }
     }
 
     #[test]
     fn odata_injection_is_told_apart_from_sql() {
-        assert!(uses_odata(&call("GET", "/A/B", "?email=x'+or+contains(name,'a')+or+a+eq+'b", 200)));
-        assert!(!uses_odata(&call("GET", "/A/B", "?email=x'+or+'1'='1", 200)));
+        assert!(uses_odata(&call(
+            "GET",
+            "/A/B",
+            "?email=x'+or+contains(name,'a')+or+a+eq+'b",
+            200
+        )));
+        assert!(!uses_odata(&call(
+            "GET",
+            "/A/B",
+            "?email=x'+or+'1'='1",
+            200
+        )));
         assert!(!uses_odata(&call("GET", "/A/B", "?q=a+eq+b", 200)));
     }
 
     #[test]
     fn double_encoded_attacks_are_decoded() {
-        assert_eq!(call("GET", "/Api/File", "?p=%252e%252e%252fweb", 400).attack, Some("Path traversal"));
-        assert_eq!(call("GET", "/.git/config", "", 404).attack, Some("Scanner path"));
-        assert_eq!(call("GET", "/Api/Crm/Client", "?crmNo=12", 200).attack, None);
+        assert_eq!(
+            call("GET", "/Api/File", "?p=%252e%252e%252fweb", 400).attack,
+            Some("Path traversal")
+        );
+        assert_eq!(
+            call("GET", "/.git/config", "", 404).attack,
+            Some("Scanner path")
+        );
+        assert_eq!(
+            call("GET", "/Api/Crm/Client", "?crmNo=12", 200).attack,
+            None
+        );
     }
 
     #[test]
@@ -984,9 +1289,15 @@ mod tests {
             assert_eq!(sign(query), Some(want), "{query}");
         }
         for query in [
-            "?name=O'Reilly", "?u=https://www.example.com/page?id=1", "?returnUrl=http://localhost:4200/home",
-            "?q=salt; curl your hair & sleep well", "?q=Smith & Sons | Attorneys", "?q=eat; sleep well",
-            "?q=whoamix;whoamix", "?price=${amount}", "?ip=10.1.2.3",
+            "?name=O'Reilly",
+            "?u=https://www.example.com/page?id=1",
+            "?returnUrl=http://localhost:4200/home",
+            "?q=salt; curl your hair & sleep well",
+            "?q=Smith & Sons | Attorneys",
+            "?q=eat; sleep well",
+            "?q=whoamix;whoamix",
+            "?price=${amount}",
+            "?ip=10.1.2.3",
         ] {
             assert_eq!(sign(query), None, "{query}");
         }
@@ -999,37 +1310,71 @@ mod tests {
     }
 
     fn calls(lines: &[String]) -> Vec<Call> {
-        collect_calls(&crate::parse::parse_ndjson(&lines.join("\n"), std::path::Path::new("t.json"), 0).entries)
+        collect_calls(
+            &crate::parse::parse_ndjson(&lines.join("\n"), std::path::Path::new("t.json"), 0)
+                .entries,
+        )
     }
 
     fn with_body(body: Value) -> Call {
-        calls(&[blackbox("api_requests", &format!(",\"StatusCode\":200,\"RequestBody\":{body}"))]).remove(0)
+        calls(&[blackbox(
+            "api_requests",
+            &format!(",\"StatusCode\":200,\"RequestBody\":{body}"),
+        )])
+        .remove(0)
     }
 
     #[test]
     fn body_attacks_name_the_field_and_never_keep_secrets() {
-        let c = with_body(serde_json::json!(r#"{"user":{"email":"x' or 1=1--"},"password":"hunter2' or 1=1--","otpCode":"123456"}"#));
-        assert_eq!((c.attack, c.attack_field.as_deref()), (Some(INJECTION), Some("user.email")));
-        assert!(c.body_fields.iter().all(|(_, v)| !v.contains("hunter2") && !v.contains("123456")));
+        let c = with_body(serde_json::json!(
+            r#"{"user":{"email":"x' or 1=1--"},"password":"hunter2' or 1=1--","otpCode":"123456"}"#
+        ));
+        assert_eq!(
+            (c.attack, c.attack_field.as_deref()),
+            (Some(INJECTION), Some("user.email"))
+        );
+        assert!(c
+            .body_fields
+            .iter()
+            .all(|(_, v)| !v.contains("hunter2") && !v.contains("123456")));
 
         let c = with_body(serde_json::json!("name=a%3Bwhoami&pwd=x"));
-        assert_eq!((c.attack, c.attack_field.as_deref()), (Some(COMMAND), Some("name")));
+        assert_eq!(
+            (c.attack, c.attack_field.as_deref()),
+            (Some(COMMAND), Some("name"))
+        );
         assert_eq!(c.body_fields.len(), 1);
 
         let c = with_body(serde_json::json!({"jane@example.com": "${jndi:ldap://x}"}));
-        assert_eq!(c.attack_field.as_deref(), Some("(other)"), "a name from the client can hold client data");
+        assert_eq!(
+            c.attack_field.as_deref(),
+            Some("(other)"),
+            "a name from the client can hold client data"
+        );
 
         let c = with_body(serde_json::json!(r#"{"q":"1 union select 1", broken"#));
-        assert_eq!((c.attack, c.attack_field.as_deref()), (Some(INJECTION), Some("")));
+        assert_eq!(
+            (c.attack, c.attack_field.as_deref()),
+            (Some(INJECTION), Some(""))
+        );
     }
 
     #[test]
     fn ordinary_body_text_is_not_an_attack() {
         for text in [
-            "O'Reilly", "He said \"yes\" and (maybe) left", "the 'old' one; then the new one", "'quoted' -- and then more text",
-            "<p style='font-family:\"Arial\";'>Hi</p>", "{\"a\":\"b\",\"c\":\"d\"}", "Terms & conditions; see http://www.example.com",
+            "O'Reilly",
+            "He said \"yes\" and (maybe) left",
+            "the 'old' one; then the new one",
+            "'quoted' -- and then more text",
+            "<p style='font-family:\"Arial\";'>Hi</p>",
+            "{\"a\":\"b\",\"c\":\"d\"}",
+            "Terms & conditions; see http://www.example.com",
         ] {
-            assert_eq!(with_body(serde_json::json!({ "comment": text })).attack, None, "{text}");
+            assert_eq!(
+                with_body(serde_json::json!({ "comment": text })).attack,
+                None,
+                "{text}"
+            );
         }
     }
 
@@ -1040,9 +1385,18 @@ mod tests {
         let found = calls(&[file, both]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].attack, Some(LOOKUP));
-        assert_eq!(found[0].records, vec![Record { kind: RecordKind::User, value: "u-9".into() }]);
+        assert_eq!(
+            found[0].records,
+            vec![Record {
+                kind: RecordKind::User,
+                value: "u-9".into()
+            }]
+        );
         assert_eq!(found[0].ip.ip(), Some("203.0.113.5"));
-        assert!(found[0].params.is_empty(), "Cloudflare compares these with the URL");
+        assert!(
+            found[0].params.is_empty(),
+            "Cloudflare compares these with the URL"
+        );
     }
 
     #[test]
@@ -1054,15 +1408,35 @@ mod tests {
 
     #[test]
     fn security_events_join_their_request_or_stand_alone() {
-        let event = |kind: &str| blackbox("security_events", &format!(",\"Operation\":\"{kind}\",\"ClientIp\":\"203.0.113.5\",\"UserAgent\":\"sqlmap/1.8\""));
-        let joined = calls(&[blackbox("api_requests", ",\"StatusCode\":401"), event("authentication.failed"), event("authentication.success")]);
+        let event = |kind: &str| {
+            blackbox("security_events", &format!(",\"Operation\":\"{kind}\",\"ClientIp\":\"203.0.113.5\",\"UserAgent\":\"sqlmap/1.8\""))
+        };
+        let joined = calls(&[
+            blackbox("api_requests", ",\"StatusCode\":401"),
+            event("authentication.failed"),
+            event("authentication.success"),
+        ]);
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].security, vec!["authentication.failed"]);
-        assert_eq!((joined[0].ip.ip(), joined[0].scanner, joined[0].status), (Some("203.0.113.5"), Some("sqlmap"), 401));
+        assert_eq!(
+            (joined[0].ip.ip(), joined[0].scanner, joined[0].status),
+            (Some("203.0.113.5"), Some("sqlmap"), 401)
+        );
 
-        let alone = calls(&[event("authorization.permit"), event("account.takeover"), event("jane@example.com")]);
-        assert_eq!(alone.len(), 1, "both belong to one trace, and a permit is ordinary");
-        assert_eq!((alone[0].status, alone[0].security.clone()), (0, vec!["account.takeover".to_string(), "unnamed".into()]));
+        let alone = calls(&[
+            event("authorization.permit"),
+            event("account.takeover"),
+            event("jane@example.com"),
+        ]);
+        assert_eq!(
+            alone.len(),
+            1,
+            "both belong to one trace, and a permit is ordinary"
+        );
+        assert_eq!(
+            (alone[0].status, alone[0].security.clone()),
+            (0, vec!["account.takeover".to_string(), "unnamed".into()])
+        );
     }
 
     #[test]
@@ -1071,8 +1445,14 @@ mod tests {
         assert_eq!(step("/Auth/Account/ResendOtpSms"), Some(OtpStep::Send));
         assert_eq!(step("/Auth/Account/LoginVerifyOtp"), Some(OtpStep::Check));
         assert_eq!(step("/Auth/Account/GetOtpDeliveryChannel"), None);
-        assert_eq!(call("POST", "/A/Login", "?username=Jane&clientId=web", 400).account(), Some((RecordKind::Email, "jane")));
-        assert_eq!(call("POST", "/A/Login", "?clientId=web", 400).account(), None);
+        assert_eq!(
+            call("POST", "/A/Login", "?username=Jane&clientId=web", 400).account(),
+            Some((RecordKind::Email, "jane"))
+        );
+        assert_eq!(
+            call("POST", "/A/Login", "?clientId=web", 400).account(),
+            None
+        );
     }
 
     #[test]
@@ -1080,8 +1460,12 @@ mod tests {
         let a = call("GET", "/A/Portfolio/Dashboard", "?crmNumber=ABC1", 200);
         let b = call("GET", "/A/Portfolio/Dashboard", "?crmno=abc1", 200);
         assert_eq!(a.records, b.records);
-        assert!(call("GET", "/A/B", "?crmNo=null&userId=", 200).records.is_empty());
-        assert!(call("GET", "/A/B", "?email=x'+or+1=1--", 200).records.is_empty());
+        assert!(call("GET", "/A/B", "?crmNo=null&userId=", 200)
+            .records
+            .is_empty());
+        assert!(call("GET", "/A/B", "?email=x'+or+1=1--", 200)
+            .records
+            .is_empty());
     }
 
     #[test]
@@ -1090,7 +1474,14 @@ mod tests {
             r#"{"alg":"none"}"#,
             r#"{"http://schemas.xmlsoap.org/ws/claims/nameidentifier":"U-1","http://x/claims/role":["Admin","Admin"]}"#,
         );
-        let read = call("POST", "/A/Auth/TokenAuthenticate", &format!("?token={t}"), 200).token.unwrap();
+        let read = call(
+            "POST",
+            "/A/Auth/TokenAuthenticate",
+            &format!("?token={t}"),
+            200,
+        )
+        .token
+        .unwrap();
         assert_eq!(read.user.as_deref(), Some("u-1"));
         assert_eq!(read.roles, vec!["Admin"]);
         assert!(read.unsigned);
@@ -1099,13 +1490,22 @@ mod tests {
 
     #[test]
     fn user_is_read_from_the_error_text_of_the_same_request() {
-        let line = |props: &str, message: &str| format!(
+        let line = |props: &str, message: &str| {
+            format!(
             "{{\"Timestamp\":\"2026-01-05T04:00:00Z\",\"Level\":\"Error\",\"MessageTemplate\":\"{message}\",\"Properties\":{{\"RequestId\":\"r1\"{props}}}}}"
-        );
+        )
+        };
         let text = [
-            line("", "<b>Path</b>: /A/B<br><b>User</b>: U-7<br><b>Host</b>: web"),
-            line(",\"RequestMethod\":\"GET\",\"RequestPath\":\"/A/B\",\"StatusCode\":500", "HTTP"),
-        ].join("\n");
+            line(
+                "",
+                "<b>Path</b>: /A/B<br><b>User</b>: U-7<br><b>Host</b>: web",
+            ),
+            line(
+                ",\"RequestMethod\":\"GET\",\"RequestPath\":\"/A/B\",\"StatusCode\":500",
+                "HTTP",
+            ),
+        ]
+        .join("\n");
         let entries = crate::parse::parse_ndjson(&text, std::path::Path::new("t.json"), 0).entries;
         assert_eq!(collect_calls(&entries)[0].user.as_deref(), Some("u-7"));
     }
@@ -1117,23 +1517,47 @@ mod tests {
         assert_eq!(effect("POST", "/A/Auth/Account/Login"), Effect::Login);
         assert_eq!(effect("GET", "/A/Admin/LoginAnalysis"), Effect::Other);
         assert_eq!(effect("POST", "/A/Admin/AddUserRoles"), Effect::ChangeRole);
-        assert_eq!(effect("POST", "/A/Auth/UpdateUserEmail"), Effect::ChangeEmail);
-        assert_eq!(effect("POST", "/A/Admin/ResetPasswordTemp"), Effect::ChangePassword);
+        assert_eq!(
+            effect("POST", "/A/Auth/UpdateUserEmail"),
+            Effect::ChangeEmail
+        );
+        assert_eq!(
+            effect("POST", "/A/Admin/ResetPasswordTemp"),
+            Effect::ChangePassword
+        );
         assert_eq!(effect("POST", "/A/Admin/Edituser"), Effect::ChangeAccount);
         // Changes sent as GET still count as changes.
-        assert_eq!(effect("GET", "/A/Admin/DelinkProfile"), Effect::ChangeAccount);
+        assert_eq!(
+            effect("GET", "/A/Admin/DelinkProfile"),
+            Effect::ChangeAccount
+        );
         assert_eq!(effect("POST", "/A/Admin/InsertUserActivity"), Effect::Other);
         assert_eq!(effect("GET", "/A/Auth/LinkedCrmAccounts"), Effect::ReadData);
-        assert_eq!(effect("GET", "/A/Portfolio/IsShowPortfolioTab"), Effect::Other);
-        assert_eq!(effect("GET", "/A/Admin/getWebsiteFaqByCategory"), Effect::Other);
+        assert_eq!(
+            effect("GET", "/A/Portfolio/IsShowPortfolioTab"),
+            Effect::Other
+        );
+        assert_eq!(
+            effect("GET", "/A/Admin/getWebsiteFaqByCategory"),
+            Effect::Other
+        );
     }
 
     #[test]
     fn masks_keep_rows_distinguishable() {
-        let r = |kind, value: &str| Record { kind, value: value.into() };
-        assert_eq!(mask_record(&r(RecordKind::Email, "jane@example.com")), "j***@example.com");
+        let r = |kind, value: &str| Record {
+            kind,
+            value: value.into(),
+        };
+        assert_eq!(
+            mask_record(&r(RecordKind::Email, "jane@example.com")),
+            "j***@example.com"
+        );
         assert_eq!(mask_record(&r(RecordKind::Client, "123456789")), "***789");
-        assert_eq!(mask_record(&r(RecordKind::IdNumber, "8001015009087")), "[id number]");
+        assert_eq!(
+            mask_record(&r(RecordKind::IdNumber, "8001015009087")),
+            "[id number]"
+        );
         assert_eq!(mask_tail("ab"), "***");
     }
 }

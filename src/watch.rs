@@ -4,9 +4,7 @@ use crate::filter::TextPattern;
 use crate::grid_view::{http_method_css_class, http_status_css_class};
 use crate::json_view::{highlight_json, token_class, JsonTokenKind};
 use crate::model::LogEntry;
-use crate::prefs::{
-    load_watch_rules, new_watch_rule_id, save_watch_rules, WatchRule,
-};
+use crate::prefs::{load_watch_rules, new_watch_rule_id, save_watch_rules, WatchRule};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -60,10 +58,7 @@ pub fn rule_matches(rule: &WatchRule, entry: &LogEntry) -> bool {
     entry.request_path_base().is_some() || entry.status_code().is_some()
 }
 
-pub fn compute_watch_matches(
-    entries: &[LogEntry],
-    rules: &[WatchRule],
-) -> Vec<WatchRuleSummary> {
+pub fn compute_watch_matches(entries: &[LogEntry], rules: &[WatchRule]) -> Vec<WatchRuleSummary> {
     let http_indices: Vec<usize> = entries
         .iter()
         .enumerate()
@@ -83,11 +78,7 @@ pub fn compute_watch_matches(
         .collect()
 }
 
-fn summarize_rule(
-    rule: WatchRule,
-    entries: &[LogEntry],
-    indices: Vec<usize>,
-) -> WatchRuleSummary {
+fn summarize_rule(rule: WatchRule, entries: &[LogEntry], indices: Vec<usize>) -> WatchRuleSummary {
     let mut paths = HashSet::new();
     let mut status_4xx = 0usize;
     let mut samples: Vec<f64> = Vec::new();
@@ -260,9 +251,7 @@ pub fn WatchPage(entries: Arc<Vec<LogEntry>>) -> Element {
 
     let selected_summary = use_memo(move || {
         let id = selected_rule_id();
-        summaries()
-            .into_iter()
-            .find(|s| s.rule.id == id)
+        summaries().into_iter().find(|s| s.rule.id == id)
     });
 
     rsx! {
@@ -684,7 +673,11 @@ fn WatchRuleEditor(
     let half_limit = (number(&at_least()) > 1) != (number(&within()) > 0);
     let rule_id_delete = rule.id.clone();
     let rule_id_save = rule.id.clone();
-    let title = if is_new { "Add watch rule" } else { "Edit watch rule" };
+    let title = if is_new {
+        "Add watch rule"
+    } else {
+        "Edit watch rule"
+    };
 
     rsx! {
         div { class: "watch-editor",
@@ -1015,11 +1008,7 @@ mod tests {
             at_least: 0,
             within_minutes: 0,
         };
-        let hit = entry_http(
-            "POST",
-            "/WealthOnlineApi/Auth/Account/ResendOtpSms",
-            200,
-        );
+        let hit = entry_http("POST", "/WealthOnlineApi/Auth/Account/ResendOtpSms", 200);
         assert!(rule_matches(&rule, &hit));
     }
 

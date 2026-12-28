@@ -115,7 +115,12 @@ pub enum Impact {
 }
 
 impl Impact {
-    pub const ALL: [Impact; 4] = [Self::Changed, Self::Exposed, Self::Possible, Self::Attempted];
+    pub const ALL: [Impact; 4] = [
+        Self::Changed,
+        Self::Exposed,
+        Self::Possible,
+        Self::Attempted,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -129,8 +134,12 @@ impl Impact {
     pub fn meaning(self) -> &'static str {
         match self {
             Self::Changed => "A change to this record succeeded",
-            Self::Exposed => "A call that returns this record succeeded. The response itself is not logged",
-            Self::Possible => "The call failed with a server error, so it can still have done something",
+            Self::Exposed => {
+                "A call that returns this record succeeded. The response itself is not logged"
+            }
+            Self::Possible => {
+                "The call failed with a server error, so it can still have done something"
+            }
             Self::Attempted => "Every call for this record was rejected",
         }
     }
@@ -214,7 +223,10 @@ pub fn analyze(entries: &[LogEntry], edge: Option<&EdgeExport>) -> Investigation
     for (i, call) in calls.iter().enumerate() {
         match (&call.ip, &call.user) {
             (link, _) if link.ip().is_some() => {
-                by_source.entry(format!("ip:{}", link.ip().unwrap_or(""))).or_default().push(i);
+                by_source
+                    .entry(format!("ip:{}", link.ip().unwrap_or("")))
+                    .or_default()
+                    .push(i);
             }
             // A failed login often has no session yet. The API may still write a user on the
             // error, but those calls belong with the other attempts to get in.
@@ -232,11 +244,16 @@ pub fn analyze(entries: &[LogEntry], edge: Option<&EdgeExport>) -> Investigation
         if found.findings.is_empty() {
             continue;
         }
-        let label = key.split_once(':').map(|(_, v)| v.to_string()).unwrap_or_default();
+        let label = key
+            .split_once(':')
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default();
         let mut notes = Vec::new();
         let flagged_from = found.findings.iter().map(|f| f.first_ms).min().unwrap_or(0);
         if let Some(days) = days_known(&calls, &idx, flagged_from) {
-            notes.push(format!("First seen {days} day(s) before its first suspicious call"));
+            notes.push(format!(
+                "First seen {days} day(s) before its first suspicious call"
+            ));
             found.score = found.score.saturating_sub(15);
         }
         out.first_allowed.extend(&found.first_allowed);
@@ -246,13 +263,29 @@ pub fn analyze(entries: &[LogEntry], edge: Option<&EdgeExport>) -> Investigation
     for (idx, found) in unknown_windows(&calls, &open, &history) {
         let first = calls[idx[0]].time_ms;
         out.first_allowed.extend(&found.first_allowed);
-        let label = format!("Unknown source {}", out.sources.iter().filter(|s| !s.identified).count() + 1);
-        out.push_source(format!("window:{first}"), label, false, idx, found, Vec::new(), &calls);
+        let label = format!(
+            "Unknown source {}",
+            out.sources.iter().filter(|s| !s.identified).count() + 1
+        );
+        out.push_source(
+            format!("window:{first}"),
+            label,
+            false,
+            idx,
+            found,
+            Vec::new(),
+            &calls,
+        );
     }
     target_accounts(&calls, &mut out);
 
-    out.sources.sort_by(|a, b| b.score.cmp(&a.score).then(a.first_ms.cmp(&b.first_ms)));
-    out.findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.first_ms.cmp(&b.first_ms)));
+    out.sources
+        .sort_by(|a, b| b.score.cmp(&a.score).then(a.first_ms.cmp(&b.first_ms)));
+    out.findings.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.first_ms.cmp(&b.first_ms))
+    });
     out.calls = calls;
     if let Some(edge) = edge {
         out.matched = Some(match_calls(&mut out.calls, edge));
@@ -261,7 +294,15 @@ pub fn analyze(entries: &[LogEntry], edge: Option<&EdgeExport>) -> Investigation
             .rows
             .iter()
             .filter(|r| used.contains(r.ip.as_str()))
-            .map(|r| (r.ip.clone(), (r.country.clone(), edge.first_seen.get(&r.ip).copied().unwrap_or(r.time_ms))))
+            .map(|r| {
+                (
+                    r.ip.clone(),
+                    (
+                        r.country.clone(),
+                        edge.first_seen.get(&r.ip).copied().unwrap_or(r.time_ms),
+                    ),
+                )
+            })
             .collect();
     }
     out
@@ -316,7 +357,9 @@ impl Investigation {
         if !call.ok() {
             return Some(Stage::Probing);
         }
-        if matches!(call.attack, Some(INJECTION | COMMAND | INTERNAL_URL)) || first_allowed.contains(&i) {
+        if matches!(call.attack, Some(INJECTION | COMMAND | INTERNAL_URL))
+            || first_allowed.contains(&i)
+        {
             return Some(Stage::WayIn);
         }
         // A 200 for a scanner or traversal path is usually just the website's start page.
@@ -355,14 +398,26 @@ impl Investigation {
         include: impl Fn(&Source) -> bool,
         exclude: impl Fn(&str) -> bool,
     ) -> Incident {
-        let sources: Vec<Source> = self.sources.iter().filter(|s| include(s)).cloned().collect();
+        let sources: Vec<Source> = self
+            .sources
+            .iter()
+            .filter(|s| include(s))
+            .cloned()
+            .collect();
         let keys: HashSet<&str> = sources.iter().map(|s| s.key.as_str()).collect();
-        let mut findings: Vec<Finding> =
-            self.findings.iter().filter(|f| keys.contains(f.source.as_str())).cloned().collect();
+        let mut findings: Vec<Finding> = self
+            .findings
+            .iter()
+            .filter(|f| keys.contains(f.source.as_str()))
+            .cloned()
+            .collect();
         let mut first_allowed = self.first_allowed.clone();
         if sources.len() > 1 {
             // Attackers switch addresses, so some patterns only show over all of them together.
-            let mut all: Vec<usize> = sources.iter().flat_map(|s| s.calls.iter().copied()).collect();
+            let mut all: Vec<usize> = sources
+                .iter()
+                .flat_map(|s| s.calls.iter().copied())
+                .collect();
             all.sort_unstable();
             all.dedup();
             let by_route = group_by_route(&self.calls, &all);
@@ -372,42 +427,67 @@ impl Investigation {
             first_allowed.extend(&across.first_allowed);
             let known: HashSet<String> = findings
                 .iter()
-                .filter_map(|f| f.key.strip_prefix(&format!("finding:{}:", f.source)).map(str::to_string))
+                .filter_map(|f| {
+                    f.key
+                        .strip_prefix(&format!("finding:{}:", f.source))
+                        .map(str::to_string)
+                })
                 .collect();
-            findings.extend(across.findings.into_iter().filter(|d| !known.contains(&d.id)).map(|d| {
-                Finding {
-                    key: format!("finding:{ACROSS_SOURCES}:{}", d.id),
-                    title: d.title,
-                    detail: d.detail,
-                    severity: d.severity,
-                    source: ACROSS_SOURCES.into(),
-                    first_ms: d.first_ms,
-                    calls: d.calls,
-                }
-            }));
-            findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.first_ms.cmp(&b.first_ms)));
+            findings.extend(
+                across
+                    .findings
+                    .into_iter()
+                    .filter(|d| !known.contains(&d.id))
+                    .map(|d| Finding {
+                        key: format!("finding:{ACROSS_SOURCES}:{}", d.id),
+                        title: d.title,
+                        detail: d.detail,
+                        severity: d.severity,
+                        source: ACROSS_SOURCES.into(),
+                        first_ms: d.first_ms,
+                        calls: d.calls,
+                    }),
+            );
+            findings.sort_by(|a, b| {
+                b.severity
+                    .cmp(&a.severity)
+                    .then(a.first_ms.cmp(&b.first_ms))
+            });
         }
 
         // Calls from an address marked as legitimate or ruled out.
         let cleared: HashSet<usize> = sources
             .iter()
             .flat_map(|s| s.calls.iter().copied())
-            .filter(|&i| self.calls[i].ip.ip().is_some_and(|ip| exclude(&format!("ip:{ip}"))))
+            .filter(|&i| {
+                self.calls[i]
+                    .ip
+                    .ip()
+                    .is_some_and(|ip| exclude(&format!("ip:{ip}")))
+            })
             .collect();
         let weak: Vec<Finding> = self
             .findings
             .iter()
             .filter(|f| f.severity == Severity::Low || f.key.contains(":security:"))
-            .filter(|f| !keys.contains(f.source.as_str()) && !exclude(&f.source) && !exclude(&f.key))
+            .filter(|f| {
+                !keys.contains(f.source.as_str()) && !exclude(&f.source) && !exclude(&f.key)
+            })
             .cloned()
             .collect();
         let (set_aside, findings): (Vec<Finding>, Vec<Finding>) = findings
             .into_iter()
             .partition(|f| exclude(&f.key) || f.calls.iter().all(|i| cleared.contains(i)));
         // A call stays when another finding still points at it.
-        let kept: HashSet<usize> = findings.iter().flat_map(|f| f.calls.iter().copied()).collect();
-        let mut skip: HashSet<usize> =
-            set_aside.iter().flat_map(|f| f.calls.iter().copied()).filter(|i| !kept.contains(i)).collect();
+        let kept: HashSet<usize> = findings
+            .iter()
+            .flat_map(|f| f.calls.iter().copied())
+            .collect();
+        let mut skip: HashSet<usize> = set_aside
+            .iter()
+            .flat_map(|f| f.calls.iter().copied())
+            .filter(|i| !kept.contains(i))
+            .collect();
         skip.extend(cleared);
 
         let mut steps: Vec<(usize, Stage)> = sources
@@ -434,7 +514,9 @@ impl Investigation {
                     untargeted_changes +=
                         usize::from(call.effect.is_sensitive_change() && call.records.is_empty());
                 }
-                let Some(impact) = impact_of(call) else { continue };
+                let Some(impact) = impact_of(call) else {
+                    continue;
+                };
                 for record in affected_records(call) {
                     let item = affected.entry(record.clone()).or_insert_with(|| Affected {
                         key: format!("record:{}:{}", record.kind.label(), record.value),
@@ -465,7 +547,10 @@ impl Investigation {
             item.calls.dedup();
         }
         affected.sort_by(|a, b| {
-            b.impact.cmp(&a.impact).then(a.first_ms.cmp(&b.first_ms)).then(a.key.cmp(&b.key))
+            b.impact
+                .cmp(&a.impact)
+                .then(a.first_ms.cmp(&b.first_ms))
+                .then(a.key.cmp(&b.key))
         });
 
         let first_at = |stage: Stage| steps.iter().find(|(_, s)| *s == stage).map(|(i, _)| *i);
@@ -497,7 +582,11 @@ impl Investigation {
     /// Addresses Cloudflare gives for the calls of these sources.
     fn addresses(&self, sources: &[Source]) -> Vec<Address> {
         let mut found: HashMap<&str, Address> = HashMap::new();
-        for &i in sources.iter().flat_map(|s| &s.calls).collect::<BTreeSet<_>>() {
+        for &i in sources
+            .iter()
+            .flat_map(|s| &s.calls)
+            .collect::<BTreeSet<_>>()
+        {
             let call = &self.calls[i];
             let (ip, exact) = match &call.ip {
                 IpLink::Exact(ip) => (ip, 1),
@@ -505,7 +594,11 @@ impl Investigation {
                 _ => continue,
             };
             let item = found.entry(ip).or_insert_with(|| {
-                let (country, seen) = self.edge_ips.get(ip).cloned().unwrap_or((String::new(), call.time_ms));
+                let (country, seen) = self
+                    .edge_ips
+                    .get(ip)
+                    .cloned()
+                    .unwrap_or((String::new(), call.time_ms));
                 Address {
                     ip: ip.clone(),
                     country,
@@ -526,7 +619,13 @@ impl Investigation {
             a.calls.sort_unstable();
             a.known_days = (a.first_ms - a.known_days).max(0) / DAY;
         }
-        list.sort_by(|a, b| b.calls.len().cmp(&a.calls.len()).then(a.first_ms.cmp(&b.first_ms)).then(a.ip.cmp(&b.ip)));
+        list.sort_by(|a, b| {
+            b.calls
+                .len()
+                .cmp(&a.calls.len())
+                .then(a.first_ms.cmp(&b.first_ms))
+                .then(a.ip.cmp(&b.ip))
+        });
         list
     }
 
@@ -538,7 +637,10 @@ impl Investigation {
             .flat_map(|s| &s.calls)
             .map(|&i| &self.calls[i])
             .filter(|c| !c.ok())
-            .filter(|c| c.ip.ip().is_none_or(|ip| !marks.is_excluded(&format!("ip:{ip}"))))
+            .filter(|c| {
+                c.ip.ip()
+                    .is_none_or(|ip| !marks.is_excluded(&format!("ip:{ip}")))
+            })
             .filter_map(|c| c.correlation.clone())
             .collect()
     }
@@ -564,7 +666,10 @@ fn affected_records(call: &Call) -> Vec<Record> {
     let mut records = call.records.clone();
     if call.effect == Effect::Login {
         if let Some(user) = call.token.as_ref().and_then(|t| t.user.clone()) {
-            let record = Record { kind: RecordKind::User, value: user };
+            let record = Record {
+                kind: RecordKind::User,
+                value: user,
+            };
             if !records.contains(&record) {
                 records.push(record);
             }
@@ -630,7 +735,9 @@ impl<'a> History<'a> {
         let mut route_first_ms = HashMap::new();
         let mut token_ips: HashMap<u64, BTreeSet<&str>> = HashMap::new();
         for call in calls {
-            route_first_ms.entry(call.route_key.as_str()).or_insert(call.time_ms);
+            route_first_ms
+                .entry(call.route_key.as_str())
+                .or_insert(call.time_ms);
             if let (Some(token), Some(ip)) = (&call.token, call.ip.ip()) {
                 token_ips.entry(token.key).or_default().insert(ip);
             }
@@ -670,15 +777,29 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
             "Scanner path" => (Severity::Low, 25),
             _ => (Severity::Medium, 40),
         };
-        let mut detail = format!("{} on {}. {}", count(at.len(), "request"), routes(calls, &at), outcomes(calls, &at));
+        let mut detail = format!(
+            "{} on {}. {}",
+            count(at.len(), "request"),
+            routes(calls, &at),
+            outcomes(calls, &at)
+        );
         let odata = at.iter().filter(|&&i| uses_odata(&calls[i])).count();
         if odata > 0 {
-            detail.push_str(&format!(" {} OData syntax, the filter language Dynamics uses.", plural(odata, "uses", "use")));
+            detail.push_str(&format!(
+                " {} OData syntax, the filter language Dynamics uses.",
+                plural(odata, "uses", "use")
+            ));
         }
-        let in_body: Vec<&str> = at.iter().filter_map(|&i| calls[i].attack_field.as_deref()).collect();
+        let in_body: Vec<&str> = at
+            .iter()
+            .filter_map(|&i| calls[i].attack_field.as_deref())
+            .collect();
         if !in_body.is_empty() {
             let names: BTreeSet<&str> = in_body.iter().copied().filter(|n| !n.is_empty()).collect();
-            detail.push_str(&format!(" {} it in the request body", plural(in_body.len(), "had", "had")));
+            detail.push_str(&format!(
+                " {} it in the request body",
+                plural(in_body.len(), "had", "had")
+            ));
             if !names.is_empty() {
                 let shown: Vec<&str> = names.iter().take(3).copied().collect();
                 detail.push_str(&format!(", in {}", shown.join(", ")));
@@ -690,7 +811,11 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
         }
         out.add(calls, reason, reason, detail, severity, score, at);
     }
-    let scanned: Vec<usize> = idx.iter().copied().filter(|&i| calls[i].scanner.is_some()).collect();
+    let scanned: Vec<usize> = idx
+        .iter()
+        .copied()
+        .filter(|&i| calls[i].scanner.is_some())
+        .collect();
     if !scanned.is_empty() {
         let tools: BTreeSet<&str> = scanned.iter().filter_map(|&i| calls[i].scanner).collect();
         let detail = format!(
@@ -699,7 +824,15 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
             tools.into_iter().collect::<Vec<_>>().join(", "),
             outcomes(calls, &scanned)
         );
-        out.add(calls, "scanner-agent", "Attack tool", detail, Severity::Low, 25, scanned);
+        out.add(
+            calls,
+            "scanner-agent",
+            "Attack tool",
+            detail,
+            Severity::Low,
+            25,
+            scanned,
+        );
     }
     find_security_events(calls, idx, identified, &mut out);
 
@@ -707,7 +840,11 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
 
     // Bursts of rejected calls. For an unknown source, only within one endpoint.
     let rejected: Vec<Vec<usize>> = if identified {
-        vec![idx.iter().copied().filter(|&i| calls[i].rejected()).collect()]
+        vec![idx
+            .iter()
+            .copied()
+            .filter(|&i| calls[i].rejected())
+            .collect()]
     } else {
         by_route
             .values()
@@ -723,7 +860,15 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
             routes(calls, &burst),
             outcomes(calls, &burst)
         );
-        out.add(calls, "burst", "Burst of rejected calls", detail, Severity::Medium, 20, burst);
+        out.add(
+            calls,
+            "burst",
+            "Burst of rejected calls",
+            detail,
+            Severity::Medium,
+            20,
+            burst,
+        );
     }
 
     find_failed_auth(calls, &by_route, &mut out);
@@ -737,12 +882,21 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
         find_slow_logins(calls, idx, &covered, &mut out);
         find_otp_abuse(calls, idx, OTP_BY_SOURCE, &mut out);
     }
-    find_allowed(calls, &by_route, if identified { 5 } else { BURST_CALLS }, &mut out);
+    find_allowed(
+        calls,
+        &by_route,
+        if identified { 5 } else { BURST_CALLS },
+        &mut out,
+    );
     if !out.first_allowed.is_empty() {
         out.score += 30;
     }
 
-    let (distinct, window) = if identified { (15, 10 * MINUTE) } else { (25, 2 * MINUTE) };
+    let (distinct, window) = if identified {
+        (15, 10 * MINUTE)
+    } else {
+        (25, 2 * MINUTE)
+    };
     if find_walks(calls, &by_route, distinct, window, &mut out) {
         out.score += if identified { 35 } else { 15 };
     }
@@ -755,25 +909,51 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
         (Effect::ChangeAccount, "User or account changed"),
     ];
     for (effect, title) in CHANGES {
-        let at: Vec<usize> =
-            idx.iter().copied().filter(|&i| calls[i].effect == effect && calls[i].ok()).collect();
+        let at: Vec<usize> = idx
+            .iter()
+            .copied()
+            .filter(|&i| calls[i].effect == effect && calls[i].ok())
+            .collect();
         if at.is_empty() {
             continue;
         }
         let targets: HashSet<&Record> = at.iter().flat_map(|&i| &calls[i].records).collect();
         let many = targets.len() >= 3 || at.len() >= 5;
-        let mut score = if effect == Effect::ChangeRole || many { 25 } else { 10 };
-        let mut detail = format!("{} on {}.", count(at.len(), "successful call"), routes(calls, &at));
+        let mut score = if effect == Effect::ChangeRole || many {
+            25
+        } else {
+            10
+        };
+        let mut detail = format!(
+            "{} on {}.",
+            count(at.len(), "successful call"),
+            routes(calls, &at)
+        );
         if at.iter().any(|&i| history.is_new_route(&calls[i])) {
             detail.push_str(" Nobody used this in the loaded logs before that day.");
             score += 10;
         }
-        let severity = if score >= 25 { Severity::High } else { Severity::Medium };
-        out.add(calls, format!("change:{title}"), title, detail, severity, score, at);
+        let severity = if score >= 25 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        out.add(
+            calls,
+            format!("change:{title}"),
+            title,
+            detail,
+            severity,
+            score,
+            at,
+        );
     }
 
     let with_token = |test: &dyn Fn(&crate::evidence::Token) -> bool| -> Vec<usize> {
-        idx.iter().copied().filter(|&i| calls[i].token.as_ref().is_some_and(test)).collect()
+        idx.iter()
+            .copied()
+            .filter(|&i| calls[i].token.as_ref().is_some_and(test))
+            .collect()
     };
     let unsigned = with_token(&|t| t.unsigned);
     if !unsigned.is_empty() {
@@ -782,10 +962,23 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
             count(unsigned.len(), "call"),
             outcomes(calls, &unsigned)
         );
-        out.add(calls, "unsigned", "Unsigned token", detail, Severity::High, 60, unsigned);
+        out.add(
+            calls,
+            "unsigned",
+            "Unsigned token",
+            detail,
+            Severity::High,
+            60,
+            unsigned,
+        );
     }
     if identified {
-        let shared = with_token(&|t| history.token_ips.get(&t.key).is_some_and(|ips| ips.len() > 1));
+        let shared = with_token(&|t| {
+            history
+                .token_ips
+                .get(&t.key)
+                .is_some_and(|ips| ips.len() > 1)
+        });
         if !shared.is_empty() {
             let most = shared
                 .iter()
@@ -795,19 +988,42 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
                 .max()
                 .unwrap_or(0);
             let detail = format!("The same login token was used from up to {most} addresses.");
-            let (severity, score) =
-                if most > 2 { (Severity::High, 25) } else { (Severity::Medium, 15) };
-            out.add(calls, "shared-token", "Token used from several addresses", detail, severity, score, shared);
+            let (severity, score) = if most > 2 {
+                (Severity::High, 25)
+            } else {
+                (Severity::Medium, 15)
+            };
+            out.add(
+                calls,
+                "shared-token",
+                "Token used from several addresses",
+                detail,
+                severity,
+                score,
+                shared,
+            );
         }
         let mut users: BTreeSet<&str> = BTreeSet::new();
         let tokens = with_token(&|t| t.user.is_some());
-        users.extend(tokens.iter().filter_map(|&i| calls[i].token.as_ref()?.user.as_deref()));
+        users.extend(
+            tokens
+                .iter()
+                .filter_map(|&i| calls[i].token.as_ref()?.user.as_deref()),
+        );
         if users.len() >= 3 {
             let detail = format!(
                 "Tokens for {} different users came from this one source. An office network can also look like this.",
                 users.len()
             );
-            out.add(calls, "many-users", "Tokens for many users", detail, Severity::Medium, 15, tokens);
+            out.add(
+                calls,
+                "many-users",
+                "Tokens for many users",
+                detail,
+                Severity::Medium,
+                15,
+                tokens,
+            );
         }
     }
     out
@@ -816,7 +1032,10 @@ fn detect(calls: &[Call], idx: &[usize], identified: bool, history: &History) ->
 fn group_by_route<'a>(calls: &'a [Call], idx: &[usize]) -> BTreeMap<&'a str, Vec<usize>> {
     let mut by_route: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for &i in idx {
-        by_route.entry(calls[i].route_key.as_str()).or_default().push(i);
+        by_route
+            .entry(calls[i].route_key.as_str())
+            .or_default()
+            .push(i);
     }
     by_route
 }
@@ -831,7 +1050,11 @@ fn failed_login(call: &Call) -> bool {
 /// successful logins on the other days in the same load.
 fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: &mut Detected) {
     for (route, at) in by_route {
-        let mut failed: Vec<usize> = at.iter().copied().filter(|&i| failed_login(&calls[i])).collect();
+        let mut failed: Vec<usize> = at
+            .iter()
+            .copied()
+            .filter(|&i| failed_login(&calls[i]))
+            .collect();
         failed.sort_by_key(|&i| calls[i].time_ms);
         if failed.len() < AUTH_FAILS {
             continue;
@@ -856,8 +1079,10 @@ fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: 
                 })
                 .map(|(i, _)| i)
                 .collect();
-            let tokens: HashSet<u64> =
-                cluster.iter().filter_map(|&i| calls[i].token.as_ref().map(|t| t.key)).collect();
+            let tokens: HashSet<u64> = cluster
+                .iter()
+                .filter_map(|&i| calls[i].token.as_ref().map(|t| t.key))
+                .collect();
             let users: HashSet<&str> = cluster
                 .iter()
                 .filter_map(|&i| calls[i].token.as_ref().and_then(|t| t.user.as_deref()))
@@ -879,7 +1104,8 @@ fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: 
                         .iter()
                         .any(|&f| {
                             calls[f].time_ms <= calls[i].time_ms
-                                && calls[f].token.as_ref().and_then(|t| t.user.as_deref()) == Some(user)
+                                && calls[f].token.as_ref().and_then(|t| t.user.as_deref())
+                                    == Some(user)
                         })
                         .then_some(user)
                 })
@@ -891,15 +1117,24 @@ fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: 
                 outcomes(calls, &cluster)
             );
             if !tokens.is_empty() {
-                detail.push_str(&format!(" They used {}.", plural(tokens.len(), "different token", "different tokens")));
+                detail.push_str(&format!(
+                    " They used {}.",
+                    plural(tokens.len(), "different token", "different tokens")
+                ));
             }
             if users.len() >= 2 {
-                detail.push_str(&format!(" The tokens name {}.", plural(users.len(), "user", "users")));
+                detail.push_str(&format!(
+                    " The tokens name {}.",
+                    plural(users.len(), "user", "users")
+                ));
             }
             if ok.is_empty() {
                 detail.push_str(" No login on that endpoint succeeded during this period.");
             } else {
-                detail.push_str(&format!(" {} on that endpoint succeeded.", count(ok.len(), "login")));
+                detail.push_str(&format!(
+                    " {} on that endpoint succeeded.",
+                    count(ok.len(), "login")
+                ));
             }
             if !later_users.is_empty() {
                 detail.push_str(&format!(
@@ -908,7 +1143,11 @@ fn find_failed_auth(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, out: 
                 ));
             }
             let storm = cluster.len() >= 20 || tokens.len() >= AUTH_FAILS;
-            let (severity, score) = if storm { (Severity::High, 50) } else { (Severity::Medium, 40) };
+            let (severity, score) = if storm {
+                (Severity::High, 50)
+            } else {
+                (Severity::Medium, 40)
+            };
             out.add(
                 calls,
                 format!("failed-auth:{route}:{start}"),
@@ -951,15 +1190,30 @@ fn find_security_events(calls: &[Call], idx: &[usize], identified: bool, out: &m
             SecurityKind::Challenge => ("Many requests without a sign-in", Severity::Low, 10),
             SecurityKind::Unknown => ("Other security event", Severity::Low, 0),
         };
-        let detail = format!("{} of type {name}, on {}.", count(at.len(), "security event"), routes(calls, &at));
-        out.add(calls, format!("security:{name}"), title, detail, severity, score, at);
+        let detail = format!(
+            "{} of type {name}, on {}.",
+            count(at.len(), "security event"),
+            routes(calls, &at)
+        );
+        out.add(
+            calls,
+            format!("security:{name}"),
+            title,
+            detail,
+            severity,
+            score,
+            at,
+        );
     }
 }
 
 /// Failed logins spread over a day, too far apart for [`find_failed_auth`].
 fn find_slow_logins(calls: &[Call], idx: &[usize], covered: &HashSet<usize>, out: &mut Detected) {
-    let failed: Vec<usize> =
-        idx.iter().copied().filter(|&i| failed_login(&calls[i]) && !covered.contains(&i)).collect();
+    let failed: Vec<usize> = idx
+        .iter()
+        .copied()
+        .filter(|&i| failed_login(&calls[i]) && !covered.contains(&i))
+        .collect();
     let at = busiest(calls, &failed, DAY);
     if at.len() < AUTH_FAILS {
         return;
@@ -967,7 +1221,11 @@ fn find_slow_logins(calls: &[Call], idx: &[usize], covered: &HashSet<usize>, out
     let (start, end) = (calls[at[0]].time_ms, calls[at[at.len() - 1]].time_ms);
     let logins = |from: i64, to: i64| {
         idx.iter()
-            .filter(|&&i| calls[i].effect == Effect::Login && calls[i].ok() && (from..=to).contains(&calls[i].time_ms))
+            .filter(|&&i| {
+                calls[i].effect == Effect::Login
+                    && calls[i].ok()
+                    && (from..=to).contains(&calls[i].time_ms)
+            })
             .count()
     };
     let worked = logins(start, end + 10 * MINUTE);
@@ -985,14 +1243,31 @@ fn find_slow_logins(calls: &[Call], idx: &[usize], covered: &HashSet<usize>, out
         0 => " No login succeeded in that time.".to_string(),
         n => format!(" {} succeeded in that time.", count(n, "login")),
     });
-    let (severity, score) = if at.len() >= 20 { (Severity::High, 50) } else { (Severity::Medium, 40) };
-    out.add(calls, format!("slow-login:{start}"), "Slow login attack", detail, severity, score, at);
+    let (severity, score) = if at.len() >= 20 {
+        (Severity::High, 50)
+    } else {
+        (Severity::Medium, 40)
+    };
+    out.add(
+        calls,
+        format!("slow-login:{start}"),
+        "Slow login attack",
+        detail,
+        severity,
+        score,
+        at,
+    );
 }
 
 /// Many OTP requests, or many wrong OTPs, in a short time.
 fn find_otp_abuse(calls: &[Call], idx: &[usize], needed: usize, out: &mut Detected) {
     for (step, id, title, noun) in [
-        (OtpStep::Send, "otp-send", "Many OTP requests", "OTP request"),
+        (
+            OtpStep::Send,
+            "otp-send",
+            "Many OTP requests",
+            "OTP request",
+        ),
         (OtpStep::Check, "otp-check", "OTP guessing", "rejected OTP"),
     ] {
         let at: Vec<usize> = idx
@@ -1018,8 +1293,20 @@ fn find_otp_abuse(calls: &[Call], idx: &[usize], needed: usize, out: &mut Detect
             routes(calls, &at),
             outcomes(calls, &at)
         );
-        let (severity, score) = if at.len() >= 2 * needed { (Severity::High, 50) } else { (Severity::Medium, 40) };
-        out.add(calls, format!("{id}:{start}"), title, detail, severity, score, at);
+        let (severity, score) = if at.len() >= 2 * needed {
+            (Severity::High, 50)
+        } else {
+            (Severity::Medium, 40)
+        };
+        out.add(
+            calls,
+            format!("{id}:{start}"),
+            title,
+            detail,
+            severity,
+            score,
+            at,
+        );
     }
 }
 
@@ -1037,7 +1324,15 @@ fn target_accounts(calls: &[Call], out: &mut Investigation) {
     let covered: HashSet<usize> = out
         .findings
         .iter()
-        .filter(|f| ["Failed authentication", "Slow login attack", "Many OTP requests", "OTP guessing"].contains(&f.title.as_str()))
+        .filter(|f| {
+            [
+                "Failed authentication",
+                "Slow login attack",
+                "Many OTP requests",
+                "OTP guessing",
+            ]
+            .contains(&f.title.as_str())
+        })
         .flat_map(|f| f.calls.iter().copied())
         .collect();
     for ((kind, value), idx) in by_account {
@@ -1053,21 +1348,45 @@ fn target_accounts(calls: &[Call], out: &mut Investigation) {
             !known
         });
         found.score -= dropped;
-        let Some(start) = found.findings.iter().map(|d| d.first_ms).min() else { continue };
-        let end = found.findings.iter().flat_map(|d| &d.calls).map(|&i| calls[i].time_ms).max().unwrap_or(start);
-        let flagged: HashSet<usize> = found.findings.iter().flat_map(|d| d.calls.iter().copied()).collect();
+        let Some(start) = found.findings.iter().map(|d| d.first_ms).min() else {
+            continue;
+        };
+        let end = found
+            .findings
+            .iter()
+            .flat_map(|d| &d.calls)
+            .map(|&i| calls[i].time_ms)
+            .max()
+            .unwrap_or(start);
+        let flagged: HashSet<usize> = found
+            .findings
+            .iter()
+            .flat_map(|d| d.calls.iter().copied())
+            .collect();
         // A login that worked during or right after the attempts is what matters most.
         let members: Vec<usize> = idx
             .into_iter()
             .filter(|i| {
                 let call = &calls[*i];
                 flagged.contains(i)
-                    || (call.ok() && call.effect == Effect::Login && (start..=end + 10 * MINUTE).contains(&call.time_ms))
+                    || (call.ok()
+                        && call.effect == Effect::Login
+                        && (start..=end + 10 * MINUTE).contains(&call.time_ms))
             })
             .collect();
-        let note = "This is the account that was targeted. The calls can come from different callers".to_string();
+        let note =
+            "This is the account that was targeted. The calls can come from different callers"
+                .to_string();
         let key = format!("account:{}:{value}", kind.label());
-        out.push_source(key, value.to_string(), true, members, found, vec![note], calls);
+        out.push_source(
+            key,
+            value.to_string(),
+            true,
+            members,
+            found,
+            vec![note],
+            calls,
+        );
     }
 }
 
@@ -1090,7 +1409,10 @@ fn auth_clusters(calls: &[Call], failed: &[usize]) -> Vec<Vec<usize>> {
     let mut clusters = Vec::new();
     let mut current = Vec::new();
     for &i in failed {
-        if current.last().is_some_and(|&prev: &usize| calls[i].time_ms - calls[prev].time_ms > AUTH_GAP) {
+        if current
+            .last()
+            .is_some_and(|&prev: &usize| calls[i].time_ms - calls[prev].time_ms > AUTH_GAP)
+        {
             clusters.push(std::mem::take(&mut current));
         }
         current.push(i);
@@ -1102,7 +1424,12 @@ fn auth_clusters(calls: &[Call], failed: &[usize]) -> Vec<Vec<usize>> {
 }
 
 /// Endpoints that were rejected again and again, then allowed.
-fn find_allowed(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, needed: usize, out: &mut Detected) {
+fn find_allowed(
+    calls: &[Call],
+    by_route: &BTreeMap<&str, Vec<usize>>,
+    needed: usize,
+    out: &mut Detected,
+) {
     for (route, at) in by_route {
         let failed = |c: &Call| c.denied() || (c.effect == Effect::Login && c.status == 400);
         let mut denied = Vec::new();
@@ -1123,8 +1450,16 @@ fn find_allowed(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, needed: u
             continue;
         }
         let login = calls[allowed].effect == Effect::Login;
-        let title = if login { "Login worked after repeated failures" } else { "Rejected, then allowed" };
-        let later: Vec<usize> = at.iter().copied().filter(|&i| i >= allowed && calls[i].ok()).collect();
+        let title = if login {
+            "Login worked after repeated failures"
+        } else {
+            "Rejected, then allowed"
+        };
+        let later: Vec<usize> = at
+            .iter()
+            .copied()
+            .filter(|&i| i >= allowed && calls[i].ok())
+            .collect();
         let detail = format!(
             "{} was rejected {}, then answered 200 {}. The first 200 came {} after the last rejection. Something changed in between, such as a new login or role.",
             calls[allowed].route,
@@ -1134,7 +1469,15 @@ fn find_allowed(calls: &[Call], by_route: &BTreeMap<&str, Vec<usize>>, needed: u
         );
         out.first_allowed.insert(allowed);
         let evidence = denied.into_iter().chain(later).collect();
-        out.add(calls, format!("allowed:{route}"), title, detail, Severity::High, 0, evidence);
+        out.add(
+            calls,
+            format!("allowed:{route}"),
+            title,
+            detail,
+            Severity::High,
+            0,
+            evidence,
+        );
     }
 }
 
@@ -1151,7 +1494,10 @@ fn find_walks(
         let mut by_kind: BTreeMap<RecordKind, Vec<(usize, &str)>> = BTreeMap::new();
         for &i in at {
             for record in &calls[i].records {
-                by_kind.entry(record.kind).or_default().push((i, &record.value));
+                by_kind
+                    .entry(record.kind)
+                    .or_default()
+                    .push((i, &record.value));
             }
         }
         for (kind, uses) in by_kind {
@@ -1171,7 +1517,15 @@ fn find_walks(
             );
             let ok = at.iter().any(|&i| calls[i].ok());
             let severity = if ok { Severity::High } else { Severity::Medium };
-            out.add(calls, format!("walk:{route}:{}", kind.label()), "Walking through records", detail, severity, 0, at);
+            out.add(
+                calls,
+                format!("walk:{route}:{}", kind.label()),
+                "Walking through records",
+                detail,
+                severity,
+                0,
+                at,
+            );
         }
     }
     out.findings.len() > before
@@ -1179,11 +1533,21 @@ fn find_walks(
 
 /// Split calls without a known source into periods of suspicious activity. Only calls that
 /// look suspicious themselves are kept, because the rest may be ordinary users.
-fn unknown_windows(calls: &[Call], open: &[usize], history: &History) -> Vec<(Vec<usize>, Detected)> {
+fn unknown_windows(
+    calls: &[Call],
+    open: &[usize],
+    history: &History,
+) -> Vec<(Vec<usize>, Detected)> {
     let mut found = detect(calls, open, false, history);
     // Changes and record walks happen on any normal day. Alone they do not start a window.
-    found.findings.retain(|d| !d.id.starts_with("change:") && !d.id.starts_with("walk:"));
-    let mut flagged: Vec<usize> = found.findings.iter().flat_map(|d| d.calls.iter().copied()).collect();
+    found
+        .findings
+        .retain(|d| !d.id.starts_with("change:") && !d.id.starts_with("walk:"));
+    let mut flagged: Vec<usize> = found
+        .findings
+        .iter()
+        .flat_map(|d| d.calls.iter().copied())
+        .collect();
     flagged.sort_unstable();
     flagged.dedup();
     let mut windows: Vec<(i64, i64, bool)> = Vec::new();
@@ -1192,7 +1556,12 @@ fn unknown_windows(calls: &[Call], open: &[usize], history: &History) -> Vec<(Ve
         let auth = failed_login(&calls[i]);
         match windows.last_mut() {
             Some((_, end, last_auth))
-                if t - *end <= if auth && *last_auth { AUTH_GAP } else { WINDOW_GAP } =>
+                if t - *end
+                    <= if auth && *last_auth {
+                        AUTH_GAP
+                    } else {
+                        WINDOW_GAP
+                    } =>
             {
                 *end = t;
                 *last_auth = auth;
@@ -1215,7 +1584,8 @@ fn unknown_windows(calls: &[Call], open: &[usize], history: &History) -> Vec<(Ve
                 .copied()
                 .filter(|&i| {
                     let call = &calls[i];
-                    let near = call.time_ms >= start - 5 * MINUTE && call.time_ms <= end + 10 * MINUTE;
+                    let near =
+                        call.time_ms >= start - 5 * MINUTE && call.time_ms <= end + 10 * MINUTE;
                     let inside = (start..=end).contains(&call.time_ms) && flagged.contains(&i);
                     inside
                         || (near && call.ok() && call.effect.is_sensitive_change())
@@ -1226,7 +1596,11 @@ fn unknown_windows(calls: &[Call], open: &[usize], history: &History) -> Vec<(Ve
                 .collect();
             let mut found = detect(calls, &members, false, history);
             // The first success was worked out over all calls, not just this window.
-            found.first_allowed = members.iter().copied().filter(|i| found.first_allowed.contains(i)).collect();
+            found.first_allowed = members
+                .iter()
+                .copied()
+                .filter(|i| found.first_allowed.contains(i))
+                .collect();
             (!found.findings.is_empty()).then_some((members, found))
         })
         .collect()
@@ -1242,7 +1616,11 @@ fn in_bursts(calls: &[Call], idx: &[usize]) -> Vec<usize> {
         }
         if to - from + 1 >= BURST_CALLS {
             // Older calls in the window are already kept once the burst has started.
-            let start = if keep.contains(&idx[to.saturating_sub(1)]) { to } else { from };
+            let start = if keep.contains(&idx[to.saturating_sub(1)]) {
+                to
+            } else {
+                from
+            };
             keep.extend(&idx[start..=to]);
         }
     }
@@ -1273,7 +1651,11 @@ fn most_distinct(calls: &[Call], uses: &[(usize, &str)], window: i64) -> usize {
 // ---- Wording ----
 
 fn count(n: usize, noun: &str) -> String {
-    format!("{} {noun}{}", format_count(n), if n == 1 { "" } else { "s" })
+    format!(
+        "{} {noun}{}",
+        format_count(n),
+        if n == 1 { "" } else { "s" }
+    )
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1282,7 +1664,8 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// Source name for display. Addresses are evidence and stay readable, account IDs are masked.
 pub fn source_name(label: &str, redact: bool) -> String {
-    if redact && label.parse::<std::net::IpAddr>().is_err() && !label.starts_with("Unknown source") {
+    if redact && label.parse::<std::net::IpAddr>().is_err() && !label.starts_with("Unknown source")
+    {
         return format!("User {}", crate::evidence::mask_tail(label));
     }
     label.to_string()
@@ -1298,7 +1681,11 @@ pub fn duration(ms: i64) -> String {
 }
 
 fn times(n: usize) -> String {
-    if n == 1 { "once".into() } else { format!("{} times", format_count(n)) }
+    if n == 1 {
+        "once".into()
+    } else {
+        format!("{} times", format_count(n))
+    }
 }
 
 /// The busiest endpoints, for example `/Api/A, /Api/B and 3 more`.
@@ -1344,7 +1731,8 @@ pub(crate) mod tests {
 
     fn jwt(user: &str) -> String {
         use base64::Engine;
-        let b64 = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
+        let b64 =
+            |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
         format!(
             "{}.{}.sig",
             b64(r#"{"alg":"HS256"}"#),
@@ -1353,7 +1741,9 @@ pub(crate) mod tests {
     }
 
     fn line(sec: u32, method: &str, path: &str, status: i64, ip: Option<&str>) -> String {
-        let ip = ip.map(|ip| format!(",\"ClientIp\":\"{ip}\"")).unwrap_or_default();
+        let ip = ip
+            .map(|ip| format!(",\"ClientIp\":\"{ip}\""))
+            .unwrap_or_default();
         format!(
             "{{\"Timestamp\":\"2026-01-05T{:02}:{:02}:{:02}+02:00\",\"Level\":\"Information\",\"MessageTemplate\":\"HTTP\",\"Properties\":{{\"RequestMethod\":\"{method}\",\"RequestPath\":\"{path}\",\"StatusCode\":{status},\"Elapsed\":5.0,\"RequestId\":\"r{sec}-{status}-{}\"{ip}}}}}",
             4 + sec / 3600, sec / 60 % 60, sec % 60, path.len()
@@ -1364,20 +1754,68 @@ pub(crate) mod tests {
     pub(crate) fn attack_log(ip: Option<&str>) -> Vec<LogEntry> {
         let mut lines = Vec::new();
         for s in 0..20 {
-            lines.push(line(s * 5, "GET", "/Api/Crm/GetAccounts?clientId=77", 401, ip));
+            lines.push(line(
+                s * 5,
+                "GET",
+                "/Api/Crm/GetAccounts?clientId=77",
+                401,
+                ip,
+            ));
         }
-        lines.push(line(110, "GET", "/Api/Auth/UsersByEmail?email=x'+or+1=1--", 500, ip));
-        lines.push(line(115, "GET", "/Api/Auth/UsersByEmail?email=y'+or+1=1--", 200, ip));
-        lines.push(line(130, "POST", "/Api/Admin/AddUserRoles?userId=u-9&roleId=1", 200, ip));
-        lines.push(line(140, "GET", "/Api/Crm/GetAccounts?clientId=77", 200, ip));
+        lines.push(line(
+            110,
+            "GET",
+            "/Api/Auth/UsersByEmail?email=x'+or+1=1--",
+            500,
+            ip,
+        ));
+        lines.push(line(
+            115,
+            "GET",
+            "/Api/Auth/UsersByEmail?email=y'+or+1=1--",
+            200,
+            ip,
+        ));
+        lines.push(line(
+            130,
+            "POST",
+            "/Api/Admin/AddUserRoles?userId=u-9&roleId=1",
+            200,
+            ip,
+        ));
+        lines.push(line(
+            140,
+            "GET",
+            "/Api/Crm/GetAccounts?clientId=77",
+            200,
+            ip,
+        ));
         for s in 0..20 {
-            lines.push(line(150 + s * 3, "GET", &format!("/Api/Portfolio/Dashboard?crmNumber=c{s}"), 200, ip));
+            lines.push(line(
+                150 + s * 3,
+                "GET",
+                &format!("/Api/Portfolio/Dashboard?crmNumber=c{s}"),
+                200,
+                ip,
+            ));
         }
-        lines.push(line(220, "GET", "/Api/Portfolio/Dashboard?crmNumber=broken", 500, ip));
+        lines.push(line(
+            220,
+            "GET",
+            "/Api/Portfolio/Dashboard?crmNumber=broken",
+            500,
+            ip,
+        ));
         // An ordinary user on another address, or mixed in when addresses are missing.
         let other = ip.map(|_| "198.51.100.20");
         for s in 0..6 {
-            lines.push(line(300 + s * 40, "GET", "/Api/Portfolio/Dashboard?crmNumber=own", 200, other));
+            lines.push(line(
+                300 + s * 40,
+                "GET",
+                "/Api/Portfolio/Dashboard?crmNumber=own",
+                200,
+                other,
+            ));
         }
         parse_ndjson(&lines.join("\n"), Path::new("made-up.json"), 0).entries
     }
@@ -1391,27 +1829,50 @@ pub(crate) mod tests {
 
         let incident = inv.incident(Source::suspicious);
         let titles: Vec<_> = incident.findings.iter().map(|f| f.title.as_str()).collect();
-        for expected in ["Query injection", "Burst of rejected calls", "Rejected, then allowed", "Walking through records", "Roles changed"] {
-            assert!(titles.contains(&expected), "{expected} missing from {titles:?}");
+        for expected in [
+            "Query injection",
+            "Burst of rejected calls",
+            "Rejected, then allowed",
+            "Walking through records",
+            "Roles changed",
+        ] {
+            assert!(
+                titles.contains(&expected),
+                "{expected} missing from {titles:?}"
+            );
         }
         let way_in = &inv.calls[incident.way_in.unwrap()];
-        assert_eq!((way_in.route.as_str(), way_in.status), ("/Api/Auth/UsersByEmail", 200));
+        assert_eq!(
+            (way_in.route.as_str(), way_in.status),
+            ("/Api/Auth/UsersByEmail", 200)
+        );
         assert_eq!(incident.injection_ok, 1);
         let stages: BTreeSet<Stage> = incident.steps.iter().map(|s| s.1).collect();
-        assert_eq!(stages.into_iter().collect::<Vec<_>>(), vec![Stage::Probing, Stage::WayIn, Stage::Changed, Stage::Data]);
+        assert_eq!(
+            stages.into_iter().collect::<Vec<_>>(),
+            vec![Stage::Probing, Stage::WayIn, Stage::Changed, Stage::Data]
+        );
     }
 
     #[test]
     fn a_route_is_new_only_after_a_full_day_without_it() {
-        let role = |day: u32, hour: u32, path: &str| format!(
+        let role = |day: u32, hour: u32, path: &str| {
+            format!(
             "{{\"Timestamp\":\"2026-01-{day:02}T{hour:02}:01:00+02:00\",\"Level\":\"Information\",\"MessageTemplate\":\"HTTP\",\"Properties\":{{\"RequestMethod\":\"POST\",\"RequestPath\":\"{path}\",\"StatusCode\":200,\"ClientIp\":\"203.0.113.5\"}}}}"
-        );
+        )
+        };
         let new = |lines: &[String]| {
             let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
-            analyze(&entries, None).findings.iter().any(|f| f.detail.contains("Nobody used this"))
+            analyze(&entries, None)
+                .findings
+                .iter()
+                .any(|f| f.detail.contains("Nobody used this"))
         };
         let change = "/Api/Admin/AddUserRoles?userId=u-1";
-        assert!(!new(&[role(5, 0, "/Api/Market/Quotes"), role(5, 5, change)]), "one day, although UTC sees two");
+        assert!(
+            !new(&[role(5, 0, "/Api/Market/Quotes"), role(5, 5, change)]),
+            "one day, although UTC sees two"
+        );
         assert!(new(&[role(5, 0, "/Api/Market/Quotes"), role(6, 5, change)]));
         assert!(!new(&[role(5, 0, change), role(6, 5, change)]));
     }
@@ -1421,13 +1882,25 @@ pub(crate) mod tests {
         let inv = analyze(&attack_log(Some("203.0.113.5")), None);
         let incident = inv.incident(Source::suspicious);
         let impact = |value: &str| {
-            incident.affected.iter().find(|a| a.record.value == value).map(|a| a.impact)
+            incident
+                .affected
+                .iter()
+                .find(|a| a.record.value == value)
+                .map(|a| a.impact)
         };
         assert_eq!(impact("u-9"), Some(Impact::Changed));
         assert_eq!(impact("c3"), Some(Impact::Exposed));
-        assert_eq!(impact("77"), Some(Impact::Exposed), "rejected first, then allowed");
+        assert_eq!(
+            impact("77"),
+            Some(Impact::Exposed),
+            "rejected first, then allowed"
+        );
         assert_eq!(impact("broken"), Some(Impact::Possible));
-        assert_eq!(impact("own"), None, "the ordinary user is not part of the incident");
+        assert_eq!(
+            impact("own"),
+            None,
+            "the ordinary user is not part of the incident"
+        );
         assert!(incident.affected.iter().all(|a| !a.calls.is_empty()));
     }
 
@@ -1435,12 +1908,23 @@ pub(crate) mod tests {
     fn review_marks_change_the_incident() {
         let inv = analyze(&attack_log(Some("203.0.113.5")), None);
         let before = inv.reviewed(&Marks::default());
-        let role = before.findings.iter().find(|f| f.title == "Roles changed").unwrap().key.clone();
+        let role = before
+            .findings
+            .iter()
+            .find(|f| f.title == "Roles changed")
+            .unwrap()
+            .key
+            .clone();
         let mut marks = Marks::default();
         marks.set_verdict(&role, Some(Verdict::Legitimate));
         let after = inv.reviewed(&marks);
         assert_eq!(after.set_aside.len(), 1);
-        let changed = |i: &Incident| i.affected.iter().filter(|a| a.impact == Impact::Changed).count();
+        let changed = |i: &Incident| {
+            i.affected
+                .iter()
+                .filter(|a| a.impact == Impact::Changed)
+                .count()
+        };
         assert_eq!((changed(&before), changed(&after)), (1, 0));
         assert!(after.steps.iter().all(|s| s.1 != Stage::Changed));
 
@@ -1456,7 +1940,10 @@ pub(crate) mod tests {
         assert!(!incident.sources[0].identified);
         let kept = |value: &str| incident.affected.iter().any(|a| a.record.value == value);
         assert!(kept("u-9") && kept("77"));
-        assert!(!kept("own") && !kept("c3"), "plain reads cannot be blamed on anyone");
+        assert!(
+            !kept("own") && !kept("c3"),
+            "plain reads cannot be blamed on anyone"
+        );
     }
 
     #[test]
@@ -1465,18 +1952,55 @@ pub(crate) mod tests {
         for s in 0..40u32 {
             // Each address is suspicious on its own, but too short-lived to show the walk.
             let ip = format!("203.0.113.{s}");
-            lines.push(line(s * 4, "GET", "/Api/Auth/UsersByEmail?email=x'+or+a+eq+'b", 500, Some(&ip)));
-            lines.push(line(s * 4 + 1, "GET", "/Api/Crm/GetAccounts?clientId=1", 401, Some(&ip)));
-            lines.push(line(s * 4 + 2, "GET", &format!("/Api/Portfolio/Dashboard?crmNumber=c{s}"), 200, Some(&ip)));
+            lines.push(line(
+                s * 4,
+                "GET",
+                "/Api/Auth/UsersByEmail?email=x'+or+a+eq+'b",
+                500,
+                Some(&ip),
+            ));
+            lines.push(line(
+                s * 4 + 1,
+                "GET",
+                "/Api/Crm/GetAccounts?clientId=1",
+                401,
+                Some(&ip),
+            ));
+            lines.push(line(
+                s * 4 + 2,
+                "GET",
+                &format!("/Api/Portfolio/Dashboard?crmNumber=c{s}"),
+                200,
+                Some(&ip),
+            ));
         }
-        lines.push(line(9000, "GET", "/Api/Crm/GetAccounts?clientId=1", 200, Some("203.0.113.1")));
-        let inv = analyze(&parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries, None);
+        lines.push(line(
+            9000,
+            "GET",
+            "/Api/Crm/GetAccounts?clientId=1",
+            200,
+            Some("203.0.113.1"),
+        ));
+        let inv = analyze(
+            &parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries,
+            None,
+        );
         let incident = inv.incident(Source::suspicious);
-        let across: Vec<_> =
-            incident.findings.iter().filter(|f| f.source == ACROSS_SOURCES).map(|f| f.title.as_str()).collect();
-        assert_eq!(across, vec!["Rejected, then allowed", "Walking through records"]);
+        let across: Vec<_> = incident
+            .findings
+            .iter()
+            .filter(|f| f.source == ACROSS_SOURCES)
+            .map(|f| f.title.as_str())
+            .collect();
+        assert_eq!(
+            across,
+            vec!["Rejected, then allowed", "Walking through records"]
+        );
         assert!(incident.findings.iter().any(|f| f.detail.contains("OData")));
-        assert!(incident.findings.iter().any(|f| f.detail.contains("2 h 27 min after")));
+        assert!(incident
+            .findings
+            .iter()
+            .any(|f| f.detail.contains("2 h 27 min after")));
     }
 
     #[test]
@@ -1484,32 +2008,59 @@ pub(crate) mod tests {
         let entries = attack_log(None);
         let mut csv = String::from("Time UTC,IP,Country,Method,Path,Status\n2026-01-02 02:00:00,203.0.113.8,NL,GET,/Site/Home,200\n");
         for c in collect_calls(&entries) {
-            let at = chrono::DateTime::from_timestamp_millis(c.start_ms).unwrap().format("%Y-%m-%d %H:%M:%S");
+            let at = chrono::DateTime::from_timestamp_millis(c.start_ms)
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S");
             let query: Vec<String> = c.params.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            csv.push_str(&format!("{at},203.0.113.8,NL,{},{}?{},{}\n", c.method, c.path, query.join("&"), c.status));
+            csv.push_str(&format!(
+                "{at},203.0.113.8,NL,{},{}?{},{}\n",
+                c.method,
+                c.path,
+                query.join("&"),
+                c.status
+            ));
         }
         // An attack the API never logged must not appear.
-        csv.push_str("2026-01-05 02:01:00,203.0.113.9,DE,GET,/Api/Auth/UsersByEmail?email=x'+or+2=2--,200\n");
+        csv.push_str(
+            "2026-01-05 02:01:00,203.0.113.9,DE,GET,/Api/Auth/UsersByEmail?email=x'+or+2=2--,200\n",
+        );
         let path = std::env::temp_dir().join(format!("edge-{}.csv", std::process::id()));
         std::fs::write(&path, csv).unwrap();
         let edge = crate::cloudflare::load_export(&path).unwrap();
         let _ = std::fs::remove_file(&path);
 
         let (plain, with) = (analyze(&entries, None), analyze(&entries, Some(&edge)));
-        assert_eq!((&plain.sources, &plain.findings), (&with.sources, &with.findings));
-        let (a, b) = (plain.reviewed(&Marks::default()), with.reviewed(&Marks::default()));
-        assert_eq!((&a.steps, &a.affected, a.way_in), (&b.steps, &b.affected, b.way_in));
+        assert_eq!(
+            (&plain.sources, &plain.findings),
+            (&with.sources, &with.findings)
+        );
+        let (a, b) = (
+            plain.reviewed(&Marks::default()),
+            with.reviewed(&Marks::default()),
+        );
+        assert_eq!(
+            (&a.steps, &a.affected, a.way_in),
+            (&b.steps, &b.affected, b.way_in)
+        );
         assert!(a.addresses.is_empty());
         assert_eq!(b.addresses.len(), 1);
         let who = &b.addresses[0];
-        assert_eq!((who.ip.as_str(), who.country.as_str(), who.known_days), ("203.0.113.8", "NL", 3));
+        assert_eq!(
+            (who.ip.as_str(), who.country.as_str(), who.known_days),
+            ("203.0.113.8", "NL", 3)
+        );
         assert_eq!(who.calls.len(), b.sources[0].calls.len());
 
         let mut marks = Marks::default();
         marks.set_verdict(&who.key(), Some(Verdict::Legitimate));
         let cleared = with.reviewed(&marks);
-        assert!(cleared.steps.is_empty() && cleared.affected.is_empty() && cleared.findings.is_empty());
-        assert!(with.attack_correlations(&marks).is_empty() && !with.attack_correlations(&Marks::default()).is_empty());
+        assert!(
+            cleared.steps.is_empty() && cleared.affected.is_empty() && cleared.findings.is_empty()
+        );
+        assert!(
+            with.attack_correlations(&marks).is_empty()
+                && !with.attack_correlations(&Marks::default()).is_empty()
+        );
     }
 
     #[test]
@@ -1517,22 +2068,40 @@ pub(crate) mod tests {
         let mut lines = Vec::new();
         // Failures 20 minutes apart, so the 5-minute burst rule never sees them.
         for s in 0..12u32 {
-            let path = format!("/WealthApi/Auth/TokenAuthenticate?token={}", jwt(&format!("user-{s}")));
+            let path = format!(
+                "/WealthApi/Auth/TokenAuthenticate?token={}",
+                jwt(&format!("user-{s}"))
+            );
             lines.push(line(s * 20 * 60, "POST", &path, 500, None));
         }
-        lines.push(line(30, "GET", "/WealthApi/Auth/LinkedCrmAccounts", 200, None));
+        lines.push(line(
+            30,
+            "GET",
+            "/WealthApi/Auth/LinkedCrmAccounts",
+            200,
+            None,
+        ));
         let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
         let inv = analyze(&entries, None);
         let suspicious: Vec<_> = inv.sources.iter().filter(|s| s.suspicious()).collect();
         assert_eq!(suspicious.len(), 1);
         assert!(!suspicious[0].identified);
-        let finding = inv.findings.iter().find(|f| f.title == "Failed authentication").unwrap();
+        let finding = inv
+            .findings
+            .iter()
+            .find(|f| f.title == "Failed authentication")
+            .unwrap();
         assert_eq!(finding.severity, Severity::High);
         assert!(finding.detail.contains("12 failed logins"));
         assert!(finding.detail.contains("12 different tokens"));
-        assert!(finding.detail.contains("No login on that endpoint succeeded"));
+        assert!(finding
+            .detail
+            .contains("No login on that endpoint succeeded"));
         let incident = inv.incident(Source::suspicious);
-        assert!(incident.findings.iter().any(|f| f.title == "Failed authentication"));
+        assert!(incident
+            .findings
+            .iter()
+            .any(|f| f.title == "Failed authentication"));
         assert!(incident.steps.iter().any(|s| s.1 == Stage::Probing));
     }
 
@@ -1540,15 +2109,24 @@ pub(crate) mod tests {
     fn a_few_failed_logins_on_a_busy_day_are_not_suspicious() {
         let mut lines = Vec::new();
         for s in 0..40u32 {
-            let path = format!("/WealthApi/Auth/TokenAuthenticate?token={}", jwt(&format!("user-{s}")));
+            let path = format!(
+                "/WealthApi/Auth/TokenAuthenticate?token={}",
+                jwt(&format!("user-{s}"))
+            );
             lines.push(line(s * 60, "POST", &path, 200, None));
         }
         for s in 0..3u32 {
-            let path = format!("/WealthApi/Auth/TokenAuthenticate?token={}", jwt(&format!("bad-{s}")));
+            let path = format!(
+                "/WealthApi/Auth/TokenAuthenticate?token={}",
+                jwt(&format!("bad-{s}"))
+            );
             lines.push(line(50 + s * 90, "POST", &path, 500, None));
         }
         let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
-        assert!(analyze(&entries, None).sources.iter().all(|s| !s.suspicious()));
+        assert!(analyze(&entries, None)
+            .sources
+            .iter()
+            .all(|s| !s.suspicious()));
     }
 
     #[test]
@@ -1561,7 +2139,10 @@ pub(crate) mod tests {
             lines.push(line(30 + s * 120, "POST", "/Auth/Account/Login", 500, None));
         }
         let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
-        assert!(analyze(&entries, None).findings.iter().all(|f| f.title != "Failed authentication"));
+        assert!(analyze(&entries, None)
+            .findings
+            .iter()
+            .all(|f| f.title != "Failed authentication"));
     }
 
     #[test]
@@ -1570,14 +2151,26 @@ pub(crate) mod tests {
         for s in 0..200 {
             let ip = format!("198.51.100.{}", s % 40);
             let status = if s % 25 == 0 { 401 } else { 200 };
-            lines.push(line(s * 7, "GET", &format!("/Api/Portfolio/Dashboard?crmNumber=c{}", s % 40), status, Some(&ip)));
+            lines.push(line(
+                s * 7,
+                "GET",
+                &format!("/Api/Portfolio/Dashboard?crmNumber=c{}", s % 40),
+                status,
+                Some(&ip),
+            ));
         }
         let entries = parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries;
-        assert!(analyze(&entries, None).sources.iter().all(|s| !s.suspicious()));
+        assert!(analyze(&entries, None)
+            .sources
+            .iter()
+            .all(|s| !s.suspicious()));
     }
 
     fn inv(lines: &[String]) -> Investigation {
-        analyze(&parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries, None)
+        analyze(
+            &parse_ndjson(&lines.join("\n"), Path::new("t.json"), 0).entries,
+            None,
+        )
     }
 
     /// Adds properties to a line made by [`line`].
@@ -1592,15 +2185,27 @@ pub(crate) mod tests {
     #[test]
     fn body_attacks_are_reported_by_field_and_never_by_value() {
         let body = r#""RequestBody":"{\"filter\":{\"name\":\"zz9' or 1=1--\"}}""#;
-        let found = inv(&[with(line(1, "POST", "/Api/Search/Find", 200, Some("203.0.113.5")), body)]);
+        let found = inv(&[with(
+            line(1, "POST", "/Api/Search/Find", 200, Some("203.0.113.5")),
+            body,
+        )]);
         assert_eq!(found.findings[0].severity, Severity::High);
-        assert!(found.findings[0].detail.contains("in the request body, in filter.name"), "{}", found.findings[0].detail);
+        assert!(
+            found.findings[0]
+                .detail
+                .contains("in the request body, in filter.name"),
+            "{}",
+            found.findings[0].detail
+        );
         assert!(!format!("{:?}", (&found.findings, &found.sources)).contains("zz9"));
     }
 
     #[test]
     fn an_attack_tool_alone_is_a_weak_sign() {
-        let found = inv(&[with(line(1, "GET", "/Api/Home", 200, Some("203.0.113.5")), "\"UserAgent\":\"sqlmap/1.8\"")]);
+        let found = inv(&[with(
+            line(1, "GET", "/Api/Home", 200, Some("203.0.113.5")),
+            "\"UserAgent\":\"sqlmap/1.8\"",
+        )]);
         assert_eq!(titles(&found), vec!["Attack tool"]);
         let incident = found.reviewed(&Marks::default());
         assert!(incident.sources.is_empty());
@@ -1612,56 +2217,138 @@ pub(crate) mod tests {
 
     #[test]
     fn slow_login_attacks_are_found_for_a_source_and_for_an_account() {
-        let fail = |n: u32, ip: &str, user: &str| line(n * 7200, "POST", &format!("/Auth/Account/Login?username={user}"), 400, Some(ip));
-        let day = |line: String| line.replace("2026-01-05T", "2026-01-06T").replace("\"r", "\"next-r");
+        let fail = |n: u32, ip: &str, user: &str| {
+            line(
+                n * 7200,
+                "POST",
+                &format!("/Auth/Account/Login?username={user}"),
+                400,
+                Some(ip),
+            )
+        };
+        let day = |line: String| {
+            line.replace("2026-01-05T", "2026-01-06T")
+                .replace("\"r", "\"next-r")
+        };
         // Two hours apart, so no two failures fall in one cluster.
-        let at = |n: u32, ip: &str, user: &str| if n < 9 { fail(n, ip, user) } else { day(fail(n - 9, ip, user)) };
-        let one: Vec<String> = (0..12).map(|n| at(n, "203.0.113.5", &format!("user{n}"))).collect();
+        let at = |n: u32, ip: &str, user: &str| {
+            if n < 9 {
+                fail(n, ip, user)
+            } else {
+                day(fail(n - 9, ip, user))
+            }
+        };
+        let one: Vec<String> = (0..12)
+            .map(|n| at(n, "203.0.113.5", &format!("user{n}")))
+            .collect();
         let found = inv(&one);
         assert_eq!(titles(&found), vec!["Slow login attack"]);
         assert!(found.sources[0].suspicious());
 
-        let spread: Vec<String> = (0..12).map(|n| at(n, &format!("203.0.113.{n}"), "jane")).collect();
+        let spread: Vec<String> = (0..12)
+            .map(|n| at(n, &format!("203.0.113.{n}"), "jane"))
+            .collect();
         let found = inv(&spread);
         assert_eq!(found.sources.len(), 1);
-        assert_eq!((found.sources[0].key.as_str(), found.sources[0].suspicious()), ("account:Email or username:jane", true));
+        assert_eq!(
+            (found.sources[0].key.as_str(), found.sources[0].suspicious()),
+            ("account:Email or username:jane", true)
+        );
 
         // Someone who mistypes now and then, but logs in more often.
         let mut normal: Vec<String> = (0..12).map(|n| at(n, "203.0.113.5", "jane")).collect();
-        normal.extend((0..12).map(|n| at(n, "203.0.113.5", "jane").replace("\"StatusCode\":400", "\"StatusCode\":200").replace(":00+", ":30+")));
+        normal.extend((0..12).map(|n| {
+            at(n, "203.0.113.5", "jane")
+                .replace("\"StatusCode\":400", "\"StatusCode\":200")
+                .replace(":00+", ":30+")
+        }));
         let found = inv(&normal);
-        assert!(!titles(&found).contains(&"Slow login attack") && found.sources.iter().all(|s| !s.suspicious()));
-        assert!(inv(&[fail(0, "203.0.113.5", "jane"), fail(1, "203.0.113.5", "jane")]).findings.is_empty());
+        assert!(
+            !titles(&found).contains(&"Slow login attack")
+                && found.sources.iter().all(|s| !s.suspicious())
+        );
+        assert!(inv(&[
+            fail(0, "203.0.113.5", "jane"),
+            fail(1, "203.0.113.5", "jane")
+        ])
+        .findings
+        .is_empty());
     }
 
     #[test]
     fn otp_abuse_needs_many_in_a_short_time() {
         let otp = |n: u32, gap: u32, name: &str, status: i64, ip: &str| {
-            with(line(n * gap, "POST", &format!("/Auth/Account/{name}"), status, Some(ip)), "\"RequestBody\":\"{\\\"email\\\":\\\"jane@example.com\\\"}\"")
+            with(
+                line(
+                    n * gap,
+                    "POST",
+                    &format!("/Auth/Account/{name}"),
+                    status,
+                    Some(ip),
+                ),
+                "\"RequestBody\":\"{\\\"email\\\":\\\"jane@example.com\\\"}\"",
+            )
         };
-        let sent: Vec<String> = (0..12).map(|n| otp(n, 30, "ResendOtpSms", 200, "203.0.113.5")).collect();
+        let sent: Vec<String> = (0..12)
+            .map(|n| otp(n, 30, "ResendOtpSms", 200, "203.0.113.5"))
+            .collect();
         let found = inv(&sent);
-        let reported = titles(&found).iter().filter(|t| **t == "Many OTP requests").count();
-        assert_eq!((reported, found.sources.len()), (1, 1), "the account is not reported again");
+        let reported = titles(&found)
+            .iter()
+            .filter(|t| **t == "Many OTP requests")
+            .count();
+        assert_eq!(
+            (reported, found.sources.len()),
+            (1, 1),
+            "the account is not reported again"
+        );
         assert!(found.sources[0].suspicious());
 
-        let guesses: Vec<String> = (0..7).map(|n| otp(n, 60, "LoginVerifyOtp", 500, &format!("203.0.113.{n}"))).collect();
+        let guesses: Vec<String> = (0..7)
+            .map(|n| otp(n, 60, "LoginVerifyOtp", 500, &format!("203.0.113.{n}")))
+            .collect();
         assert_eq!(titles(&inv(&guesses)), vec!["OTP guessing"]);
 
-        let slow: Vec<String> = (0..12).map(|n| otp(n, 1000, "ResendOtpSms", 200, "203.0.113.5")).collect();
-        let missing: Vec<String> = (0..12).map(|n| otp(n, 90, "SendTestOtp", 404, "203.0.113.5")).collect();
-        let mistyped: Vec<String> = (0..2).map(|n| otp(n, 30, "LoginVerifyOtp", 500, "203.0.113.5")).collect();
+        let slow: Vec<String> = (0..12)
+            .map(|n| otp(n, 1000, "ResendOtpSms", 200, "203.0.113.5"))
+            .collect();
+        let missing: Vec<String> = (0..12)
+            .map(|n| otp(n, 90, "SendTestOtp", 404, "203.0.113.5"))
+            .collect();
+        let mistyped: Vec<String> = (0..2)
+            .map(|n| otp(n, 30, "LoginVerifyOtp", 500, "203.0.113.5"))
+            .collect();
         for lines in [slow, missing, mistyped] {
-            assert!(inv(&lines).findings.iter().all(|f| !f.title.contains("OTP")), "{:?}", titles(&inv(&lines)));
+            assert!(
+                inv(&lines)
+                    .findings
+                    .iter()
+                    .all(|f| !f.title.contains("OTP")),
+                "{:?}",
+                titles(&inv(&lines))
+            );
         }
     }
 
     #[test]
     fn security_events_become_findings_and_unknown_ones_stay_weak() {
         let event = |n: u32, kind: &str| {
-            with(line(n * 60, "GET", &format!("/Api/Clients{n}"), 0, Some("203.0.113.5")), &format!("\"Collection\":\"security_events\",\"Operation\":\"{kind}\""))
+            with(
+                line(
+                    n * 60,
+                    "GET",
+                    &format!("/Api/Clients{n}"),
+                    0,
+                    Some("203.0.113.5"),
+                ),
+                &format!("\"Collection\":\"security_events\",\"Operation\":\"{kind}\""),
+            )
         };
-        let few = inv(&[event(0, "authentication.failed"), event(1, "account.locked"), event(2, "authorization.permit")]);
+        let few = inv(&[
+            event(0, "authentication.failed"),
+            event(1, "account.locked"),
+            event(2, "authorization.permit"),
+        ]);
         assert_eq!(few.findings.len(), 2);
         assert!(few.sources.iter().all(|s| !s.suspicious()));
         assert_eq!(few.reviewed(&Marks::default()).weak.len(), 2);
@@ -1692,37 +2379,123 @@ pub(crate) mod tests {
         let edge = std::env::var("INCIDENT_CLOUDFLARE")
             .ok()
             .map(|p| crate::cloudflare::load_export(Path::new(&p)).expect("export"));
-        println!("events {} | copies {}", loaded.entries.len(), loaded.duplicates);
+        println!(
+            "events {} | copies {}",
+            loaded.entries.len(),
+            loaded.duplicates
+        );
         let started = std::time::Instant::now();
         let inv = analyze(&loaded.entries, edge.as_ref());
-        println!("calls {} | {:?} | {:?}", inv.calls.len(), inv.matched, started.elapsed());
+        println!(
+            "calls {} | {:?} | {:?}",
+            inv.calls.len(),
+            inv.matched,
+            started.elapsed()
+        );
         let clock = |ms: i64| {
-            chrono::DateTime::from_timestamp_millis(ms + 2 * 3_600_000).unwrap().format("%d %H:%M").to_string()
+            chrono::DateTime::from_timestamp_millis(ms + 2 * 3_600_000)
+                .unwrap()
+                .format("%d %H:%M")
+                .to_string()
         };
-        println!("sources with findings {} | suspicious {}", inv.sources.len(), inv.sources.iter().filter(|s| s.suspicious()).count());
+        println!(
+            "sources with findings {} | suspicious {}",
+            inv.sources.len(),
+            inv.sources.iter().filter(|s| s.suspicious()).count()
+        );
         for (n, s) in inv.sources.iter().take(25).enumerate() {
-            let titles: Vec<_> = inv.findings.iter().filter(|f| f.source == s.key).map(|f| f.title.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
+            let titles: Vec<_> = inv
+                .findings
+                .iter()
+                .filter(|f| f.source == s.key)
+                .map(|f| f.title.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             let kind = if s.identified { "address" } else { "unknown" };
-            println!("#{n} {kind} score {} calls {} {}-{} {titles:?} {:?}", s.score, s.calls.len(), clock(s.first_ms), clock(s.last_ms), s.notes);
+            println!(
+                "#{n} {kind} score {} calls {} {}-{} {titles:?} {:?}",
+                s.score,
+                s.calls.len(),
+                clock(s.first_ms),
+                clock(s.last_ms),
+                s.notes
+            );
         }
         let incident = inv.incident(Source::suspicious);
-        for f in incident.findings.iter().filter(|f| f.source == ACROSS_SOURCES || f.title == "Query injection" || f.title == "Failed authentication").take(14) {
+        for f in incident
+            .findings
+            .iter()
+            .filter(|f| {
+                f.source == ACROSS_SOURCES
+                    || f.title == "Query injection"
+                    || f.title == "Failed authentication"
+            })
+            .take(14)
+        {
             println!("[{}] {} {}", clock(f.first_ms), f.title, f.detail);
         }
-        let emails: Vec<usize> = (0..inv.calls.len()).filter(|&i| inv.calls[i].attack == Some(INJECTION) && inv.calls[i].route_key.contains("usersbyemail")).collect();
-        println!("UsersByEMail injection {} | {}", emails.len(), outcomes(&inv.calls, &emails));
-        for stage in [Stage::Probing, Stage::WayIn, Stage::Access, Stage::Changed, Stage::Data] {
-            println!("{} {}", stage.label(), incident.steps.iter().filter(|s| s.1 == stage).count());
+        let emails: Vec<usize> = (0..inv.calls.len())
+            .filter(|&i| {
+                inv.calls[i].attack == Some(INJECTION)
+                    && inv.calls[i].route_key.contains("usersbyemail")
+            })
+            .collect();
+        println!(
+            "UsersByEMail injection {} | {}",
+            emails.len(),
+            outcomes(&inv.calls, &emails)
+        );
+        for stage in [
+            Stage::Probing,
+            Stage::WayIn,
+            Stage::Access,
+            Stage::Changed,
+            Stage::Data,
+        ] {
+            println!(
+                "{} {}",
+                stage.label(),
+                incident.steps.iter().filter(|s| s.1 == stage).count()
+            );
         }
         for impact in Impact::ALL {
             let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
             for a in incident.affected.iter().filter(|a| a.impact == impact) {
                 *kinds.entry(a.record.kind.label()).or_default() += 1;
             }
-            println!("{} {} {kinds:?}", impact.label(), incident.affected.iter().filter(|a| a.impact == impact).count());
+            println!(
+                "{} {} {kinds:?}",
+                impact.label(),
+                incident
+                    .affected
+                    .iter()
+                    .filter(|a| a.impact == impact)
+                    .count()
+            );
         }
-        println!("way in {:?} | {}-{}", incident.way_in.map(|i| (inv.calls[i].route.clone(), clock(inv.calls[i].time_ms))), clock(incident.first_ms), clock(incident.last_ms));
-        println!("addresses {} | their calls {}", incident.addresses.len(), incident.addresses.iter().map(|a| a.calls.len()).sum::<usize>());
-        println!("untargeted {} | injection ok {} | sample {:?}", incident.untargeted_changes, incident.injection_ok, incident.affected.first().map(|a| mask_record(&a.record)));
+        println!(
+            "way in {:?} | {}-{}",
+            incident
+                .way_in
+                .map(|i| (inv.calls[i].route.clone(), clock(inv.calls[i].time_ms))),
+            clock(incident.first_ms),
+            clock(incident.last_ms)
+        );
+        println!(
+            "addresses {} | their calls {}",
+            incident.addresses.len(),
+            incident
+                .addresses
+                .iter()
+                .map(|a| a.calls.len())
+                .sum::<usize>()
+        );
+        println!(
+            "untargeted {} | injection ok {} | sample {:?}",
+            incident.untargeted_changes,
+            incident.injection_ok,
+            incident.affected.first().map(|a| mask_record(&a.record))
+        );
     }
 }

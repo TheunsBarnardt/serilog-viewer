@@ -27,6 +27,8 @@ pub fn Icon(name: &'static str) -> Element {
         "chevron-left" => "M15 6l-6 6 6 6",
         "chevron-right" => "M9 6l6 6-6 6",
         "close" => "M18 6 6 18M6 6l12 12",
+        "maximize" => "M9 3H5a2 2 0 0 0-2 2v4M15 3h4a2 2 0 0 1 2 2v4M9 21H5a2 2 0 0 1-2-2v-4M15 21h4a2 2 0 0 0 2-2v-4",
+        "restore" => "M8 3v5H3M16 3v5h5M8 21v-5H3M16 21v-5h5",
         _ => "",
     };
     rsx! {
@@ -114,15 +116,34 @@ pub fn DialogContent(
     #[props(into, optional)] class: Option<String>,
     #[props(default = true)] show_close_button: bool,
     #[props(default = true)] close_on_backdrop_click: bool,
+    #[props(default = false)] maximized: bool,
+    #[props(optional)] on_toggle_maximize: Option<EventHandler<()>>,
     children: Element,
 ) -> Element {
     let ctx = use_context::<DialogCtx>();
     let extra = class.unwrap_or_default();
-    let panel_class = if extra.is_empty() {
+    let mut panel_class = if extra.is_empty() {
         "dialog-content".to_string()
     } else {
         format!("dialog-content {extra}")
     };
+    if maximized {
+        panel_class.push_str(" is-max");
+    }
+    if on_toggle_maximize.is_some() {
+        panel_class.push_str(" has-maximize");
+    }
+    let maximize_title = if maximized {
+        "Restore dialog size"
+    } else {
+        "Maximize to see the calls better"
+    };
+    let maximize_label = if maximized {
+        "Restore dialog size"
+    } else {
+        "Maximize dialog"
+    };
+    let maximize_icon = if maximized { "restore" } else { "maximize" };
     rsx! {
         div {
             class: "dialog-backdrop",
@@ -143,9 +164,31 @@ pub fn DialogContent(
             onkeydown: move |e| {
                 if e.key() == Key::Escape {
                     e.prevent_default();
-                    ctx.on_close.call(());
+                    spawn(async move {
+                        let mut eval = document::eval(
+                            "dioxus.send(!!document.querySelector('.step-drawer'))",
+                        );
+                        let drawer_open = matches!(eval.recv::<bool>().await, Ok(true));
+                        if drawer_open {
+                            let _ = document::eval(
+                                "document.querySelector('.step-drawer-close')?.click()",
+                            );
+                        } else {
+                            ctx.on_close.call(());
+                        }
+                    });
                 }
             },
+            if let Some(on_toggle) = on_toggle_maximize {
+                button {
+                    r#type: "button",
+                    class: "dialog-maximize",
+                    title: "{maximize_title}",
+                    aria_label: "{maximize_label}",
+                    onclick: move |_| on_toggle.call(()),
+                    Icon { name: maximize_icon }
+                }
+            }
             if show_close_button {
                 button {
                     r#type: "button",
@@ -192,7 +235,10 @@ pub fn DialogTitle(#[props(into, optional)] class: Option<String>, children: Ele
 }
 
 #[component]
-pub fn DialogDescription(#[props(into, optional)] class: Option<String>, children: Element) -> Element {
+pub fn DialogDescription(
+    #[props(into, optional)] class: Option<String>,
+    children: Element,
+) -> Element {
     let extra = class.unwrap_or_default();
     rsx! {
         p { class: if extra.is_empty() { "dialog-description".to_string() } else { format!("dialog-description {extra}") }, {children} }

@@ -1,11 +1,11 @@
-//! Formatted Event analysis PDF: the selected event, exception, waterfall, and related calls.
+//! Formatted Event analysis PDF: the selected event, exception, and call flow.
 
 use crate::export_pdf::{
     assemble_pdf, fill_rect, text, text_width, Layout, CONTENT_BOTTOM, MARGIN, PAGE_W,
 };
 use crate::model::LogEntry;
 use crate::redact::{redact_json_text, redact_text};
-use crate::stats::related_indices_with_index;
+use crate::stats::related_indices_in_time_order;
 use crate::watch::parse_query_params;
 use std::collections::HashMap;
 use std::path::Path;
@@ -38,13 +38,11 @@ pub struct EventReport {
 
 #[derive(Clone)]
 pub struct RelatedEvent {
-    pub time: String,
     pub short_time: String,
     pub level: String,
     pub label: String,
+    pub kind: String,
     pub elapsed: String,
-    pub elapsed_ms: Option<f64>,
-    pub context: String,
     pub focused: bool,
     pub error: bool,
     pub span: Option<(f64, f64)>,
@@ -72,7 +70,7 @@ pub fn build_event_report(
     redact: bool,
 ) -> Option<EventReport> {
     let entry = entries.get(event_id)?;
-    let related_idxs = related_indices_with_index(entries, entry, Some(corr_index));
+    let related_idxs = related_indices_in_time_order(entries, entry, Some(corr_index));
     let error_count = related_idxs
         .iter()
         .filter(|&&i| matches!(entries[i].level.as_str(), "Error" | "Fatal"))
@@ -95,19 +93,17 @@ pub fn build_event_report(
         .map(|&i| {
             let e = &entries[i];
             RelatedEvent {
-                time: e.timestamp_display(),
                 short_time: e
                     .timestamp
                     .map(|ts| ts.format("%H:%M:%S%.3f").to_string())
                     .unwrap_or_else(|| "—".into()),
                 level: e.level.as_str().to_string(),
-                label: hide(&short_call(e)),
+                label: hide(&e.flow_action()),
+                kind: e.flow_kind().to_string(),
                 elapsed: e
                     .elapsed_ms()
                     .map(|ms| format!("{ms:.1} ms"))
                     .unwrap_or_else(|| "—".into()),
-                elapsed_ms: e.elapsed_ms(),
-                context: e.source_context().unwrap_or("").to_string(),
                 focused: e.id == event_id,
                 error: matches!(e.level.as_str(), "Error" | "Fatal"),
                 span: event_span(e),
@@ -149,7 +145,8 @@ pub fn build_event_report(
 pub fn write_event_pdf(path: &Path, report: &EventReport) -> Result<(), String> {
     let pages = draw(report);
     let mut doc = assemble_pdf(&pages.pages, "Serilog Analyzer - Event analysis")?;
-    doc.save(path).map_err(|e| format!("Could not save PDF: {e}"))?;
+    doc.save(path)
+        .map_err(|e| format!("Could not save PDF: {e}"))?;
     Ok(())
 }
 
@@ -193,7 +190,11 @@ fn draw(report: &EventReport) -> Layout {
         ("Elapsed", report.elapsed.clone(), INK),
         ("Status", report.status.clone(), status_color),
         ("Related events", report.related_count.to_string(), INK),
-        ("Errors in trace", report.error_count.to_string(), errors_color),
+        (
+            "Errors in trace",
+            report.error_count.to_string(),
+            errors_color,
+        ),
     ]);
 
     p.heading("Event");
@@ -202,7 +203,9 @@ fn draw(report: &EventReport) -> Layout {
         meta_row(
             &mut p,
             "Request path",
-            &format!("{} {}", report.method, report.path).trim().to_string(),
+            &format!("{} {}", report.method, report.path)
+                .trim()
+                .to_string(),
         );
     }
     if !report.query.is_empty() {
@@ -229,24 +232,10 @@ fn draw(report: &EventReport) -> Layout {
     }
 
     p.ensure(96.0);
-    p.heading("Request waterfall");
-    p.muted_line("Where the time went in this request");
+    p.heading("Call flow");
+    p.muted_line("What ran, in order, and where the time went");
     draw_waterfall(&mut p, &report.related);
 
-    let timed: Vec<&RelatedEvent> = report
-        .related
-        .iter()
-        .filter(|e| e.elapsed_ms.is_some())
-        .collect();
-    if timed.len() > 1 {
-        p.heading("Execution times");
-        p.muted_line("Elapsed ms for timed events in this trace");
-        draw_exec_times(&mut p, &timed);
-    }
-
-    p.heading("Related calls");
-    p.muted_line("All events sharing this TraceId / RequestId");
-    draw_related_table(&mut p, &report.related);
     if report.related_count > report.related.len() {
         p.muted_line(&format!(
             "{} more related event(s) omitted.",
@@ -280,7 +269,12 @@ fn draw_waterfall(p: &mut Layout, related: &[RelatedEvent]) {
     let track_x = MARGIN + 268.0;
     let track_w = 168.0;
     for (pos, event) in related.iter().enumerate() {
-        let label_lines = wrap_label(&event.label, 36, 2);
+        let label = if event.kind.is_empty() {
+            event.label.clone()
+        } else {
+            format!("{} · {}", event.kind, event.label)
+        };
+        let label_lines = wrap_label(&label, 36, 2);
         let row_h = 6.0 + label_lines.len() as f32 * 11.0;
         if p.y - row_h < CONTENT_BOTTOM {
             p.finish_page();
@@ -305,15 +299,7 @@ fn draw_waterfall(p: &mut Layout, related: &[RelatedEvent]) {
                 (0.99, 0.95, 0.94),
             );
         }
-        text(
-            &mut p.buf,
-            MARGIN,
-            p.y,
-            "F1",
-            7.5,
-            &event.short_time,
-            MUTED,
-        );
+        text(&mut p.buf, MARGIN, p.y, "F1", 7.5, &event.short_time, MUTED);
         let gap = if pos == 0 {
             "start".to_string()
         } else {
@@ -323,11 +309,25 @@ fn draw_waterfall(p: &mut Layout, related: &[RelatedEvent]) {
             }
         };
         text(&mut p.buf, MARGIN + 62.0, p.y, "F1", 7.5, &gap, MUTED);
-        fill_rect(&mut p.buf, track_x, p.y - 1.0, track_w, 7.0, (0.90, 0.90, 0.92));
+        fill_rect(
+            &mut p.buf,
+            track_x,
+            p.y - 1.0,
+            track_w,
+            7.0,
+            (0.90, 0.90, 0.92),
+        );
         if let Some((left, width)) = bars[pos] {
             let bar_x = track_x + track_w * (left as f32 / 100.0);
             let bar_w = (track_w * (width as f32 / 100.0)).max(1.2);
-            fill_rect(&mut p.buf, bar_x, p.y - 1.0, bar_w, 7.0, level_rgb(&event.level));
+            fill_rect(
+                &mut p.buf,
+                bar_x,
+                p.y - 1.0,
+                bar_w,
+                7.0,
+                level_rgb(&event.level),
+            );
         }
         let elapsed_w = text_width(&event.elapsed, 7.5, false);
         text(
@@ -355,135 +355,6 @@ fn draw_waterfall(p: &mut Layout, related: &[RelatedEvent]) {
     p.y -= 6.0;
 }
 
-fn draw_exec_times(p: &mut Layout, timed: &[&RelatedEvent]) {
-    let max = timed
-        .iter()
-        .filter_map(|e| e.elapsed_ms)
-        .fold(1.0_f64, f64::max) as f32;
-    let bar_max = 180.0;
-    for event in timed {
-        p.ensure(16.0);
-        text(
-            &mut p.buf,
-            MARGIN,
-            p.y,
-            "F1",
-            8.0,
-            &truncate(&event.label, 42),
-            INK,
-        );
-        let ms = event.elapsed_ms.unwrap_or(0.0) as f32;
-        let bar_w = bar_max * (ms / max).clamp(0.02, 1.0);
-        fill_rect(
-            &mut p.buf,
-            PAGE_W - MARGIN - 70.0 - bar_max,
-            p.y - 1.0,
-            bar_w,
-            7.0,
-            level_rgb(&event.level),
-        );
-        let value = format!("{ms:.1} ms");
-        let tw = text_width(&value, 8.0, true);
-        text(
-            &mut p.buf,
-            PAGE_W - MARGIN - tw,
-            p.y,
-            "F2",
-            8.0,
-            &value,
-            INK,
-        );
-        p.y -= 15.0;
-    }
-    p.y -= 4.0;
-}
-
-fn draw_related_table(p: &mut Layout, related: &[RelatedEvent]) {
-    if related.is_empty() {
-        p.muted_line("No related calls for this trace.");
-        return;
-    }
-    let columns = [
-        ("Time", 108.0),
-        ("Level", 62.0),
-        ("Call", 175.0),
-        ("Elapsed", 62.0),
-        ("SourceContext", 108.0),
-    ];
-    let header = |p: &mut Layout| {
-        p.ensure(36.0);
-        fill_rect(
-            &mut p.buf,
-            MARGIN,
-            p.y - 5.0,
-            PAGE_W - MARGIN * 2.0,
-            16.0,
-            (0.12, 0.12, 0.13),
-        );
-        let mut x = MARGIN + 4.0;
-        for (name, width) in columns {
-            text(&mut p.buf, x, p.y, "F2", 8.0, name, (1.0, 1.0, 1.0));
-            x += width;
-        }
-        p.y -= 17.0;
-    };
-    header(p);
-    for (n, event) in related.iter().enumerate() {
-        if p.y - 14.0 < CONTENT_BOTTOM {
-            p.finish_page();
-            p.start_page();
-            header(p);
-        }
-        if event.focused {
-            fill_rect(
-                &mut p.buf,
-                MARGIN,
-                p.y - 4.0,
-                PAGE_W - MARGIN * 2.0,
-                14.0,
-                (0.93, 0.96, 0.99),
-            );
-        } else if n % 2 == 1 {
-            fill_rect(
-                &mut p.buf,
-                MARGIN,
-                p.y - 4.0,
-                PAGE_W - MARGIN * 2.0,
-                14.0,
-                (0.96, 0.96, 0.97),
-            );
-        }
-        let cells = [
-            event.time.clone(),
-            event.level.clone(),
-            event.label.clone(),
-            event.elapsed.clone(),
-            event.context.clone(),
-        ];
-        let mut x = MARGIN + 4.0;
-        for (cell, (_, width)) in cells.iter().zip(columns) {
-            let fits = ((width - 6.0) / text_width("x", 8.0, false)) as usize;
-            let color = if cell == &event.level {
-                level_rgb(&event.level)
-            } else {
-                INK
-            };
-            text(
-                &mut p.buf,
-                x,
-                p.y,
-                if event.focused { "F2" } else { "F1" },
-                8.0,
-                &truncate(cell, fits.max(4)),
-                color,
-            );
-            x += width;
-        }
-        p.y -= 14.0;
-    }
-    p.y -= 6.0;
-}
-
 fn event_span(entry: &LogEntry) -> Option<(f64, f64)> {
     let end = entry.timestamp?.timestamp_millis() as f64;
     Some((end - entry.elapsed_ms().unwrap_or(0.0).max(0.0), end))
@@ -491,8 +362,16 @@ fn event_span(entry: &LogEntry) -> Option<(f64, f64)> {
 
 fn waterfall_bars(spans: &[Option<(f64, f64)>]) -> Vec<Option<(f64, f64)>> {
     const MIN_WIDTH: f64 = 0.8;
-    let start = spans.iter().flatten().map(|s| s.0).fold(f64::INFINITY, f64::min);
-    let end = spans.iter().flatten().map(|s| s.1).fold(f64::NEG_INFINITY, f64::max);
+    let start = spans
+        .iter()
+        .flatten()
+        .map(|s| s.0)
+        .fold(f64::INFINITY, f64::min);
+    let end = spans
+        .iter()
+        .flatten()
+        .map(|s| s.1)
+        .fold(f64::NEG_INFINITY, f64::max);
     let total = (end - start).max(1.0);
     spans
         .iter()
@@ -543,10 +422,6 @@ fn stack_text(entry: &LogEntry) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-fn short_call(entry: &LogEntry) -> String {
-    first_line(&entry.http_label())
 }
 
 fn wrap_label(value: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
@@ -624,12 +499,21 @@ mod tests {
     use std::sync::Arc;
 
     fn sample_entries() -> Vec<LogEntry> {
-        let mut first = LogEntry::test_entry(0, LogLevel::Information, "HTTP GET /Accounts responded 200");
+        let mut first =
+            LogEntry::test_entry(0, LogLevel::Information, "HTTP GET /Accounts responded 200");
         first.trace_id = Some("abc123trace".into());
-        first.properties.insert("Elapsed".into(), serde_json::json!(42.5));
-        first.properties.insert("StatusCode".into(), serde_json::json!(200));
-        first.properties.insert("RequestPath".into(), serde_json::json!("/Accounts"));
-        first.properties.insert("RequestMethod".into(), serde_json::json!("GET"));
+        first
+            .properties
+            .insert("Elapsed".into(), serde_json::json!(42.5));
+        first
+            .properties
+            .insert("StatusCode".into(), serde_json::json!(200));
+        first
+            .properties
+            .insert("RequestPath".into(), serde_json::json!("/Accounts"));
+        first
+            .properties
+            .insert("RequestMethod".into(), serde_json::json!("GET"));
         first.properties.insert(
             "SourceContext".into(),
             serde_json::json!("Sasfin.Wealth.Api"),
@@ -647,10 +531,18 @@ mod tests {
         second.exception = Some(
             "Microsoft.Data.SqlClient.SqlException: Invalid column name 'CaseTagId'.\n   at ExecuteReader".into(),
         );
-        second.properties.insert("Elapsed".into(), serde_json::json!(118.0));
-        second.properties.insert("StatusCode".into(), serde_json::json!(500));
-        second.properties.insert("RequestPath".into(), serde_json::json!("/Jobs/Process"));
-        second.properties.insert("RequestMethod".into(), serde_json::json!("POST"));
+        second
+            .properties
+            .insert("Elapsed".into(), serde_json::json!(118.0));
+        second
+            .properties
+            .insert("StatusCode".into(), serde_json::json!(500));
+        second
+            .properties
+            .insert("RequestPath".into(), serde_json::json!("/Jobs/Process"));
+        second
+            .properties
+            .insert("RequestMethod".into(), serde_json::json!("POST"));
         second.raw_line = r#"{"Level":"Error","Exception":"Invalid column name"}"#.into();
         second.source_file = Arc::new(PathBuf::from("wealth-bg-service.json"));
         second.fill_cached_fields();
@@ -665,16 +557,23 @@ mod tests {
         assert_eq!(report.related_count, 2);
         assert_eq!(report.error_count, 1);
         assert!(report.exception.as_deref().unwrap().contains("CaseTagId"));
-        assert_eq!(report.message, "Failed to process the job: an exception occurred");
         assert_eq!(
-            short_message("An auth error occurred. ErrorCode: User_Locked. StackTrace:    at Login"),
+            report.message,
+            "Failed to process the job: an exception occurred"
+        );
+        assert_eq!(
+            short_message(
+                "An auth error occurred. ErrorCode: User_Locked. StackTrace:    at Login"
+            ),
             "An auth error occurred. ErrorCode: User_Locked."
         );
-        assert_eq!(report.related[1].label, "POST /Jobs/Process");
-        let dir = std::env::temp_dir().join(format!(
-            "serilog-event-pdf-{}.pdf",
-            std::process::id()
-        ));
+        assert_eq!(
+            report.related[1].label,
+            "Failed to process the job: an exception occurred"
+        );
+        assert_eq!(report.related[1].kind, "Error");
+        let dir =
+            std::env::temp_dir().join(format!("serilog-event-pdf-{}.pdf", std::process::id()));
         write_event_pdf(&dir, &report).expect("write pdf");
         let bytes = std::fs::read(&dir).expect("read pdf");
         let _ = std::fs::remove_file(&dir);
@@ -700,7 +599,9 @@ mod tests {
             2,
         );
         assert_eq!(lines.len(), 2);
-        assert!(lines.iter().all(|line| line.split_whitespace().all(|word| word != "a" && word != "n")));
+        assert!(lines.iter().all(|line| line
+            .split_whitespace()
+            .all(|word| word != "a" && word != "n")));
         assert!(lines[0].starts_with("Failed to process"));
     }
 }

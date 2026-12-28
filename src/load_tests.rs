@@ -1,6 +1,6 @@
+use crate::data_grid::SortDirection;
 use crate::filter::{filter_indices, LogFilters};
 use crate::grid_view::{apply_row_filters, discover_serilog_columns, sort_indices, SerilogColumn};
-use crate::data_grid::SortDirection;
 use crate::load::{load_paths, load_paths_incremental, IncrementalPrev};
 use crate::prefs::{LoadPeriod, LogSetup, LogSource};
 use crate::sources::resolve_log_setup;
@@ -83,7 +83,10 @@ fn times_load_search_sort_and_related_lookup() {
     let load_started = Instant::now();
     let loaded = load_paths(&paths);
     let load_elapsed = load_started.elapsed();
-    assert!(!loaded.entries.is_empty(), "expected events from last 7 days");
+    assert!(
+        !loaded.entries.is_empty(),
+        "expected events from last 7 days"
+    );
     eprintln!(
         "perf load last 7 days: {load_elapsed:?} ({} events, {} files)",
         loaded.entries.len(),
@@ -159,10 +162,7 @@ fn times_load_search_sort_and_related_lookup() {
 
 #[test]
 fn incremental_reload_reuses_unchanged_and_appended_files() {
-    let dir = std::env::temp_dir().join(format!(
-        "serilog-viewer-incr-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("serilog-viewer-incr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("roll.json");

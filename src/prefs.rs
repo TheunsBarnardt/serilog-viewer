@@ -32,7 +32,8 @@ pub struct WatchRule {
 impl WatchRule {
     /// Calls and minutes, when the rule has a limit.
     pub fn limit(&self) -> Option<(usize, u32)> {
-        (self.at_least > 1 && self.within_minutes > 0).then_some((self.at_least, self.within_minutes))
+        (self.at_least > 1 && self.within_minutes > 0)
+            .then_some((self.at_least, self.within_minutes))
     }
 }
 
@@ -206,7 +207,10 @@ fn default_mongo_database() -> String {
 }
 
 fn default_mongo_collections() -> Vec<String> {
-    BLACKBOX_COLLECTIONS.iter().map(|s| (*s).to_string()).collect()
+    BLACKBOX_COLLECTIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 fn default_mongo_cap() -> usize {
@@ -347,10 +351,9 @@ impl LogSetup {
                 .as_deref()
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
                 .unwrap_or(today),
-            LoadPeriod::Today
-            | LoadPeriod::LatestDay
-            | LoadPeriod::LastDays
-            | LoadPeriod::All => today,
+            LoadPeriod::Today | LoadPeriod::LatestDay | LoadPeriod::LastDays | LoadPeriod::All => {
+                today
+            }
         }
     }
 
@@ -403,7 +406,9 @@ fn default_page_size() -> Option<usize> {
 pub fn data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))?;
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
     Some(base.join("serilog-viewer"))
 }
 
@@ -582,7 +587,10 @@ mod tests {
 
     #[test]
     fn resolve_preserves_saved_order() {
-        let available: HashSet<_> = ["a", "b", "c", "d"].iter().map(|s| (*s).to_string()).collect();
+        let available: HashSet<_> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         let saved = vec!["c".into(), "a".into()];
         let fallback = vec!["a".into(), "b".into(), "c".into(), "d".into()];
         assert_eq!(

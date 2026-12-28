@@ -49,7 +49,8 @@ pub fn BarChart(
     #[props(default)] stacked: Option<bool>,
     #[props(default)] series_colors: String,
     /// When set, bar clicks dispatch `serilog-chart-click` (search | timeline | path | …).
-    #[props(default)] click_kind: String,
+    #[props(default)]
+    click_kind: String,
 ) -> Element {
     let fingerprint = chart_fingerprint(
         &json_values,
@@ -184,9 +185,8 @@ pub fn CallHeatmapChart(
     let mut hovered = use_signal(|| None::<String>);
     let mut hover_level = use_signal(|| None::<u8>);
     let y_step = if heatmap.rows > 8 { 2 } else { 1 };
-    let detail = hovered().unwrap_or_else(|| {
-        format!("Click a cell to open Events · one cell per {period} minutes")
-    });
+    let detail = hovered()
+        .unwrap_or_else(|| format!("Click a cell to open Events · one cell per {period} minutes"));
 
     rsx! {
         div { class: "calls-pane",

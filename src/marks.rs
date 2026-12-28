@@ -47,7 +47,10 @@ impl Marks {
 
     /// Ruled out or legitimate, so it does not count towards the incident.
     pub fn is_excluded(&self, key: &str) -> bool {
-        matches!(self.verdict(key), Some(Verdict::RuledOut | Verdict::Legitimate))
+        matches!(
+            self.verdict(key),
+            Some(Verdict::RuledOut | Verdict::Legitimate)
+        )
     }
 
     pub fn set_verdict(&mut self, key: &str, verdict: Option<Verdict>) {

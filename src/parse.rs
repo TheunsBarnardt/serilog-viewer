@@ -192,7 +192,9 @@ fn parse_line(line: &str, source_file: Arc<PathBuf>, id: usize) -> Result<LogEnt
     let clef = obj.contains_key("@t") || obj.contains_key("@mt") || obj.contains_key("@m");
 
     let level_str = if clef {
-        obj.get("@l").and_then(|v| v.as_str()).unwrap_or("Information")
+        obj.get("@l")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Information")
     } else {
         obj.get("Level")
             .and_then(|v| v.as_str())
@@ -213,9 +215,13 @@ fn parse_line(line: &str, source_file: Arc<PathBuf>, id: usize) -> Result<LogEnt
     };
 
     let rendered_fallback = if clef {
-        obj.get("@m").and_then(|v| v.as_str()).map(|s| s.to_string())
+        obj.get("@m")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     } else {
-        obj.get("Message").and_then(|v| v.as_str()).map(|s| s.to_string())
+        obj.get("Message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     };
     if message_template.is_empty() {
         if let Some(fallback) = rendered_fallback.as_deref() {
@@ -235,7 +241,9 @@ fn parse_line(line: &str, source_file: Arc<PathBuf>, id: usize) -> Result<LogEnt
     }
 
     let exception = if clef {
-        obj.get("@x").and_then(|v| v.as_str()).map(|s| s.to_string())
+        obj.get("@x")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
     } else {
         obj.get("Exception")
             .and_then(|v| v.as_str())
@@ -381,10 +389,7 @@ mod tests {
             entry.request_path_base(),
             Some("/WealthApi/Auth/TokenAuthenticate")
         );
-        assert_eq!(
-            entry.http_label(),
-            "POST /WealthApi/Auth/TokenAuthenticate"
-        );
+        assert_eq!(entry.http_label(), "POST /WealthApi/Auth/TokenAuthenticate");
     }
 
     #[test]

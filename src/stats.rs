@@ -242,8 +242,7 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
         })
         .collect();
     averaged_calls.sort_by(|a, b| {
-        b.ms
-            .partial_cmp(&a.ms)
+        b.ms.partial_cmp(&a.ms)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.label.cmp(&b.label))
     });
@@ -269,8 +268,7 @@ pub fn compute(entries: &[&LogEntry]) -> Aggregates {
         })
         .collect();
     slowest_paths.sort_by(|a, b| {
-        b.ms
-            .partial_cmp(&a.ms)
+        b.ms.partial_cmp(&a.ms)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -364,6 +362,22 @@ pub fn related_indices_with_index(
     if idxs.is_empty() {
         idxs.push(focus_idx);
     }
+    idxs
+}
+
+/// Related events in the order they were logged, so a trace can be read as a flow.
+pub fn related_indices_in_time_order(
+    entries: &[LogEntry],
+    focus: &LogEntry,
+    index: Option<&HashMap<String, Vec<usize>>>,
+) -> Vec<usize> {
+    let mut idxs = related_indices_with_index(entries, focus, index);
+    idxs.sort_by(|&a, &b| {
+        entries[a]
+            .timestamp
+            .cmp(&entries[b].timestamp)
+            .then_with(|| entries[a].id.cmp(&entries[b].id))
+    });
     idxs
 }
 
@@ -786,7 +800,9 @@ pub struct CallHeatmap {
 
 impl CallHeatmap {
     pub fn cell(&self, row: usize, col: usize) -> Option<&HeatmapCell> {
-        self.cells.get(row * self.cols + col).and_then(Option::as_ref)
+        self.cells
+            .get(row * self.cols + col)
+            .and_then(Option::as_ref)
     }
 }
 
@@ -883,7 +899,8 @@ fn day_slot_heatmap(
     peak: usize,
     offset: FixedOffset,
 ) -> CallHeatmap {
-    let slot_of = |dt: chrono::DateTime<FixedOffset>| (dt.hour() as usize) * 4 + (dt.minute() as usize) / 15;
+    let slot_of =
+        |dt: chrono::DateTime<FixedOffset>| (dt.hour() as usize) * 4 + (dt.minute() as usize) / 15;
     let mut min_slot = slot_of(first_dt);
     let mut max_slot = slot_of(last_dt);
     for start_ms in volumes.keys() {
@@ -930,7 +947,10 @@ fn day_slot_heatmap(
             let naive = date
                 .and_hms_opt((slot / 4) as u32, ((slot % 4) * 15) as u32, 0)
                 .unwrap();
-            let dt = offset.from_local_datetime(&naive).single().unwrap_or(first_dt);
+            let dt = offset
+                .from_local_datetime(&naive)
+                .single()
+                .unwrap_or(first_dt);
             let start_ms = dt.timestamp_millis();
             if start_ms < first_ms || start_ms > last_ms {
                 cells.push(None);
@@ -983,7 +1003,10 @@ mod analytics_tests {
         assert_eq!(post.avg_ms, 700.0);
         let (_, all) = compute_endpoint_candles(get, AnalyticsRange::All);
         assert_eq!(all.p95_ms, 900.0);
-        assert_eq!(recent, compute_endpoint_candles(get, AnalyticsRange::OneHour));
+        assert_eq!(
+            recent,
+            compute_endpoint_candles(get, AnalyticsRange::OneHour)
+        );
     }
 
     #[test]
@@ -1021,7 +1044,8 @@ mod analytics_tests {
             0,
         );
         let index = compute_api_analytics(&logs.entries);
-        let (candles, stats) = compute_endpoint_candles(&index.endpoints[0], AnalyticsRange::OneHour);
+        let (candles, stats) =
+            compute_endpoint_candles(&index.endpoints[0], AnalyticsRange::OneHour);
         assert_eq!(candles.len(), 2);
         assert_eq!(stats.call_count, 2);
         assert_eq!(stats.avg_ms, 15.0);
@@ -1185,5 +1209,24 @@ mod analytics_tests {
         assert_eq!(agg.call_candles[0].errors, 1);
         assert_eq!(agg.call_candles[1].volume, 1);
         assert_eq!(agg.call_candles[1].errors, 0);
+    }
+
+    #[test]
+    fn related_events_in_time_order_follow_timestamps() {
+        let logs = parse_ndjson(
+            r#"{"Timestamp":"2026-12-28T04:12:49.937Z","TraceId":"t1","Message":"start","Properties":{"Collection":"api_requests","RequestPath":"/login"}}
+{"Timestamp":"2026-12-28T04:12:46.009Z","TraceId":"t1","Message":"db","Properties":{"Collection":"database_operations","RequestPath":"/login"}}
+{"Timestamp":"2026-12-28T04:12:49.946Z","TraceId":"t1","Message":"done","Properties":{"Collection":"api_requests","RequestPath":"/login","StatusCode":401}}"#,
+            Path::new("test.json"),
+            0,
+        );
+        let index = build_corr_index(&logs.entries);
+        let focus = &logs.entries[2];
+        let staged = related_indices_with_index(&logs.entries, focus, Some(&index));
+        let timed = related_indices_in_time_order(&logs.entries, focus, Some(&index));
+        assert_eq!(staged, vec![0, 1, 2]);
+        assert_eq!(timed, vec![1, 0, 2]);
+        assert_eq!(logs.entries[timed[0]].message, "db");
+        assert_eq!(logs.entries[timed[2]].message, "done");
     }
 }

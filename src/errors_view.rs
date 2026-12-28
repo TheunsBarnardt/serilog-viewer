@@ -35,7 +35,9 @@ pub fn ErrorsPage(
 ) -> Element {
     let mut only = use_signal(|| None::<Only>);
     let attack = use_memo(use_reactive((&analysis,), move |(analysis,)| {
-        analysis.map(|a| a.inv.attack_correlations(&marks.read())).unwrap_or_default()
+        analysis
+            .map(|a| a.inv.attack_correlations(&marks.read()))
+            .unwrap_or_default()
     }));
     let Some(analysis) = analysis else {
         return rsx! {
@@ -62,11 +64,16 @@ pub fn ErrorsPage(
     let choices: Vec<(Only, &str, &str, usize)> = Trend::ALL
         .into_iter()
         .map(|t| (Only::Trend(t), t.label(), trend_meaning(t)))
-        .chain([Known::NeverSeen, Known::Returned].map(|k| (Only::Known(k), k.label(), k.meaning())))
+        .chain(
+            [Known::NeverSeen, Known::Returned].map(|k| (Only::Known(k), k.label(), k.meaning())),
+        )
         .map(|(o, label, meaning)| (o, label, meaning, bugs.iter().filter(|c| is(c, o)).count()))
         .collect();
-    let shown: Vec<&ErrorCluster> =
-        bugs.iter().copied().filter(|c| only().is_none_or(|o| is(c, o))).collect();
+    let shown: Vec<&ErrorCluster> = bugs
+        .iter()
+        .copied()
+        .filter(|c| only().is_none_or(|o| is(c, o)))
+        .collect();
     let most = clusters.iter().map(|c| c.count).max().unwrap_or(1);
     let row = |c: &ErrorCluster| {
         rsx! {
@@ -181,11 +188,22 @@ fn ErrorGroup(
     on_fixed: EventHandler<(String, bool)>,
 ) -> Element {
     let mut open = use_signal(|| false);
-    let text = |s: &str| if redact { redact_text(s) } else { s.to_string() };
+    let text = |s: &str| {
+        if redact {
+            redact_text(s)
+        } else {
+            s.to_string()
+        }
+    };
     let c = &cluster;
     let peak = c.history.iter().copied().max().unwrap_or(1).max(1);
     let width = c.count as f64 / most.max(1) as f64 * 100.0;
-    let kind = c.exception_type.rsplit('.').next().unwrap_or(&c.exception_type).to_string();
+    let kind = c
+        .exception_type
+        .rsplit('.')
+        .next()
+        .unwrap_or(&c.exception_type)
+        .to_string();
     let requests = if c.count == 1 { "request" } else { "requests" };
     let comparison = &c.comparison;
     let filter = {
@@ -197,9 +215,18 @@ fn ErrorGroup(
     let fixed = status.fixed_ms.is_some();
     let mark_fixed = {
         let fingerprint = c.fingerprint.clone();
-        move |_| on_fixed.call((fingerprint.clone(), status.known == Some(Known::Returned) || !fixed))
+        move |_| {
+            on_fixed.call((
+                fingerprint.clone(),
+                status.known == Some(Known::Returned) || !fixed,
+            ))
+        }
     };
-    let chevron: &'static str = if open() { "chevron-down" } else { "chevron-right" };
+    let chevron: &'static str = if open() {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
 
     rsx! {
         div { class: if open() { "card err-group open" } else { "card err-group" },
@@ -330,12 +357,19 @@ fn ErrorGroup(
 }
 
 fn bar(value: usize, peak: usize) -> f64 {
-    if value == 0 { 1.0 } else { (value as f64 / peak as f64 * 24.0).max(3.0) }
+    if value == 0 {
+        1.0
+    } else {
+        (value as f64 / peak as f64 * 24.0).max(3.0)
+    }
 }
 
 /// `Shop.Data.Orders.Load` → `Orders.Load`
 fn last_parts(frame: &str) -> &str {
-    frame.rmatch_indices('.').nth(1).map_or(frame, |(i, _)| &frame[i + 1..])
+    frame
+        .rmatch_indices('.')
+        .nth(1)
+        .map_or(frame, |(i, _)| &frame[i + 1..])
 }
 
 fn percent(share: f64) -> String {
@@ -343,7 +377,11 @@ fn percent(share: f64) -> String {
 }
 
 fn seconds(ms: i64) -> String {
-    if ms < 1000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1000.0) }
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    }
 }
 
 fn factor_label(factor: &Factor, redact: bool, tz: i32) -> String {
@@ -356,7 +394,11 @@ fn factor_label(factor: &Factor, redact: bool, tz: i32) -> String {
         Factor::Injected => "The request contains attack text".into(),
         Factor::Hour(start) => {
             let hour = |ms: i64| clock(ms, tz, false)[..5].to_string();
-            format!("Sent between {} and {}", hour(*start), hour(start + 3_600_000))
+            format!(
+                "Sent between {} and {}",
+                hour(*start),
+                hour(start + 3_600_000)
+            )
         }
     }
 }
@@ -369,7 +411,13 @@ mod tests {
     fn labels_are_short_and_masked() {
         assert_eq!(last_parts("Shop.Data.Orders.Load"), "Orders.Load");
         assert_eq!(last_parts("Load"), "Load");
-        assert_eq!(factor_label(&Factor::Value("crmno".into(), "123456789".into()), true, 0), "crmno is ***789");
-        assert_eq!(factor_label(&Factor::Hour(6 * 3_600_000), true, 120), "Sent between 08:00 and 09:00");
+        assert_eq!(
+            factor_label(&Factor::Value("crmno".into(), "123456789".into()), true, 0),
+            "crmno is ***789"
+        );
+        assert_eq!(
+            factor_label(&Factor::Hour(6 * 3_600_000), true, 120),
+            "Sent between 08:00 and 09:00"
+        );
     }
 }

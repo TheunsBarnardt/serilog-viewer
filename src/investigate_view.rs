@@ -57,14 +57,25 @@ impl Analysis {
     pub fn run(entries: Arc<Vec<LogEntry>>, edge: Option<Arc<EdgeExport>>) -> Self {
         let inv = analyze(&entries, edge.as_deref());
         let clusters = cluster_errors(&entries, &inv.calls);
-        Self(Arc::new(AnalysisData { entries, edge, inv, clusters, known: Statuses::new(), history_error: None }))
+        Self(Arc::new(AnalysisData {
+            entries,
+            edge,
+            inv,
+            clusters,
+            known: Statuses::new(),
+            history_error: None,
+        }))
     }
 
     /// [`Self::run`], and add the error groups to the history saved on this PC.
     pub fn run_and_learn(entries: Arc<Vec<LogEntry>>, edge: Option<Arc<EdgeExport>>) -> Self {
         let mut done = Self::run(entries, edge);
         if let Some(data) = Arc::get_mut(&mut done.0) {
-            let times = || data.entries.iter().filter_map(|e| Some(e.timestamp?.timestamp_millis()));
+            let times = || {
+                data.entries
+                    .iter()
+                    .filter_map(|e| Some(e.timestamp?.timestamp_millis()))
+            };
             let days: BTreeSet<i64> = times().map(day_of).collect();
             match learn(&data.clusters, &days, times().max().unwrap_or(0)) {
                 Ok(known) => data.known = known,
@@ -84,8 +95,10 @@ impl Analysis {
     }
 
     fn events_filter(&self, label: String, calls: &[usize]) -> LogFilters {
-        let keys: HashSet<String> =
-            calls.iter().map(|&i| EventSet::key_of(&self.entries[self.inv.calls[i].entry])).collect();
+        let keys: HashSet<String> = calls
+            .iter()
+            .map(|&i| EventSet::key_of(&self.entries[self.inv.calls[i].entry]))
+            .collect();
         LogFilters::for_events(label, keys)
     }
 }
@@ -151,12 +164,20 @@ impl Style {
     }
 
     fn record(self, record: &Record) -> String {
-        if self.redact { mask_record(record) } else { record.value.clone() }
+        if self.redact {
+            mask_record(record)
+        } else {
+            record.value.clone()
+        }
     }
 }
 
 fn call_count(n: usize) -> String {
-    if n == 1 { "1 call".into() } else { format!("{} calls", format_count(n)) }
+    if n == 1 {
+        "1 call".into()
+    } else {
+        format!("{} calls", format_count(n))
+    }
 }
 
 #[component]
@@ -172,14 +193,30 @@ pub fn InvestigatePage(
     on_status: EventHandler<String>,
 ) -> Element {
     let incident = use_memo(use_reactive((&analysis,), move |(analysis,)| {
-        analysis.map(|a| a.inv.reviewed(&state.marks.read())).unwrap_or_default()
-    }));
-    let map = use_memo(use_reactive((&analysis, &redact), move |(analysis, redact)| {
-        let filter = MapFilter { source: (state.source)(), record: (state.record)() };
         analysis
-            .map(|a| build(&a.inv, &incident.read(), &filter, &state.open_columns.read(), redact))
+            .map(|a| a.inv.reviewed(&state.marks.read()))
             .unwrap_or_default()
     }));
+    let map = use_memo(use_reactive(
+        (&analysis, &redact),
+        move |(analysis, redact)| {
+            let filter = MapFilter {
+                source: (state.source)(),
+                record: (state.record)(),
+            };
+            analysis
+                .map(|a| {
+                    build(
+                        &a.inv,
+                        &incident.read(),
+                        &filter,
+                        &state.open_columns.read(),
+                        redact,
+                    )
+                })
+                .unwrap_or_default()
+        },
+    ));
     let Some(analysis) = analysis else {
         return rsx! {
             div { class: "card empty-hero", role: "status",
@@ -194,10 +231,16 @@ pub fn InvestigatePage(
         tz,
         date: clock(i.first_ms, tz, true)[..6] != clock(i.last_ms, tz, true)[..6],
     };
-    let full_date = Style { date: true, ..style };
+    let full_date = Style {
+        date: true,
+        ..style
+    };
     let marks = state.marks.read();
     let count = |impact: Impact| {
-        i.affected.iter().filter(|a| a.impact == impact && !marks.is_excluded(&a.key)).count()
+        i.affected
+            .iter()
+            .filter(|a| a.impact == impact && !marks.is_excluded(&a.key))
+            .count()
     };
     let way_in = i.way_in.map(|c| &analysis.inv.calls[c]);
     let nothing = i.sources.is_empty();
@@ -289,11 +332,22 @@ fn alert_text(
         format!(
             "{} suspicious {}, {} {}.",
             format_count(incident.sources.len()),
-            if incident.sources.len() == 1 { "source" } else { "sources" },
+            if incident.sources.len() == 1 {
+                "source"
+            } else {
+                "sources"
+            },
             format_count(incident.findings.len()),
-            if incident.findings.len() == 1 { "finding" } else { "findings" },
+            if incident.findings.len() == 1 {
+                "finding"
+            } else {
+                "findings"
+            },
         ),
-        format!("First suspicious call {}.", full_date.time(incident.first_ms)),
+        format!(
+            "First suspicious call {}.",
+            full_date.time(incident.first_ms)
+        ),
     ];
     if let Some(c) = way_in {
         parts.push(format!(
@@ -347,9 +401,15 @@ fn CloudflareButton(state: InvestigateState, on_status: EventHandler<String>) ->
                 Ok(export) => {
                     let skipped = match export.skipped {
                         0 => String::new(),
-                        n => format!(" {} rows had no usable time, address or path.", format_count(n)),
+                        n => format!(
+                            " {} rows had no usable time, address or path.",
+                            format_count(n)
+                        ),
                     };
-                    on_status.call(format!("Imported {} Cloudflare calls.{skipped}", format_count(export.rows.len())));
+                    on_status.call(format!(
+                        "Imported {} Cloudflare calls.{skipped}",
+                        format_count(export.rows.len())
+                    ));
                     edge.set(Some(Arc::new(export)));
                 }
                 Err(e) => on_status.call(e),
@@ -391,15 +451,31 @@ fn ExportMenu(
             tz,
         };
         spawn(async move {
-            let (kind, ext) = if pdf { ("PDF", "pdf") } else { ("Excel", "xlsx") };
-            let stem = if pdf { "incident-report" } else { "affected-list" };
+            let (kind, ext) = if pdf {
+                ("PDF", "pdf")
+            } else {
+                ("Excel", "xlsx")
+            };
+            let stem = if pdf {
+                "incident-report"
+            } else {
+                "affected-list"
+            };
             let name = default_incident_file_name(stem, ext, &report.analysis.entries, report.tz);
-            let picked = rfd::AsyncFileDialog::new().add_filter(kind, &[ext]).set_file_name(&name).save_file().await;
+            let picked = rfd::AsyncFileDialog::new()
+                .add_filter(kind, &[ext])
+                .set_file_name(&name)
+                .save_file()
+                .await;
             let Some(file) = picked else { return };
             let path = file.path().to_path_buf();
             on_status.call("Writing the export…".into());
             let result = tokio::task::spawn_blocking(move || {
-                let done = if pdf { write_incident_pdf(&path, &report) } else { write_affected_xlsx(&path, &report) };
+                let done = if pdf {
+                    write_incident_pdf(&path, &report)
+                } else {
+                    write_affected_xlsx(&path, &report)
+                };
                 done.map(|_| path)
             })
             .await
@@ -442,7 +518,15 @@ fn MapCard(
     on_open: EventHandler<usize>,
     on_filter: EventHandler<LogFilters>,
 ) -> Element {
-    let InvestigateState { mut as_list, mut source, mut record, mut open_columns, mut selected, mut step, .. } = state;
+    let InvestigateState {
+        mut as_list,
+        mut source,
+        mut record,
+        mut open_columns,
+        mut selected,
+        mut step,
+        ..
+    } = state;
     let mut playing = use_signal(|| false);
     let total = map.read().boxes.len();
     let play = move |_| {
@@ -474,9 +558,16 @@ fn MapCard(
     let shown = step().unwrap_or(total).min(total);
     let caption = match shown {
         0 => "Before the first step".to_string(),
-        s => timeline.get(s - 1).map(|b| format!("{}  {}", style.time(b.first_ms), b.title)).unwrap_or_default(),
+        s => timeline
+            .get(s - 1)
+            .map(|b| format!("{}  {}", style.time(b.first_ms), b.title))
+            .unwrap_or_default(),
     };
-    let times: Vec<String> = m.boxes.iter().map(|b| style.range(b.first_ms, b.last_ms)).collect();
+    let times: Vec<String> = m
+        .boxes
+        .iter()
+        .map(|b| style.range(b.first_ms, b.last_ms))
+        .collect();
     let picked = selected().and_then(|id| m.boxes.iter().position(|b| b.id == id));
     let mut reset = move || {
         selected.set(None);
@@ -613,11 +704,17 @@ fn StepPanel(
     let mut limit = use_signal(|| ROWS);
     let m = map.read();
     let i = incident.read();
-    let Some(b) = m.boxes.get(at) else { return rsx! {} };
+    let Some(b) = m.boxes.get(at) else {
+        return rsx! {};
+    };
     let calls = &analysis.inv.calls;
     let members: HashSet<usize> = b.calls.iter().copied().collect();
-    let reasons: Vec<&Finding> =
-        i.findings.iter().filter(|f| f.calls.iter().any(|c| members.contains(c))).take(4).collect();
+    let reasons: Vec<&Finding> = i
+        .findings
+        .iter()
+        .filter(|f| f.calls.iter().any(|c| members.contains(c)))
+        .take(4)
+        .collect();
     let mut records: Vec<&Record> = b.calls.iter().flat_map(|&c| &calls[c].records).collect();
     records.sort();
     records.dedup();
@@ -650,7 +747,10 @@ fn StepPanel(
         (first, last) if first == last => first,
         (first, last) => format!("{first} to {last}"),
     };
-    let notes = b.source_key.as_ref().and_then(|k| i.sources.iter().find(|s| &s.key == k));
+    let notes = b
+        .source_key
+        .as_ref()
+        .and_then(|k| i.sources.iter().find(|s| &s.key == k));
     let show = {
         let label = format!("{}: {}", call_count(b.calls.len()), b.title);
         let filter = analysis.events_filter(label, &b.calls);
@@ -743,13 +843,26 @@ fn CallRow(analysis: Analysis, call: usize, style: Style, on_open: EventHandler<
         IpLink::Unknown => c
             .user
             .as_ref()
-            .map(|u| format!("User {}", if style.redact { mask_tail(u) } else { u.clone() }))
+            .map(|u| {
+                format!(
+                    "User {}",
+                    if style.redact {
+                        mask_tail(u)
+                    } else {
+                        u.clone()
+                    }
+                )
+            })
             .unwrap_or_else(|| "Address not logged".into()),
         IpLink::Ambiguous(ips) => format!("One of {} addresses", ips.len()),
         link => format!("{} ({})", link.ip().unwrap_or(""), link.label()),
     };
     let entry = c.entry;
-    let code = if c.status == 0 { "—".to_string() } else { c.status.to_string() };
+    let code = if c.status == 0 {
+        "—".to_string()
+    } else {
+        c.status.to_string()
+    };
     rsx! {
         li {
             button { class: "call-row", title: "Open this event", onclick: move |_| on_open.call(entry),
@@ -765,7 +878,11 @@ fn CallRow(analysis: Analysis, call: usize, style: Style, on_open: EventHandler<
 // ---- Review ----
 
 #[component]
-fn MarkControl(mark_key: String, state: InvestigateState, on_status: EventHandler<String>) -> Element {
+fn MarkControl(
+    mark_key: String,
+    state: InvestigateState,
+    on_status: EventHandler<String>,
+) -> Element {
     let mut marks = state.marks;
     let mark = marks.read().get(&mark_key);
     let mut save = move |change: &dyn Fn(&mut Marks)| {
@@ -905,7 +1022,9 @@ fn WeakSigns(
     }
     let name = |f: &Finding| {
         let source = analysis.inv.sources.iter().find(|s| s.key == f.source);
-        source.map(|s| source_name(&s.label, style.redact)).unwrap_or_default()
+        source
+            .map(|s| source_name(&s.label, style.redact))
+            .unwrap_or_default()
     };
     rsx! {
         div { class: "section-head",
@@ -949,7 +1068,14 @@ fn AffectedList(
     on_status: EventHandler<String>,
 ) -> Element {
     let mut limit = use_signal(|| ROWS);
-    let InvestigateState { mut impact, mut record, mut source, mut selected, marks, .. } = state;
+    let InvestigateState {
+        mut impact,
+        mut record,
+        mut source,
+        mut selected,
+        marks,
+        ..
+    } = state;
     let i = incident.read();
     let excluded = |a: &Affected| marks.read().is_excluded(&a.key);
     let rows: Vec<&Affected> = i
@@ -962,9 +1088,14 @@ fn AffectedList(
         .collect();
     let tabs = Impact::ALL.into_iter().map(Some).chain([None]);
     let count = |tab: Option<Impact>| {
-        i.affected.iter().filter(|a| tab.map_or(excluded(a), |t| a.impact == t && !excluded(a))).count()
+        i.affected
+            .iter()
+            .filter(|a| tab.map_or(excluded(a), |t| a.impact == t && !excluded(a)))
+            .count()
     };
-    let meaning = impact().map(Impact::meaning).unwrap_or("You marked these as legitimate or ruled out");
+    let meaning = impact()
+        .map(Impact::meaning)
+        .unwrap_or("You marked these as legitimate or ruled out");
     rsx! {
         div { class: "section-head", id: "affected",
             div {
@@ -1058,12 +1189,21 @@ fn Sources(
     let mut limit = use_signal(|| 20usize);
     let i = incident.read();
     let marks = state.marks.read();
-    let mut rows: Vec<_> =
-        analysis.inv.sources.iter().filter(|s| s.suspicious() || marks.verdict(&s.key).is_some()).collect();
+    let mut rows: Vec<_> = analysis
+        .inv
+        .sources
+        .iter()
+        .filter(|s| s.suspicious() || marks.verdict(&s.key).is_some())
+        .collect();
     rows.sort_by_key(|s| marks.is_excluded(&s.key));
     let signs = |key: &str| {
-        let titles: BTreeSet<&str> =
-            analysis.inv.findings.iter().filter(|f| f.source == key).map(|f| f.title.as_str()).collect();
+        let titles: BTreeSet<&str> = analysis
+            .inv
+            .findings
+            .iter()
+            .filter(|f| f.source == key)
+            .map(|f| f.title.as_str())
+            .collect();
         titles.into_iter().collect::<Vec<_>>().join(", ")
     };
     rsx! {
@@ -1126,7 +1266,12 @@ fn Addresses(
     let mut limit = use_signal(|| 20usize);
     let i = incident.read();
     let marks = state.marks.read();
-    let recorded = analysis.inv.calls.iter().filter(|c| matches!(c.ip, IpLink::Recorded(_))).count();
+    let recorded = analysis
+        .inv
+        .calls
+        .iter()
+        .filter(|c| matches!(c.ip, IpLink::Recorded(_)))
+        .count();
     // The sources already are the addresses.
     if recorded == analysis.inv.calls.len() {
         return rsx! {};
@@ -1222,7 +1367,10 @@ pub fn limits(incident: &Incident, matched: Option<MatchStats>) -> Vec<String> {
             ));
         }
     }
-    out.push("User IDs and roles read from tokens are not verified. A forged token can name anyone.".into());
+    out.push(
+        "User IDs and roles read from tokens are not verified. A forged token can name anyone."
+            .into(),
+    );
     out
 }
 

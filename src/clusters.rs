@@ -101,7 +101,10 @@ pub struct ErrorCluster {
 
 impl ErrorCluster {
     pub fn endpoint(&self) -> &str {
-        self.endpoints.first().map(|(e, _)| e.as_str()).unwrap_or("")
+        self.endpoints
+            .first()
+            .map(|(e, _)| e.as_str())
+            .unwrap_or("")
     }
 }
 
@@ -132,7 +135,10 @@ pub fn cluster_errors(entries: &[LogEntry], calls: &[Call]) -> Vec<ErrorCluster>
     let mut groups: BTreeMap<String, Vec<(String, Cause)>> = BTreeMap::new();
     for key in order {
         let cause = find_cause(entries, &requests[&key]);
-        groups.entry(cause.fingerprint()).or_default().push((key, cause));
+        groups
+            .entry(cause.fingerprint())
+            .or_default()
+            .push((key, cause));
     }
 
     let mut out: Vec<ErrorCluster> = groups
@@ -146,12 +152,16 @@ pub fn cluster_errors(entries: &[LogEntry], calls: &[Call]) -> Vec<ErrorCluster>
                 times.extend(time(cause.event));
                 affected.extend(by_request.get(key.as_str()).iter().flat_map(|c| &c.records));
             }
-            let mut endpoints: Vec<(String, usize)> =
-                endpoints.into_iter().map(|(e, n)| (e.to_string(), n)).collect();
+            let mut endpoints: Vec<(String, usize)> = endpoints
+                .into_iter()
+                .map(|(e, n)| (e.to_string(), n))
+                .collect();
             endpoints.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             times.sort_unstable();
-            let failed: Vec<&Call> =
-                members.iter().filter_map(|(key, _)| by_request.get(key.as_str()).copied()).collect();
+            let failed: Vec<&Call> = members
+                .iter()
+                .filter_map(|(key, _)| by_request.get(key.as_str()).copied())
+                .collect();
             let mut history = [0; HISTORY];
             for t in &times {
                 let slot = (t - start) * HISTORY as i64 / (end - start + 1).max(1);
@@ -180,7 +190,10 @@ pub fn cluster_errors(entries: &[LogEntry], calls: &[Call]) -> Vec<ErrorCluster>
         })
         .collect();
     out.sort_by(|a, b| {
-        b.count.cmp(&a.count).then(b.affected.cmp(&a.affected)).then(b.last_ms.cmp(&a.last_ms))
+        b.count
+            .cmp(&a.count)
+            .then(b.affected.cmp(&a.affected))
+            .then(b.last_ms.cmp(&a.last_ms))
     });
     out
 }
@@ -201,11 +214,19 @@ fn trend(times: &[i64], start: i64, end: i64) -> Trend {
     }
     if before == 0 {
         // Loading only a few minutes of logs would make everything look new.
-        return if span >= 10 * 60_000 { Trend::New } else { Trend::Ongoing };
+        return if span >= 10 * 60_000 {
+            Trend::New
+        } else {
+            Trend::Ongoing
+        };
     }
     let earlier_windows = ((span - window) as f64 / window.max(1) as f64).max(1.0);
     let usual = before as f64 / earlier_windows;
-    if recent >= 5 && recent as f64 >= usual * 3.0 { Trend::Spiking } else { Trend::Ongoing }
+    if recent >= 5 && recent as f64 >= usual * 3.0 {
+        Trend::Spiking
+    } else {
+        Trend::Ongoing
+    }
 }
 
 // ---- Finding the cause of one failed request ----
@@ -237,7 +258,10 @@ fn find_cause(entries: &[LogEntry], events: &[usize]) -> Cause {
     let mut best: Option<(u8, Cause)> = None;
     for &i in events {
         let entry = &entries[i];
-        let texts = [entry.exception.as_deref(), reported_exception(&entry.message)];
+        let texts = [
+            entry.exception.as_deref(),
+            reported_exception(&entry.message),
+        ];
         for text in texts.into_iter().flatten() {
             let (kind, message) = split_exception(text);
             let frame = own_frame(text);
@@ -245,7 +269,17 @@ fn find_cause(entries: &[LogEntry], events: &[usize]) -> Cause {
             let rank = 1 + 2 * u8::from(specific) + u8::from(frame.is_some());
             if best.as_ref().is_none_or(|(r, _)| rank > *r) {
                 let sql = is_sql(entry) || kind.contains("Sql");
-                best = Some((rank, Cause { event: i, kind, message, frame, endpoint: endpoint.clone(), sql }));
+                best = Some((
+                    rank,
+                    Cause {
+                        event: i,
+                        kind,
+                        message,
+                        frame,
+                        endpoint: endpoint.clone(),
+                        sql,
+                    },
+                ));
             }
         }
     }
@@ -260,7 +294,14 @@ fn find_cause(entries: &[LogEntry], events: &[usize]) -> Cause {
         } else {
             clean_message(entry.message.lines().next().unwrap_or(""))
         };
-        Cause { event: events[0], kind, message, frame: None, endpoint, sql: is_sql(entry) }
+        Cause {
+            event: events[0],
+            kind,
+            message,
+            frame: None,
+            endpoint,
+            sql: is_sql(entry),
+        }
     })
 }
 
@@ -281,7 +322,9 @@ fn reported_exception(text: &str) -> Option<&str> {
 
 /// Exception type and cleaned message. An inner exception says more than its wrapper.
 fn split_exception(text: &str) -> (String, String) {
-    let inner = text.rfind("---> ").map(|i| text[i + 5..].trim_start_matches(|c: char| c == '(' || c == ')'));
+    let inner = text
+        .rfind("---> ")
+        .map(|i| text[i + 5..].trim_start_matches(|c: char| c == '(' || c == ')'));
     let line = inner.unwrap_or(text).lines().next().unwrap_or("").trim();
     let line = &line[..line.find('<').filter(|i| *i > 0).unwrap_or(line.len())];
     let (kind, message) = line.split_once(':').unwrap_or((line, ""));
@@ -292,8 +335,22 @@ fn split_exception(text: &str) -> (String, String) {
 
 /// Words that announce a name from the code or database, as in `Parameter 'source'`.
 const NAME_WORDS: &[&str] = &[
-    "parameter", "property", "named", "type", "column", "table", "object", "procedure", "function",
-    "method", "field", "constraint", "index", "service", "class", "member",
+    "parameter",
+    "property",
+    "named",
+    "type",
+    "column",
+    "table",
+    "object",
+    "procedure",
+    "function",
+    "method",
+    "field",
+    "constraint",
+    "index",
+    "service",
+    "class",
+    "member",
 ];
 
 /// Remove values so the same problem gives the same text. Names stay, because they point at
@@ -303,13 +360,21 @@ fn clean_message(message: &str) -> String {
     let mut rest = message.trim();
     while let Some(open) = rest.find(['\'', '"']) {
         let quote = &rest[open..open + 1];
-        let Some(len) = rest[open + 1..].find(quote) else { break };
+        let Some(len) = rest[open + 1..].find(quote) else {
+            break;
+        };
         let value = &rest[open + 1..open + 1 + len];
-        let before = rest[..open].split_whitespace().last().unwrap_or("").to_ascii_lowercase();
+        let before = rest[..open]
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let name = !value.is_empty()
             && value.len() <= 80
             && NAME_WORDS.contains(&before.trim_start_matches('('))
-            && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '`'));
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '`'));
         out.push_str(&rest[..open]);
         if name && !(value.contains('@') && !value.starts_with('@')) {
             out.push_str(&rest[open..open + len + 2]);
@@ -339,9 +404,28 @@ fn clean_message(message: &str) -> String {
 }
 
 const FRAMEWORK: &[&str] = &[
-    "System.", "Microsoft.", "Newtonsoft.", "Serilog", "Dapper", "lambda_method", "Swashbuckle",
-    "RabbitMQ.", "MongoDB.", "Polly.", "AutoMapper", "MediatR", "FluentValidation", "StackExchange.",
-    "Hangfire", "Castle.", "Npgsql", "MySql", "Quartz", "Azure.", "Grpc.", "Interop.",
+    "System.",
+    "Microsoft.",
+    "Newtonsoft.",
+    "Serilog",
+    "Dapper",
+    "lambda_method",
+    "Swashbuckle",
+    "RabbitMQ.",
+    "MongoDB.",
+    "Polly.",
+    "AutoMapper",
+    "MediatR",
+    "FluentValidation",
+    "StackExchange.",
+    "Hangfire",
+    "Castle.",
+    "Npgsql",
+    "MySql",
+    "Quartz",
+    "Azure.",
+    "Grpc.",
+    "Interop.",
 ];
 
 /// First stack frame in your own code. Shared base classes only wrap the call that failed,
@@ -355,9 +439,16 @@ fn own_frame(text: &str) -> Option<String> {
         .map(tidy_frame)
         .collect();
     let wrapper = |f: &String| {
-        f.split('.').rev().nth(1).is_some_and(|class| class.starts_with("Base"))
+        f.split('.')
+            .rev()
+            .nth(1)
+            .is_some_and(|class| class.starts_with("Base"))
     };
-    frames.iter().find(|f| !wrapper(f)).or(frames.first()).cloned()
+    frames
+        .iter()
+        .find(|f| !wrapper(f))
+        .or(frames.first())
+        .cloned()
 }
 
 /// `Shop.Orders.<Load>d__5.MoveNext() in C:\\src\\Orders.cs:line 9` → `Shop.Orders.Load`
@@ -390,15 +481,27 @@ const NOTABLE: f64 = 0.25;
 const ENOUGH: usize = 3;
 
 fn compare(calls: &[Call], failed: &[&Call], endpoints: &[(String, usize)]) -> Comparison {
-    let Some((endpoint, _)) = endpoints.first() else { return Comparison::default() };
+    let Some((endpoint, _)) = endpoints.first() else {
+        return Comparison::default();
+    };
     let route = endpoint.to_ascii_lowercase();
-    let failed: Vec<&Call> = failed.iter().copied().filter(|c| c.route_key == route).collect();
-    let Some(method) = failed.first().map(|c| c.method.as_str()) else { return Comparison::default() };
+    let failed: Vec<&Call> = failed
+        .iter()
+        .copied()
+        .filter(|c| c.route_key == route)
+        .collect();
+    let Some(method) = failed.first().map(|c| c.method.as_str()) else {
+        return Comparison::default();
+    };
     let worked: Vec<&Call> = calls
         .iter()
         .filter(|c| c.ok() && c.route_key == route && c.method == method)
         .collect();
-    let mut out = Comparison { failed: failed.len(), worked: worked.len(), ..Default::default() };
+    let mut out = Comparison {
+        failed: failed.len(),
+        worked: worked.len(),
+        ..Default::default()
+    };
     if failed.len() < ENOUGH || worked.len() < ENOUGH {
         return out;
     }
@@ -422,7 +525,11 @@ fn compare(calls: &[Call], failed: &[&Call], endpoints: &[(String, usize)]) -> C
                 factors.push(Factor::Empty(name.clone()));
             }
             // One-off values such as IDs never explain a group of failures.
-            if call.attack.is_none() && !is_empty(value) && value.len() <= 60 && seen.insert(format!("value {name}={value}")) {
+            if call.attack.is_none()
+                && !is_empty(value)
+                && value.len() <= 60
+                && seen.insert(format!("value {name}={value}"))
+            {
                 factors.push(Factor::Value(name, value.clone()));
             }
         }
@@ -434,7 +541,11 @@ fn compare(calls: &[Call], failed: &[&Call], endpoints: &[(String, usize)]) -> C
         .into_iter()
         .map(|factor| {
             let (failed, worked) = (share(&failed, &factor), share(&worked, &factor));
-            Difference { factor, failed, worked }
+            Difference {
+                factor,
+                failed,
+                worked,
+            }
         })
         .filter(|d| d.failed - d.worked >= NOTABLE)
         .collect();
@@ -455,12 +566,18 @@ fn compare(calls: &[Call], failed: &[&Call], endpoints: &[(String, usize)]) -> C
 }
 
 fn is_empty(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "" | "null" | "undefined")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "null" | "undefined"
+    )
 }
 
 fn has_factor(call: &Call, factor: &Factor) -> bool {
     let param = |name: &str| {
-        call.params.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        call.params
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     };
     match factor {
         Factor::Server(server) => &call.server == server,
@@ -480,7 +597,11 @@ mod tests {
     use std::path::Path;
 
     fn event(minute: u32, request: &str, props: &str, message: &str, exception: &str) -> String {
-        let exception = if exception.is_empty() { String::new() } else { format!(",\"Exception\":{}", serde_json::json!(exception)) };
+        let exception = if exception.is_empty() {
+            String::new()
+        } else {
+            format!(",\"Exception\":{}", serde_json::json!(exception))
+        };
         format!(
             "{{\"Timestamp\":\"2026-01-05T{:02}:{:02}:00Z\",\"Level\":\"Error\",\"MessageTemplate\":{}{exception},\"Properties\":{{\"RequestId\":\"{request}\"{props}}}}}",
             minute / 60, minute % 60, serde_json::json!(message)
@@ -522,10 +643,19 @@ mod tests {
 
     #[test]
     fn base_class_wrappers_and_framework_frames_are_skipped() {
-        assert_eq!(own_frame(GENERIC).as_deref(), Some("Shop.Api.OrdersController.List"));
+        assert_eq!(
+            own_frame(GENERIC).as_deref(),
+            Some("Shop.Api.OrdersController.List")
+        );
         assert_eq!(own_frame("x\n at System.A.B()"), None);
-        assert_eq!(tidy_frame("Shop.Orders.<Load>d__5.MoveNext() in C:\\a.cs:line 9"), "Shop.Orders.Load");
-        assert_eq!(tidy_frame("Shop.Orders.Load[T](Int32 id)"), "Shop.Orders.Load");
+        assert_eq!(
+            tidy_frame("Shop.Orders.<Load>d__5.MoveNext() in C:\\a.cs:line 9"),
+            "Shop.Orders.Load"
+        );
+        assert_eq!(
+            tidy_frame("Shop.Orders.Load[T](Int32 id)"),
+            "Shop.Orders.Load"
+        );
     }
 
     #[test]
@@ -535,47 +665,88 @@ mod tests {
             "Order 'B-9 x' was not found for joe@example.com after 12 tries",
         ];
         assert_eq!(clean_message(same[0]), clean_message(same[1]));
-        assert_eq!(clean_message(same[0]), "Order … was not found for … after # tries");
-        assert_eq!(clean_message("at position 5 in 'x' or 'a'='a'"), clean_message("at position 19 in 'zz' or '1'='1'"));
-        assert_ne!(clean_message("Parameter 'source'"), clean_message("Parameter 'userId'"));
+        assert_eq!(
+            clean_message(same[0]),
+            "Order … was not found for … after # tries"
+        );
+        assert_eq!(
+            clean_message("at position 5 in 'x' or 'a'='a'"),
+            clean_message("at position 19 in 'zz' or '1'='1'")
+        );
+        assert_ne!(
+            clean_message("Parameter 'source'"),
+            clean_message("Parameter 'userId'")
+        );
         assert_eq!(clean_message("'jane@example.com'."), "");
     }
 
     #[test]
     fn inner_exception_is_the_cause() {
         let text = "System.AggregateException: One or more errors ---> Shop.StockException (0x80): Out of stock\n at Shop.Stock.Take()";
-        assert_eq!(split_exception(text), ("Shop.StockException".into(), "Out of stock".into()));
+        assert_eq!(
+            split_exception(text),
+            ("Shop.StockException".into(), "Out of stock".into())
+        );
     }
 
     #[test]
     fn finds_what_failed_calls_have_in_common() {
         let mut lines = Vec::new();
         for n in 0..10 {
-            lines.push(http(n, &format!("ok{n}"), &format!("?customer={n}&page=1"), 200, if n % 2 == 0 { "web1" } else { "web2" }));
-            lines.push(http(n + 20, &format!("bad{n}"), "?customer=&page=1", 500, "web2"));
+            lines.push(http(
+                n,
+                &format!("ok{n}"),
+                &format!("?customer={n}&page=1"),
+                200,
+                if n % 2 == 0 { "web1" } else { "web2" },
+            ));
+            lines.push(http(
+                n + 20,
+                &format!("bad{n}"),
+                "?customer=&page=1",
+                500,
+                "web2",
+            ));
         }
         let found = clusters(&lines);
         let c = &found[0].comparison;
         assert_eq!((c.failed, c.worked), (10, 10));
         assert_eq!(c.differences[0].factor, Factor::Empty("customer".into()));
-        assert!(c.differences.iter().any(|d| d.factor == Factor::Server("web2".into()) && d.worked == 0.5));
-        assert!(!c.differences.iter().any(|d| matches!(d.factor, Factor::Value(..))));
+        assert!(c
+            .differences
+            .iter()
+            .any(|d| d.factor == Factor::Server("web2".into()) && d.worked == 0.5));
+        assert!(!c
+            .differences
+            .iter()
+            .any(|d| matches!(d.factor, Factor::Value(..))));
     }
 
     #[test]
     fn trends_compare_the_last_hour_with_before() {
         let end = 10 * HOUR;
-        let at = |hours: &[f64]| hours.iter().map(|h| (h * HOUR as f64) as i64).collect::<Vec<_>>();
+        let at = |hours: &[f64]| {
+            hours
+                .iter()
+                .map(|h| (h * HOUR as f64) as i64)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(trend(&at(&[9.2, 9.8]), 0, end), Trend::New);
         assert_eq!(trend(&at(&[1.0, 2.0]), 0, end), Trend::Quiet);
         assert_eq!(trend(&at(&[1.0, 5.0, 9.5]), 0, end), Trend::Ongoing);
-        assert_eq!(trend(&at(&[1.0, 9.1, 9.2, 9.3, 9.4, 9.5]), 0, end), Trend::Spiking);
+        assert_eq!(
+            trend(&at(&[1.0, 9.1, 9.2, 9.3, 9.4, 9.5]), 0, end),
+            Trend::Spiking
+        );
         assert_eq!(trend(&at(&[0.01]), 0, HOUR / 60), Trend::Quiet);
     }
 
     #[test]
     fn failures_without_an_exception_group_by_endpoint() {
-        let found = clusters(&[http(0, "a", "", 500, "web1"), http(1, "b", "?x=1", 500, "web1")]);
+        let found = clusters(&[
+            http(0, "a", "", 500, "web1"),
+            http(1, "b", "?x=1", 500, "web1"),
+        ]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].exception_type, "HTTP 500, no exception logged");
     }
@@ -590,13 +761,37 @@ mod tests {
         let calls = collect_calls(&entries);
         let started = std::time::Instant::now();
         let found = cluster_errors(&entries, &calls);
-        println!("groups {} | requests {} | events {} | {:?}", found.len(), found.iter().map(|c| c.count).sum::<usize>(), found.iter().map(|c| c.events).sum::<usize>(), started.elapsed());
+        println!(
+            "groups {} | requests {} | events {} | {:?}",
+            found.len(),
+            found.iter().map(|c| c.count).sum::<usize>(),
+            found.iter().map(|c| c.events).sum::<usize>(),
+            started.elapsed()
+        );
         for c in found.iter().take(12) {
-            let factors: Vec<String> = c.comparison.differences.iter().map(|d| {
-                let name = match &d.factor { Factor::Value(n, _) => format!("Value({n})"), f => format!("{f:?}") };
-                format!("{name} {:.0}%/{:.0}%", d.failed * 100.0, d.worked * 100.0)
-            }).collect();
-            println!("{} {:?} {} | {} | {} | {} endpoints | {}/{} {factors:?}", c.count, c.trend, c.exception_type, c.message.chars().take(70).collect::<String>(), c.frame, c.endpoints.len(), c.comparison.failed, c.comparison.worked);
+            let factors: Vec<String> = c
+                .comparison
+                .differences
+                .iter()
+                .map(|d| {
+                    let name = match &d.factor {
+                        Factor::Value(n, _) => format!("Value({n})"),
+                        f => format!("{f:?}"),
+                    };
+                    format!("{name} {:.0}%/{:.0}%", d.failed * 100.0, d.worked * 100.0)
+                })
+                .collect();
+            println!(
+                "{} {:?} {} | {} | {} | {} endpoints | {}/{} {factors:?}",
+                c.count,
+                c.trend,
+                c.exception_type,
+                c.message.chars().take(70).collect::<String>(),
+                c.frame,
+                c.endpoints.len(),
+                c.comparison.failed,
+                c.comparison.worked
+            );
         }
     }
 }

@@ -160,7 +160,11 @@ fn pick_files(files: &[PathBuf], setup: &LogSetup, today: NaiveDate) -> (Vec<Pat
                 pick_latest_day(files)
             } else {
                 picked.sort();
-                let label = format!("{} → {}", start.format("%Y-%m-%d"), today.format("%Y-%m-%d"));
+                let label = format!(
+                    "{} → {}",
+                    start.format("%Y-%m-%d"),
+                    today.format("%Y-%m-%d")
+                );
                 (picked, label)
             }
         }
@@ -201,7 +205,11 @@ fn pick_latest_day(files: &[PathBuf]) -> (Vec<PathBuf>, String) {
     pick_newest_mtime_day(files)
 }
 
-fn pick_dates(files: &[PathBuf], dates: &[NaiveDate], label_day: NaiveDate) -> (Vec<PathBuf>, String) {
+fn pick_dates(
+    files: &[PathBuf],
+    dates: &[NaiveDate],
+    label_day: NaiveDate,
+) -> (Vec<PathBuf>, String) {
     let wanted: Vec<NaiveDate> = dates.to_vec();
     let mut picked: Vec<PathBuf> = files
         .iter()
@@ -212,7 +220,11 @@ fn pick_dates(files: &[PathBuf], dates: &[NaiveDate], label_day: NaiveDate) -> (
     (picked, label_day.format("%Y-%m-%d").to_string())
 }
 
-fn pick_dates_in_range(files: &[PathBuf], start: NaiveDate, end: NaiveDate) -> (Vec<PathBuf>, String) {
+fn pick_dates_in_range(
+    files: &[PathBuf],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> (Vec<PathBuf>, String) {
     let mut picked: Vec<PathBuf> = files
         .iter()
         .filter(|p| date_from_path(p).is_some_and(|d| d >= start && d <= end))
@@ -447,7 +459,8 @@ mod tests {
         assert!(preview.error.is_none(), "{:?}", preview.error);
         assert!(!preview.files.is_empty());
         assert!(preview.files.iter().all(|p| {
-            date_from_path(p).map(|d| d.format("%Y-%m-%d").to_string()) == Some(preview.day_label.clone())
+            date_from_path(p).map(|d| d.format("%Y-%m-%d").to_string())
+                == Some(preview.day_label.clone())
         }));
     }
 

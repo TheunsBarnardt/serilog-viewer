@@ -113,7 +113,12 @@ fn tokenize_pretty_json(s: &str) -> Vec<JsonToken> {
                     i += 1;
                     while i < bytes.len() {
                         let ch = bytes[i] as char;
-                        if ch.is_ascii_digit() || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-'
+                        if ch.is_ascii_digit()
+                            || ch == '.'
+                            || ch == 'e'
+                            || ch == 'E'
+                            || ch == '+'
+                            || ch == '-'
                         {
                             i += 1;
                         } else {
@@ -163,10 +168,7 @@ fn read_string(s: &str, start: usize) -> (String, usize) {
 
 /// Split `text` into (is_hit, slice) runs for a case-insensitive search needle.
 pub fn split_search_hits(text: &str, needle: &str) -> Vec<(bool, String)> {
-    let literal = needle
-        .trim()
-        .replace('*', "")
-        .replace('?', "");
+    let literal = needle.trim().replace('*', "").replace('?', "");
     if literal.is_empty() {
         return vec![(false, text.to_string())];
     }
@@ -215,13 +217,17 @@ mod tests {
     #[test]
     fn splits_search_hits() {
         let parts = split_search_hits("TokenAuthenticate failed", "auth");
-        assert!(parts.iter().any(|(hit, slice)| *hit && slice.eq_ignore_ascii_case("Auth")));
+        assert!(parts
+            .iter()
+            .any(|(hit, slice)| *hit && slice.eq_ignore_ascii_case("Auth")));
     }
 
     #[test]
     fn highlights_keys_and_strings() {
         let tokens = highlight_json(&json!({"Level":"Error","Feed":6460}));
-        assert!(tokens.iter().any(|t| t.kind == JsonTokenKind::Key && t.text.contains("Level")));
+        assert!(tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Key && t.text.contains("Level")));
         assert!(tokens
             .iter()
             .any(|t| t.kind == JsonTokenKind::String && t.text.contains("Error")));
@@ -234,7 +240,9 @@ mod tests {
     fn highlights_already_pretty_json() {
         let pretty = "{\n  \"Level\": \"Error\"\n}";
         let tokens = highlight_pretty_json(pretty);
-        assert!(tokens.iter().any(|t| t.kind == JsonTokenKind::Key && t.text.contains("Level")));
+        assert!(tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Key && t.text.contains("Level")));
         assert!(tokens
             .iter()
             .any(|t| t.kind == JsonTokenKind::String && t.text.contains("Error")));
