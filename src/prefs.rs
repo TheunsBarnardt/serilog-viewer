@@ -221,7 +221,7 @@ pub struct LogSetup {
     pub decrypt_key: String,
     /// Where older versions kept the key. Read once and never written again.
     #[serde(default, rename = "mongo", skip_serializing)]
-    pub(crate) old_mongo: OldMongoSource,
+    pub(crate) old_mongo: Option<OldMongoSource>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -243,17 +243,21 @@ impl Default for LogSetup {
             load_date: None,
             last_n_days: 3,
             decrypt_key: String::new(),
-            old_mongo: OldMongoSource::default(),
+            old_mongo: None,
         }
     }
 }
 
 impl LogSetup {
-    fn keep_old_key(&mut self) {
-        let old = std::mem::take(&mut self.old_mongo).decrypt_key;
+    /// Remove the old settings, keeping their key. False when there were none.
+    fn drop_old_mongo(&mut self) -> bool {
+        let Some(old) = self.old_mongo.take() else {
+            return false;
+        };
         if self.decrypt_key.is_empty() {
-            self.decrypt_key = old;
+            self.decrypt_key = old.decrypt_key;
         }
+        true
     }
 
     pub fn enabled_sources(&self) -> impl Iterator<Item = &LogSource> {
@@ -348,16 +352,32 @@ pub fn load_ui_prefs() -> UiPrefs {
     };
     match fs::read_to_string(&path) {
         Ok(text) => {
-            let mut prefs: UiPrefs = serde_json::from_str(&text).unwrap_or_default();
-            // Seed editable defaults once when the field was absent (older prefs files).
-            if prefs.watch_rules.is_none() {
-                prefs.watch_rules = Some(default_watch_rules());
+            let (prefs, changed) = parse_ui_prefs(&text);
+            if changed {
                 save_ui_prefs(&prefs);
             }
             prefs
         }
         Err(_) => UiPrefs::default(),
     }
+}
+
+/// Prefs from a saved file, and whether an older file was updated and must be saved again.
+fn parse_ui_prefs(text: &str) -> (UiPrefs, bool) {
+    let Ok(mut prefs) = serde_json::from_str::<UiPrefs>(text) else {
+        return (UiPrefs::default(), false);
+    };
+    let mut changed = false;
+    // Seed editable defaults once when the field was absent.
+    if prefs.watch_rules.is_none() {
+        prefs.watch_rules = Some(default_watch_rules());
+        changed = true;
+    }
+    // Every save starts from these prefs, so the key has to move before anything is saved.
+    if let Some(setup) = prefs.log_setup.as_mut() {
+        changed |= setup.drop_old_mongo();
+    }
+    (prefs, changed)
 }
 
 /// Watch rules from prefs (always a concrete list; never panics).
@@ -420,9 +440,7 @@ pub fn save_pinned_analytics_endpoints(keys: &[String]) {
 }
 
 pub fn load_log_setup() -> LogSetup {
-    let mut setup = load_ui_prefs().log_setup.unwrap_or_default();
-    setup.keep_old_key();
-    setup
+    load_ui_prefs().log_setup.unwrap_or_default()
 }
 
 pub fn save_log_setup(setup: &LogSetup) {
@@ -563,14 +581,14 @@ mod tests {
 
     #[test]
     fn decrypt_key_moves_out_of_the_old_mongo_settings() {
-        let mut setup: LogSetup = serde_json::from_str(
-            r#"{"mongo":{"enabled":true,"connection_string":"mongodb://u:p@host","decrypt_key":"abc"}}"#,
-        )
-        .unwrap();
-        setup.keep_old_key();
-        assert_eq!(setup.decrypt_key, "abc");
-        let saved = serde_json::to_string(&setup).unwrap();
+        let (prefs, changed) = parse_ui_prefs(
+            r#"{"watch_rules":[],"log_setup":{"mongo":{"enabled":true,"connection_string":"mongodb://u:p@host","decrypt_key":"abc"}}}"#,
+        );
+        assert!(changed);
+        assert_eq!(prefs.log_setup.as_ref().unwrap().decrypt_key, "abc");
+        let saved = serde_json::to_string(&prefs).unwrap();
         assert!(saved.contains("abc") && !saved.contains("mongo"));
+        assert!(!parse_ui_prefs(&saved).1);
     }
 
     #[test]
