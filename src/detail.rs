@@ -566,6 +566,18 @@ fn StepDrawer(
     let query_params = parse_query_params(&entry.query_string().unwrap_or_default());
     let trace_id = entry.correlation_id().unwrap_or("—").to_string();
     let request_id = entry.request_id().unwrap_or("").to_string();
+    let shown = |value: Option<&str>| match value {
+        Some(v) if redact => redact_text(v),
+        Some(v) => v.to_string(),
+        None => String::new(),
+    };
+    let client_ip = shown(entry.source_ip());
+    let client_ip = if client_ip.is_empty() {
+        "Not recorded".to_string()
+    } else {
+        client_ip
+    };
+    let server = shown(entry.server_name());
     let source = entry.source_label();
     let context = entry
         .source_context()
@@ -656,6 +668,16 @@ fn StepDrawer(
                                     }
                                 }
                             }
+                        }
+                    }
+                    div { class: "meta-row",
+                        span { class: "meta-key", "Client IP" }
+                        code { class: "meta-code", "{client_ip}" }
+                    }
+                    if !server.is_empty() {
+                        div { class: "meta-row",
+                            span { class: "meta-key", "Server" }
+                            span { "{server}" }
                         }
                     }
                     div { class: "meta-row",

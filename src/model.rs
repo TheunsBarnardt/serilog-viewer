@@ -328,19 +328,45 @@ impl LogEntry {
         .or_else(|| self.request_id())
     }
 
+    /// The caller's address. Behind a proxy the logged `ClientIp` can be the proxy's own,
+    /// so the forwarding headers come first.
     pub fn source_ip(&self) -> Option<&str> {
-        prop_str(
-            &self.properties,
-            &[
-                "SourceIp",
-                "SourceIP",
-                "ClientIP",
-                "ClientIp",
-                "RemoteIpAddress",
-                "ConnectionRemoteIpAddress",
-                "ClientAddress",
-            ],
-        )
+        self.forwarded_ip().or_else(|| {
+            prop_str(
+                &self.properties,
+                &[
+                    "SourceIp",
+                    "SourceIP",
+                    "ClientIP",
+                    "ClientIp",
+                    "RemoteIpAddress",
+                    "ConnectionRemoteIpAddress",
+                    "ClientAddress",
+                ],
+            )
+            // The API's Serilog sink stores string properties with their quotes.
+            .map(|s| s.trim_matches('"'))
+        })
+    }
+
+    fn forwarded_ip(&self) -> Option<&str> {
+        let headers = self
+            .properties
+            .get("RequestHeaders")
+            .and_then(Value::as_object);
+        let header = |name: &str| {
+            let (_, value) = headers?.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?;
+            value.as_str().or_else(|| value.get(0)?.as_str())
+        };
+        header("CF-Connecting-IP")
+            .and_then(first_ip)
+            .or_else(|| header("True-Client-IP").and_then(first_ip))
+            .or_else(|| header("X-Forwarded-For").and_then(first_ip))
+            .or_else(|| prop_str(&self.properties, &["ForwardedFor"]).and_then(first_ip))
+    }
+
+    pub fn server_name(&self) -> Option<&str> {
+        prop_str(&self.properties, &["Server", "MachineName"]).map(|s| s.trim_matches('"'))
     }
 
     /// Edge / CDN status when present; falls back to StatusCode.
@@ -585,6 +611,19 @@ fn prop_str<'a>(props: &'a BTreeMap<String, Value>, keys: &[&str]) -> Option<&'a
         }
     }
     None
+}
+
+/// First address of an `X-Forwarded-For` style list, without the port some proxies add.
+fn first_ip(list: &str) -> Option<&str> {
+    let first = list.trim_matches('"').split(',').next()?.trim();
+    let bare = if let Some(rest) = first.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if first.matches(':').count() == 1 {
+        first.split(':').next()?
+    } else {
+        first
+    };
+    bare.parse::<std::net::IpAddr>().ok().map(|_| bare)
 }
 
 fn prop_i64(props: &BTreeMap<String, Value>, keys: &[&str]) -> Option<i64> {

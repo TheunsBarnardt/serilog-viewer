@@ -1,5 +1,7 @@
 'use strict';
 
+const { describeError } = require('./describe-error');
+
 const DEFAULT_URL = 'http://127.0.0.1:4319';
 
 let activeTraceId = randomTraceId();
@@ -56,7 +58,7 @@ function emit(level, message, properties, error) {
     properties || {}
   );
   if (error) {
-    event['@x'] = error && error.stack ? error.stack : String(error);
+    event['@x'] = describeError(error);
     event.Exception = event['@x'];
   }
   if (isCollectorUrl(event.Path || event.RequestPath || event.Url || '', collectorUrl)) {
@@ -107,4 +109,5 @@ module.exports = {
   currentTraceId,
   startTrace,
   isCollectorUrl,
+  describeError,
 };

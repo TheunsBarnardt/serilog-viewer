@@ -823,8 +823,46 @@ fn finish_entry(
         raw_line,
         search_blob: String::new(),
     };
+    show_client_ip(&mut entry);
+    explain_lost_exception(&mut entry);
     entry.fill_cached_fields();
     entry
+}
+
+/// Make the ClientIp column the caller, and keep a logged proxy address as ProxyIp.
+fn show_client_ip(entry: &mut LogEntry) {
+    let Some(ip) = entry.source_ip().map(str::to_string) else {
+        return;
+    };
+    let logged = entry
+        .properties
+        .get("ClientIp")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_matches('"').to_string());
+    if let Some(proxy) = logged.filter(|s| !s.is_empty() && *s != ip) {
+        entry
+            .properties
+            .entry("ProxyIp".into())
+            .or_insert_with(|| json!(proxy));
+    }
+    entry.properties.insert("ClientIp".into(), json!(ip));
+}
+
+/// Older browser loggers stored `[object Object]` instead of the error. The original text
+/// is gone, so show what the event still says about the failure.
+fn explain_lost_exception(entry: &mut LogEntry) {
+    if entry.exception.as_deref().map(str::trim) != Some("[object Object]") {
+        return;
+    }
+    let status = match entry.status_code() {
+        Some(0) => "no response from the server, ".to_string(),
+        Some(code) => format!("HTTP {code}, "),
+        None => String::new(),
+    };
+    entry.exception = Some(format!(
+        "Error details were not recorded: {status}{}",
+        entry.message
+    ));
 }
 
 fn apply_collection_defaults(
@@ -1445,6 +1483,62 @@ mod tests {
         assert_eq!(entry.status_code(), Some(200));
         assert_eq!(entry.trace_id.as_deref(), Some("00-abc"));
         assert!((entry.elapsed_ms().unwrap() - 11.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn client_ip_is_the_caller_and_the_proxy_is_kept() {
+        let map = |doc: Value| {
+            map_document(
+                "api_requests",
+                "BlackboxLogs",
+                &doc,
+                origin("api_requests"),
+                0,
+            )
+            .unwrap()
+        };
+        let cloudflare = map(json!({
+            "ClientIp": "172.68.0.1",
+            "ForwardedFor": "198.51.100.1",
+            "RequestHeaders": { "cf-connecting-ip": "203.0.113.5" }
+        }));
+        assert_eq!(cloudflare.source_ip(), Some("203.0.113.5"));
+        assert_eq!(cloudflare.properties["ClientIp"], "203.0.113.5");
+        assert_eq!(cloudflare.properties["ProxyIp"], "172.68.0.1");
+
+        let forwarded =
+            map(json!({ "ClientIp": "10.0.0.4", "ForwardedFor": "203.0.113.5:51000, 172.68.0.1" }));
+        assert_eq!(forwarded.source_ip(), Some("203.0.113.5"));
+
+        let quoted = map(json!({ "Properties": { "ClientIp": "\"203.0.113.5\"" } }));
+        assert_eq!(quoted.properties["ClientIp"], "203.0.113.5");
+        assert!(!quoted.properties.contains_key("ProxyIp"));
+
+        let server_only = map(json!({ "Server": "WEB01" }));
+        assert_eq!(server_only.source_ip(), None);
+        assert_eq!(server_only.server_name(), Some("WEB01"));
+    }
+
+    #[test]
+    fn lost_browser_exception_says_what_is_known() {
+        let entry = map_document(
+            "api_exceptions",
+            "BlackboxLogs",
+            &json!({
+                "Severity": "Error",
+                "Message": "HTTP POST /Auth/Account/Login",
+                "StatusCode": 503,
+                "Exception": "[object Object]"
+            }),
+            origin("api_exceptions"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            entry.exception.as_deref(),
+            Some("Error details were not recorded: HTTP 503, HTTP POST /Auth/Account/Login")
+        );
+        assert!(entry.raw_line.contains("[object Object]"));
     }
 
     #[test]

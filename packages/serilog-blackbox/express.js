@@ -1,6 +1,18 @@
 'use strict';
 
+const { isIP } = require('node:net');
 const { createLogger, startTrace, currentTraceId, isCollectorUrl } = require('./index');
+
+/** The caller's address. Behind a proxy `req.ip` is the proxy, so read its headers first. */
+function clientIp(req) {
+  const headers = req.headers || {};
+  for (const name of ['cf-connecting-ip', 'true-client-ip', 'x-forwarded-for']) {
+    const first = String(headers[name] || '').split(',')[0].trim();
+    const address = first.replace(/^\[([^\]]+)\](:\d+)?$/, '$1').replace(/^(\d+(?:\.\d+){3}):\d+$/, '$1');
+    if (isIP(address)) return address.replace(/^::ffff:(?=\d+\.)/i, '');
+  }
+  return req.ip ? String(req.ip).replace(/^::ffff:(?=\d+\.)/i, '') : undefined;
+}
 
 function blackbox(opts) {
   const log = createLogger(opts);
@@ -38,11 +50,12 @@ function blackbox(opts) {
         DurationMs: Date.now() - started,
         RequestBody: typeof req.body === 'string' ? req.body : req.body ? JSON.stringify(req.body) : undefined,
         ResponseBody: Buffer.concat(chunks).toString('utf8'),
-        ClientIp: req.ip,
+        ClientIp: clientIp(req),
+        ForwardedFor: req.headers['x-forwarded-for'],
       });
     });
     next();
   };
 }
 
-module.exports = { blackbox };
+module.exports = { blackbox, clientIp };

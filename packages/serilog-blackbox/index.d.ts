@@ -16,3 +16,4 @@ export function createLogger(options: BlackboxOptions): Logger;
 export function currentTraceId(): string;
 export function startTrace(traceparent?: string): string;
 export function isCollectorUrl(url: string, collectorUrl?: string): boolean;
+export function describeError(error: unknown): string;

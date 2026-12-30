@@ -71,7 +71,8 @@ public sealed class BlackboxHttpCaptureMiddleware
                     .ForContext("Query", context.Request.QueryString.Value)
                     .ForContext("StatusCode", context.Response.StatusCode)
                     .ForContext("DurationMs", Stopwatch.GetElapsedTime(started).TotalMilliseconds)
-                    .ForContext("ClientIp", context.Connection.RemoteIpAddress?.ToString())
+                    .ForContext("ClientIp", ClientAddress.Resolve(context))
+                    .ForContext("ForwardedFor", context.Request.Headers["X-Forwarded-For"].ToString())
                     .ForContext("RequestBody", requestBody)
                     .ForContext("EventCategory", error is null ? "api_request" : "exception");
 
