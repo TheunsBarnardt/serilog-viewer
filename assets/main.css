@@ -4016,12 +4016,6 @@ button.badge.level-filter-btn.active {
   flex: 1 1 22rem;
 }
 
-.setup-mongo .status-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
-
 .setup-preview-line {
   margin: 0;
   font-size: 0.8rem;

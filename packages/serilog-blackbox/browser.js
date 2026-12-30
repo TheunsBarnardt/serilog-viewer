@@ -4,7 +4,6 @@ const core = require('./index');
 
 function installBrowser(opts) {
   const log = core.createLogger(opts);
-  const collectorUrl = (opts && opts.collectorUrl) || 'http://127.0.0.1:4319';
   if (typeof window === 'undefined') return log;
 
   window.addEventListener('error', (event) => {
@@ -17,7 +16,7 @@ function installBrowser(opts) {
   const originalFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
     const url = typeof input === 'string' ? input : input && input.url;
-    if (core.isCollectorUrl(url, collectorUrl)) {
+    if (core.isBlackboxUrl(url)) {
       return originalFetch(input, init);
     }
     const headers = new Headers((init && init.headers) || (input && input.headers) || {});

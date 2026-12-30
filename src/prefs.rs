@@ -161,97 +161,6 @@ pub struct LogSource {
     pub enabled: bool,
 }
 
-pub const BLACKBOX_COLLECTIONS: &[&str] = &[
-    "api_requests",
-    "api_exceptions",
-    "database_operations",
-    "security_events",
-    "performance_metrics",
-];
-
-/// Read-only MongoDB source for BlackboxLogs.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MongoSource {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_mongo_uri")]
-    pub connection_string: String,
-    #[serde(default = "default_mongo_database")]
-    pub database: String,
-    #[serde(default = "default_mongo_collections")]
-    pub collections: Vec<String>,
-    #[serde(default)]
-    pub tls: bool,
-    #[serde(default = "default_mongo_cap")]
-    pub max_docs_per_collection: usize,
-    /// Optional server-side TenantId filter.
-    #[serde(default)]
-    pub tenant_id: String,
-    /// Optional server-side UserId filter.
-    #[serde(default)]
-    pub user_id: String,
-    /// Optional server-side Severity / Level filter.
-    #[serde(default)]
-    pub severity: String,
-    /// Base64 AES-256-GCM key matching Blackbox__Encryption__Key.
-    #[serde(default = "default_decrypt_key")]
-    pub decrypt_key: String,
-}
-
-fn default_mongo_uri() -> String {
-    "mongodb://localhost:27017".into()
-}
-
-fn default_mongo_database() -> String {
-    "BlackboxLogs".into()
-}
-
-fn default_mongo_collections() -> Vec<String> {
-    BLACKBOX_COLLECTIONS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
-}
-
-fn default_mongo_cap() -> usize {
-    50_000
-}
-
-fn default_decrypt_key() -> String {
-    "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=".into()
-}
-
-impl Default for MongoSource {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            connection_string: default_mongo_uri(),
-            database: default_mongo_database(),
-            collections: default_mongo_collections(),
-            tls: false,
-            max_docs_per_collection: default_mongo_cap(),
-            tenant_id: String::new(),
-            user_id: String::new(),
-            severity: String::new(),
-            decrypt_key: default_decrypt_key(),
-        }
-    }
-}
-
-impl MongoSource {
-    pub fn enabled_collections(&self) -> Vec<&str> {
-        let names: Vec<&str> = if self.collections.is_empty() {
-            BLACKBOX_COLLECTIONS.to_vec()
-        } else {
-            self.collections.iter().map(String::as_str).collect()
-        };
-        names
-            .into_iter()
-            .filter(|name| BLACKBOX_COLLECTIONS.contains(name) || !name.is_empty())
-            .collect()
-    }
-}
-
 /// Which files to pick from each preset folder.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -307,9 +216,18 @@ pub struct LogSetup {
     pub load_date: Option<String>,
     #[serde(default = "default_last_n_days")]
     pub last_n_days: u32,
-    /// Optional Blackbox MongoDB source. Disabled until the user enables it in Setup.
+    /// Base64 AES-256-GCM key for encrypted log fields. Matches `Blackbox__Encryption__Key`.
     #[serde(default)]
-    pub mongo: MongoSource,
+    pub decrypt_key: String,
+    /// Where older versions kept the key. Read once and never written again.
+    #[serde(default, rename = "mongo", skip_serializing)]
+    pub(crate) old_mongo: OldMongoSource,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub(crate) struct OldMongoSource {
+    #[serde(default)]
+    decrypt_key: String,
 }
 
 fn default_last_n_days() -> u32 {
@@ -324,18 +242,26 @@ impl Default for LogSetup {
             period: LoadPeriod::LatestDay,
             load_date: None,
             last_n_days: 3,
-            mongo: MongoSource::default(),
+            decrypt_key: String::new(),
+            old_mongo: OldMongoSource::default(),
         }
     }
 }
 
 impl LogSetup {
+    fn keep_old_key(&mut self) {
+        let old = std::mem::take(&mut self.old_mongo).decrypt_key;
+        if self.decrypt_key.is_empty() {
+            self.decrypt_key = old;
+        }
+    }
+
     pub fn enabled_sources(&self) -> impl Iterator<Item = &LogSource> {
         self.sources.iter().filter(|s| s.enabled)
     }
 
     pub fn has_enabled_sources(&self) -> bool {
-        self.sources.iter().any(|s| s.enabled) || self.mongo.enabled
+        self.sources.iter().any(|s| s.enabled)
     }
 
     pub fn last_n_days_clamped(&self) -> u32 {
@@ -357,7 +283,7 @@ impl LogSetup {
         }
     }
 
-    /// Load one calendar day from the preset folders and MongoDB.
+    /// Load one calendar day from the preset folders.
     pub fn set_selected_day(&mut self, day: NaiveDate, today: NaiveDate) {
         self.load_date = Some(day.format("%Y-%m-%d").to_string());
         self.period = if day == today {
@@ -494,10 +420,13 @@ pub fn save_pinned_analytics_endpoints(keys: &[String]) {
 }
 
 pub fn load_log_setup() -> LogSetup {
-    load_ui_prefs().log_setup.unwrap_or_default()
+    let mut setup = load_ui_prefs().log_setup.unwrap_or_default();
+    setup.keep_old_key();
+    setup
 }
 
 pub fn save_log_setup(setup: &LogSetup) {
+    crate::blackbox_crypto::set_decrypt_key(&setup.decrypt_key);
     let mut prefs = load_ui_prefs();
     prefs.log_setup = Some(setup.clone());
     save_ui_prefs(&prefs);
@@ -630,6 +559,18 @@ mod tests {
         let rule = &prefs.watch_rules.unwrap()[0];
         assert!(rule.enabled);
         assert_eq!(rule.limit(), None);
+    }
+
+    #[test]
+    fn decrypt_key_moves_out_of_the_old_mongo_settings() {
+        let mut setup: LogSetup = serde_json::from_str(
+            r#"{"mongo":{"enabled":true,"connection_string":"mongodb://u:p@host","decrypt_key":"abc"}}"#,
+        )
+        .unwrap();
+        setup.keep_old_key();
+        assert_eq!(setup.decrypt_key, "abc");
+        let saved = serde_json::to_string(&setup).unwrap();
+        assert!(saved.contains("abc") && !saved.contains("mongo"));
     }
 
     #[test]

@@ -1761,7 +1761,7 @@ fn AdvancedFilters(
             }
             div { class: "filter-row",
                 span { class: "filter-row-label", "Blackbox collection" }
-                for name in crate::prefs::BLACKBOX_COLLECTIONS.iter().copied() {
+                for name in crate::blackbox_log::COLLECTIONS.iter().copied() {
                     {
                         let active = filters.collection == name;
                         let mut next = filters.clone();

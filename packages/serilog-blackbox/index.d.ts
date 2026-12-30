@@ -1,7 +1,7 @@
 export interface BlackboxOptions {
   application: string;
-  collectorUrl?: string;
-  writeToken?: string;
+  /** The .NET app's `MapBlackboxEvents()` address. Default `/blackbox`; a Node app needs the full address. */
+  url?: string;
 }
 
 export interface Logger {
@@ -15,5 +15,5 @@ export interface Logger {
 export function createLogger(options: BlackboxOptions): Logger;
 export function currentTraceId(): string;
 export function startTrace(traceparent?: string): string;
-export function isCollectorUrl(url: string, collectorUrl?: string): boolean;
+export function isBlackboxUrl(url: string): boolean;
 export function describeError(error: unknown): string;

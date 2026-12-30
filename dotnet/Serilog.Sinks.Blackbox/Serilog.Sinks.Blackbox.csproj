@@ -5,12 +5,18 @@
     <Nullable>enable</Nullable>
     <RootNamespace>Serilog.Sinks.Blackbox</RootNamespace>
     <PackageId>Serilog.Sinks.Blackbox</PackageId>
-    <Description>Serilog sink that posts events to a Blackbox collector.</Description>
+    <Version>1.0.0</Version>
+    <Description>Writes Serilog events and HTTP requests to daily Blackbox log files with the sensitive fields encrypted.</Description>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Serilog" Version="4.2.0" />
+    <PackageReference Include="Serilog.AspNetCore" Version="8.0.3" />
+    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Serilog.Sinks.Blackbox.Tests" />
   </ItemGroup>
 </Project>

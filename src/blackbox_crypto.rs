@@ -1,20 +1,33 @@
-//! AES-256-GCM decrypt for Blackbox Enc envelopes. Matches Wealth.Online.Api.
+//! AES-256-GCM decrypt for Blackbox `Enc` envelopes. See BLACKBOX-ENCRYPTION.md.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{Map, Value};
+use std::sync::RwLock;
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 
-pub fn decrypt_document(doc: &mut Value, decrypt_key: &str) -> Result<(), String> {
-    let obj = doc
-        .as_object_mut()
-        .ok_or_else(|| "Blackbox document is not an object.".to_string())?;
-    decrypt_object(obj, decrypt_key)
+/// Key from Setup, and how often it changed. Loaded files remember that number, so a new key
+/// reads them again.
+static CURRENT: RwLock<(String, u64)> = RwLock::new((String::new(), 0));
+
+pub fn set_decrypt_key(key: &str) {
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    if current.0 != key.trim() {
+        *current = (key.trim().to_string(), current.1 + 1);
+    }
+}
+
+pub fn decrypt_key() -> String {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).0.clone()
+}
+
+pub fn key_version() -> u64 {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).1
 }
 
 pub fn decrypt_object(obj: &mut Map<String, Value>, decrypt_key: &str) -> Result<(), String> {
@@ -114,6 +127,10 @@ fn decode_b64(value: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn decrypt_document(doc: &mut Value, key: &str) -> Result<(), String> {
+        decrypt_object(doc.as_object_mut().unwrap(), key)
+    }
 
     const KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
     const EVENT_ID: &str = "a1b2c3d4e5f64789a1b2c3d4e5f64789";

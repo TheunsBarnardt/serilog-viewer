@@ -1,3 +1,5 @@
+use crate::blackbox_crypto::decrypt_key;
+use crate::blackbox_log::{is_blackbox_event, map_line};
 use crate::format::render_message;
 use crate::model::{format_timestamp_display, format_timestamp_sast, LogEntry, LogLevel};
 use chrono::{DateTime, FixedOffset};
@@ -189,6 +191,9 @@ fn split_line_chunks(text: &str, chunk_bytes: usize) -> Vec<(usize, usize)> {
 fn parse_line(line: &str, source_file: Arc<PathBuf>, id: usize) -> Result<LogEntry, ()> {
     let mut raw: Value = serde_json::from_str(line).map_err(|_| ())?;
     let obj = raw.as_object_mut().ok_or(())?;
+    if is_blackbox_event(obj) {
+        return Ok(map_line(obj, &decrypt_key(), source_file, id));
+    }
     let clef = obj.contains_key("@t") || obj.contains_key("@mt") || obj.contains_key("@m");
 
     let level_str = if clef {

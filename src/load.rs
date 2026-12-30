@@ -1,3 +1,4 @@
+use crate::blackbox_crypto::key_version;
 use crate::model::LogEntry;
 use crate::parse::{parse_ndjson_bytes, parse_ndjson_reader, ParseResult};
 use crate::sources::date_from_filename;
@@ -20,6 +21,8 @@ pub struct FileStamp {
     pub modified: Option<SystemTime>,
     /// Events left out because another loaded file holds the same line.
     pub duplicates: usize,
+    /// Decrypt key the file was read with.
+    pub key_version: u64,
 }
 
 #[derive(Debug, Default)]
@@ -74,7 +77,10 @@ pub fn loaded_sources_unchanged(paths: &[PathBuf], stamps: &[FileStamp]) -> bool
     files.iter().all(|file| {
         let stamp = file_stamp(file);
         stamps.iter().any(|prev| {
-            prev.path == stamp.path && prev.len == stamp.len && prev.modified == stamp.modified
+            prev.path == stamp.path
+                && prev.len == stamp.len
+                && prev.modified == stamp.modified
+                && prev.key_version == stamp.key_version
         })
     })
 }
@@ -206,7 +212,10 @@ fn reuse_unchanged(
     stamp: &FileStamp,
 ) -> Option<ParseSlice> {
     let prev = previous.stamps.iter().find(|s| s.path == file)?;
-    if prev.len != stamp.len || prev.modified != stamp.modified {
+    if prev.len != stamp.len
+        || prev.modified != stamp.modified
+        || prev.key_version != stamp.key_version
+    {
         return None;
     }
     let entries: Vec<LogEntry> = previous
@@ -229,7 +238,7 @@ fn load_file(path: &Path, previous: Option<&IncrementalPrev>) -> Result<ParseSli
 
     if let Some(prev) = previous {
         if let Some(stamp) = prev.stamps.iter().find(|s| s.path == path) {
-            if len > stamp.len && stamp.len > 0 {
+            if len > stamp.len && stamp.len > 0 && stamp.key_version == key_version() {
                 file.seek(SeekFrom::Start(stamp.len - 1))
                     .map_err(|e| e.to_string())?;
                 let mut last = [0u8; 1];
@@ -309,12 +318,14 @@ fn file_stamp(path: &Path) -> FileStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
             duplicates: 0,
+            key_version: key_version(),
         },
         Err(_) => FileStamp {
             path: path.to_path_buf(),
             len: 0,
             modified: None,
             duplicates: 0,
+            key_version: key_version(),
         },
     }
 }

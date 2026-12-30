@@ -2,10 +2,11 @@
 
 const { describeError } = require('./describe-error');
 
-const DEFAULT_URL = 'http://127.0.0.1:4319';
+// Where the .NET app maps app.MapBlackboxEvents(). A Node app needs the full address.
+const DEFAULT_URL = '/blackbox';
 
 let activeTraceId = randomTraceId();
-let options = { application: 'app', collectorUrl: DEFAULT_URL };
+let options = { application: 'app', url: DEFAULT_URL };
 
 function randomTraceId() {
   const bytes = new Uint8Array(16);
@@ -17,14 +18,9 @@ function randomTraceId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function isCollectorUrl(url, collectorUrl) {
-  const target = String(url || '');
-  const collector = String(collectorUrl || options.collectorUrl || DEFAULT_URL).replace(/\/$/, '');
-  return (
-    target.startsWith(collector) ||
-    target.includes('/v1/events') ||
-    target.includes('/v1/clef')
-  );
+/** True for the logger's own calls, which must not be logged. */
+function isBlackboxUrl(url) {
+  return String(url || '').split('?')[0].endsWith('/v1/events');
 }
 
 function currentTraceId() {
@@ -44,7 +40,6 @@ function startTrace(traceparent) {
 }
 
 function emit(level, message, properties, error) {
-  const collectorUrl = options.collectorUrl || DEFAULT_URL;
   const event = Object.assign(
     {
       '@t': new Date().toISOString(),
@@ -61,28 +56,27 @@ function emit(level, message, properties, error) {
     event['@x'] = describeError(error);
     event.Exception = event['@x'];
   }
-  if (isCollectorUrl(event.Path || event.RequestPath || event.Url || '', collectorUrl)) {
+  if (isBlackboxUrl(event.Path || event.RequestPath || event.Url)) {
     return;
   }
   const headers = { 'Content-Type': 'application/json' };
-  if (options.writeToken) headers.Authorization = 'Bearer ' + options.writeToken;
   const body = JSON.stringify({ events: [event] });
   try {
     if (typeof fetch === 'function') {
-      fetch(collectorUrl.replace(/\/$/, '') + '/v1/events', {
+      fetch(options.url.replace(/\/$/, '') + '/v1/events', {
         method: 'POST',
         headers,
         body,
         keepalive: true,
-      }).catch((err) => console.error('Blackbox collector unavailable:', err && err.message ? err.message : err));
+      }).catch((err) => console.error('Blackbox event not sent:', err && err.message ? err.message : err));
     }
   } catch (err) {
-    console.error('Blackbox collector unavailable:', err && err.message ? err.message : err);
+    console.error('Blackbox event not sent:', err && err.message ? err.message : err);
   }
 }
 
 function createLogger(opts) {
-  options = Object.assign({ collectorUrl: DEFAULT_URL }, opts || {});
+  options = Object.assign({ url: DEFAULT_URL }, opts || {});
   const api = {
     debug(message, properties) {
       emit('Debug', message, properties);
@@ -108,6 +102,6 @@ module.exports = {
   createLogger,
   currentTraceId,
   startTrace,
-  isCollectorUrl,
+  isBlackboxUrl,
   describeError,
 };

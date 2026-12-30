@@ -2,6 +2,7 @@ mod alerts;
 mod analytics;
 mod attack_map;
 mod blackbox_crypto;
+mod blackbox_log;
 mod charts;
 mod cloudflare;
 mod clusters;
@@ -26,7 +27,6 @@ mod load;
 mod load_tests;
 mod marks;
 mod model;
-mod mongo;
 mod parse;
 mod prefs;
 mod query;
@@ -52,10 +52,6 @@ use crate::load::{
     LoadResult,
 };
 use crate::model::LogEntry;
-use crate::mongo::{
-    append_missing_trace_events, fetch_trace, is_mongo_entry, is_mongo_path, load_blackbox,
-    merge_entries, mongo_document_id, tail_blackbox,
-};
 use crate::prefs::{
     load_log_setup, load_ui_prefs, load_watch_rules, save_log_setup, save_ui_prefs, LogSetup,
     SavedFilters, SavedView,
@@ -121,6 +117,7 @@ fn BundledAssets() -> Element {
 }
 
 fn main() {
+    blackbox_crypto::set_decrypt_key(&load_log_setup().decrypt_key);
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             dioxus::desktop::Config::new()
@@ -141,7 +138,6 @@ struct AppData {
     corr_index: Arc<std::collections::HashMap<String, Vec<usize>>>,
     grid_columns: Arc<Vec<crate::grid_view::SerilogColumn>>,
     skipped_samples: Vec<crate::parse::SkippedLine>,
-    include_mongo: bool,
     /// Stays the same while live tail adds events. Alerts compare with the start of a load.
     load_id: u64,
 }
@@ -176,7 +172,6 @@ fn App() -> Element {
     let mut folder_tail = use_signal(|| None::<(PathBuf, LogSetup)>);
     let mut redact = use_signal(|| load_ui_prefs().redact_secrets);
     let mut tz_offset = use_signal(|| load_ui_prefs().tz_offset_minutes);
-    let mut fetched_trace = use_signal(|| None::<String>);
     let mut last_updated = use_signal(|| None::<chrono::DateTime<chrono::Utc>>);
     let mut event_open = use_signal(|| false);
     let mut event_maximized = use_signal(|| false);
@@ -204,7 +199,6 @@ fn App() -> Element {
                     &mut loading,
                     &mut loaded_from_setup,
                     &mut folder_tail,
-                    &mut fetched_trace,
                     &mut last_updated,
                 )
                 .await;
@@ -245,80 +239,6 @@ fn App() -> Element {
                 .await;
                 tail_busy.set(false);
             }
-        });
-    });
-
-    use_effect(move || {
-        if !event_open() {
-            return;
-        }
-        let Some(app) = data() else { return };
-        if !app.include_mongo {
-            return;
-        }
-        let Some(id) = selected_id() else { return };
-        let Some(entry) = app.entries.get(id) else {
-            return;
-        };
-        let Some(trace) = entry.correlation_id().map(|s| s.to_string()) else {
-            return;
-        };
-        if fetched_trace().as_deref() == Some(trace.as_str()) {
-            return;
-        }
-        fetched_trace.set(Some(trace.clone()));
-        spawn(async move {
-            let setup = load_log_setup();
-            if !setup.mongo.enabled {
-                return;
-            }
-            let extra = tokio::task::spawn_blocking(move || fetch_trace(&setup.mongo, &trace))
-                .await
-                .unwrap_or_else(|_| Ok(Vec::new()))
-                .unwrap_or_default();
-            if extra.is_empty() {
-                return;
-            }
-            let Some(app) = data() else { return };
-            let selected_key =
-                selected_id().and_then(|id| app.entries.get(id).map(|entry| entry.bookmark_key()));
-            let entries_for_merge = app.entries.clone();
-            let columns_for_merge = app.grid_columns.clone();
-            let merged = tokio::task::spawn_blocking(move || {
-                let mut entries = (*entries_for_merge).clone();
-                let added = append_missing_trace_events(&mut entries, extra);
-                if added == 0 {
-                    return None;
-                }
-                let corr_index = stats::build_corr_index(&entries);
-                let grid_columns =
-                    crate::grid_view::merge_serilog_columns(&columns_for_merge, &entries);
-                Some((entries, added, corr_index, grid_columns))
-            })
-            .await
-            .ok()
-            .flatten();
-            let Some((entries, added, corr_index, grid_columns)) = merged else {
-                return;
-            };
-            if let Some(key) = selected_key {
-                if let Some(id) = entries.iter().position(|entry| entry.bookmark_key() == key) {
-                    selected_id.set(Some(id));
-                }
-            }
-            data.set(Some(AppData {
-                entries: Arc::new(entries),
-                files: app.files,
-                stamps: app.stamps,
-                skipped_lines: app.skipped_lines,
-                roots: app.roots,
-                corr_index: Arc::new(corr_index),
-                grid_columns: Arc::new(grid_columns),
-                skipped_samples: app.skipped_samples,
-                include_mongo: app.include_mongo,
-                load_id: app.load_id,
-            }));
-            status.set(format!("Trace lookup added {added} Blackbox event(s)."));
         });
     });
 
@@ -815,7 +735,6 @@ fn App() -> Element {
                                 &mut loading,
                                 &mut loaded_from_setup,
                                 &mut folder_tail,
-                                &mut fetched_trace,
                                 &mut last_updated,
                             )
                             .await;
@@ -830,7 +749,6 @@ fn App() -> Element {
                                 &mut loading,
                                 &mut loaded_from_setup,
                                 &mut folder_tail,
-                                &mut fetched_trace,
                                 &mut last_updated,
                             )
                             .await;
@@ -854,7 +772,7 @@ fn App() -> Element {
                                 }
                                 loaded_from_setup.set(false);
                                 folder_tail.set(None);
-                                apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
+                                apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut last_updated).await;
                             } else {
                                 loading.set(false);
                                 status.set("Open cancelled.".into());
@@ -920,7 +838,6 @@ fn App() -> Element {
                                     &mut loading,
                                     &mut loaded_from_setup,
                                     &mut folder_tail,
-                                    &mut fetched_trace,
                                     &mut last_updated,
                                 )
                                 .await;
@@ -938,7 +855,7 @@ fn App() -> Element {
                         }
                         spawn(async move {
                             loading.set(true);
-                            apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
+                            apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut last_updated).await;
                         });
                     },
                     div { class: "btn-group", role: "group", "aria-label": "Live tail",
@@ -1072,7 +989,7 @@ fn App() -> Element {
                                 }
                                 spawn(async move {
                                     loading.set(true);
-                                    apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut fetched_trace, &mut last_updated).await;
+                                    apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut last_updated).await;
                                 });
                             },
                         }
@@ -1095,7 +1012,6 @@ fn App() -> Element {
                                         &mut loading,
                                         &mut loaded_from_setup,
                                         &mut folder_tail,
-                                        &mut fetched_trace,
                                         &mut last_updated,
                                     )
                                     .await;
@@ -1360,7 +1276,7 @@ fn App() -> Element {
                         div { class: "card empty-hero",
                             h2 { "No logs loaded yet" }
                             p {
-                                "Open files, save preset folders, or enable Blackbox MongoDB in Setup so the latest day loads automatically."
+                                "Open files, or save preset folders in Setup so the latest day loads automatically."
                             }
                             span { class: "empty-path", "Sample: {DEFAULT_DIR}" }
                             if {
@@ -1379,7 +1295,6 @@ fn App() -> Element {
                                                 &mut loading,
                                                 &mut loaded_from_setup,
                                                 &mut folder_tail,
-                                                &mut fetched_trace,
                                                 &mut last_updated,
                                             )
                                             .await;
@@ -1507,7 +1422,6 @@ async fn apply_load(
     selected_id: &mut Signal<Option<usize>>,
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
-    fetched_trace: &mut Signal<Option<String>>,
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     status.set("Reading and parsing logs…".into());
@@ -1552,10 +1466,8 @@ async fn apply_load(
         corr_index,
         grid_columns,
         skipped_samples: result.skipped_samples,
-        include_mongo: false,
         load_id: new_load_id(),
     }));
-    fetched_trace.set(None);
     last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
 }
@@ -1607,7 +1519,7 @@ async fn run_live_refresh(
 ) {
     let Some(app) = data() else { return };
     let paths = resolve_tail_paths(&app, loaded_from_setup, folder_tail);
-    if paths.is_empty() && !app.include_mongo {
+    if paths.is_empty() {
         if announce {
             status.set("Nothing to refresh.".into());
         }
@@ -1674,9 +1586,6 @@ fn resolve_tail_paths(
         return preview_source(&source, &setup, chrono::Local::now().date_naive()).files;
     }
     expand_loaded_files(&app.files)
-        .into_iter()
-        .filter(|path| !is_mongo_path(path))
-        .collect()
 }
 
 async fn apply_tail_refresh(
@@ -1692,56 +1601,14 @@ async fn apply_tail_refresh(
     };
     let roots = app.roots.clone();
     let before = app.entries.len();
-    let include_mongo = app.include_mongo;
     let stamps = app.stamps.clone();
-    let existing = app.entries.clone();
-    let paths: Vec<PathBuf> = paths
-        .into_iter()
-        .filter(|path| !is_mongo_path(path))
-        .collect();
-    let files_changed = if paths.is_empty() {
-        false
-    } else {
-        let paths_for_check = paths.clone();
-        let stamps_for_check = stamps.clone();
-        tokio::task::spawn_blocking(move || {
-            !loaded_sources_unchanged(&paths_for_check, &stamps_for_check)
-        })
-        .await
-        .unwrap_or(true)
-    };
-
-    let mut mongo_ok = true;
-    let mut mongo_new = Vec::new();
-    let mut mongo_sources = Vec::new();
-    if include_mongo {
-        let setup = load_log_setup();
-        let tz = load_ui_prefs().tz_offset_minutes;
-        let mongo = tokio::task::spawn_blocking(move || {
-            let mut mongo = tail_blackbox(&setup, tz, &existing);
-            let known_ids: std::collections::HashSet<String> = existing
-                .iter()
-                .filter(|e| is_mongo_entry(e))
-                .filter_map(mongo_document_id)
-                .collect();
-            mongo.entries.retain(|entry| {
-                mongo_document_id(entry)
-                    .map(|id| !known_ids.contains(&id))
-                    .unwrap_or(true)
-            });
-            mongo
-        })
-        .await
-        .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
-            errors: vec![format!("MongoDB tail task failed: {e}")],
-            ..Default::default()
-        });
-        mongo_ok = mongo.errors.is_empty() || !mongo.entries.is_empty();
-        mongo_new = mongo.entries;
-        mongo_sources = mongo.sources;
-    }
-
-    if !files_changed && mongo_new.is_empty() {
+    let paths_for_check = paths.clone();
+    let files_changed = tokio::task::spawn_blocking(move || {
+        !loaded_sources_unchanged(&paths_for_check, &stamps)
+    })
+    .await
+    .unwrap_or(true);
+    if !files_changed {
         return TailOutcome { grew: false };
     }
 
@@ -1752,60 +1619,10 @@ async fn apply_tail_refresh(
         entries: app.entries.clone(),
         stamps: app.stamps.clone(),
     };
-    let mongo_files: Vec<PathBuf> = app
-        .files
-        .iter()
-        .filter(|p| is_mongo_path(p))
-        .cloned()
-        .collect();
-    let mut result = if !files_changed {
-        LoadResult {
-            entries: app
-                .entries
-                .iter()
-                .filter(|e| !is_mongo_entry(e))
-                .cloned()
-                .collect(),
-            files: app
-                .files
-                .iter()
-                .filter(|p| !is_mongo_path(p))
-                .cloned()
-                .collect(),
-            skipped_lines: app.skipped_lines,
-            skipped_samples: app.skipped_samples.clone(),
-            errors: Vec::new(),
-            duplicates: app.stamps.iter().map(|s| s.duplicates).sum(),
-            stamps: app.stamps.clone(),
-        }
-    } else {
+    let result =
         tokio::task::spawn_blocking(move || load_paths_incremental(&paths, Some(&previous)))
             .await
-            .unwrap_or_default()
-    };
-    let mut mongo_added = 0usize;
-    if include_mongo {
-        let mut merged_mongo: Vec<LogEntry> = app
-            .entries
-            .iter()
-            .filter(|e| is_mongo_entry(e))
-            .cloned()
-            .collect();
-        if !mongo_new.is_empty() {
-            mongo_added = append_missing_trace_events(&mut merged_mongo, mongo_new);
-            for path in mongo_sources {
-                if !result.files.iter().any(|p| p == &path) {
-                    result.files.push(path);
-                }
-            }
-        }
-        result.entries = merge_entries(result.entries, merged_mongo);
-        for path in mongo_files {
-            if !result.files.iter().any(|p| p == &path) {
-                result.files.push(path);
-            }
-        }
-    }
+            .unwrap_or_default();
     let mut next_files = result.files.clone();
     let mut prev_files = app.files.clone();
     next_files.sort();
@@ -1813,14 +1630,11 @@ async fn apply_tail_refresh(
     let stamps_changed = result.stamps != app.stamps;
     if result.entries.len() == before
         && next_files == prev_files
-        && mongo_added == 0
         && !stamps_changed
     {
         return TailOutcome { grew: false };
     }
-    if mongo_ok {
-        last_updated.set(Some(chrono::Utc::now()));
-    }
+    last_updated.set(Some(chrono::Utc::now()));
     let before_errors = app
         .entries
         .iter()
@@ -1846,13 +1660,7 @@ async fn apply_tail_refresh(
         &result.entries,
     ));
     let grew = result.entries.len() > before || next_files != prev_files;
-    if mongo_added > 0 && after_errors <= before_errors {
-        status.set(format!(
-            "Blackbox data changed: {} new event(s), {} loaded.",
-            mongo_added,
-            result.entries.len()
-        ));
-    } else if grew && after_errors <= before_errors {
+    if grew && after_errors <= before_errors {
         status.set(format!(
             "Loaded {} event(s) from {} source(s) ({}).",
             result.entries.len(),
@@ -1869,7 +1677,6 @@ async fn apply_tail_refresh(
         corr_index,
         grid_columns,
         skipped_samples: result.skipped_samples,
-        include_mongo,
         load_id: app.load_id,
     }));
     TailOutcome { grew }
@@ -2113,27 +1920,23 @@ async fn apply_setup_load(
     loading: &mut Signal<bool>,
     loaded_from_setup: &mut Signal<bool>,
     folder_tail: &mut Signal<Option<(PathBuf, LogSetup)>>,
-    fetched_trace: &mut Signal<Option<String>>,
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     loading.set(true);
     status.set("Finding preset logs…".into());
     let setup = load_log_setup();
-    let setup_for_files = setup.clone();
-    let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup_for_files))
+    let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup))
         .await
         .unwrap_or_else(|e| crate::sources::ResolvedLoad {
             errors: vec![format!("Preset scan failed: {e}")],
             summary: "Preset scan failed.".into(),
             ..Default::default()
         });
-    let mongo_enabled = setup.mongo.enabled;
-    if resolved.files.is_empty() && !mongo_enabled {
+    if resolved.files.is_empty() {
         data.set(None);
         selected_id.set(None);
         loaded_from_setup.set(false);
         folder_tail.set(None);
-        fetched_trace.set(None);
         last_updated.set(None);
         loading.set(false);
         status.set(if resolved.summary.is_empty() {
@@ -2152,36 +1955,13 @@ async fn apply_setup_load(
         entries: app.entries.clone(),
         stamps: app.stamps.clone(),
     });
-    let tz = load_ui_prefs().tz_offset_minutes;
-    let setup_for_mongo = setup.clone();
-    let mut result = if paths.is_empty() {
-        LoadResult::default()
-    } else {
+    let mut result =
         tokio::task::spawn_blocking(move || load_paths_incremental(&paths, previous.as_ref()))
             .await
             .unwrap_or_else(|e| LoadResult {
                 errors: vec![format!("Load task failed: {e}")],
                 ..Default::default()
-            })
-    };
-
-    if mongo_enabled {
-        status.set("Reading BlackboxLogs from MongoDB…".into());
-        let mongo = tokio::task::spawn_blocking(move || load_blackbox(&setup_for_mongo, tz))
-            .await
-            .unwrap_or_else(|e| crate::mongo::MongoLoadResult {
-                errors: vec![format!("MongoDB load task failed: {e}")],
-                ..Default::default()
             });
-        result.entries = merge_entries(result.entries, mongo.entries);
-        result.files.extend(mongo.sources);
-        result.errors.extend(mongo.errors);
-        if !mongo.summary.is_empty() {
-            if resolved.summary.is_empty() || resolved.files.is_empty() {
-                status.set(mongo.summary.clone());
-            }
-        }
-    }
 
     result.errors.extend(resolved.errors);
     let file_count = result.files.len();
@@ -2203,7 +1983,6 @@ async fn apply_setup_load(
     };
     status.set(msg);
     selected_id.set(None);
-    fetched_trace.set(None);
     let corr_index = Arc::new(stats::build_corr_index(&result.entries));
     let grid_columns = Arc::new(crate::grid_view::discover_serilog_columns(&result.entries));
     data.set(Some(AppData {
@@ -2215,7 +1994,6 @@ async fn apply_setup_load(
         corr_index,
         grid_columns,
         skipped_samples: result.skipped_samples,
-        include_mongo: mongo_enabled,
         load_id: new_load_id(),
     }));
     last_updated.set(Some(chrono::Utc::now()));
@@ -2276,7 +2054,7 @@ fn Toolbar(
             button {
                 class: "btn",
                 disabled: loading || file_count == 0,
-                title: "Check files and BlackboxLogs for new events now",
+                title: "Check the log files for new events now",
                 onclick: move |_| on_refresh.call(()),
                 Icon { name: "refresh" }
                 "Refresh"
@@ -2287,7 +2065,7 @@ fn Toolbar(
                     disabled: !has_presets,
                     onclick: move |_| on_load_presets.call(()),
                     strong { "Load presets" }
-                    span { "Folders and MongoDB saved in Setup" }
+                    span { "Folders saved in Setup" }
                 }
                 button { class: "menu-item", onclick: move |_| on_open_files.call(()),
                     strong { "Open files…" }

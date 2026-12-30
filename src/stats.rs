@@ -354,8 +354,8 @@ pub fn related_indices_with_index(
         vec![focus_idx]
     };
     idxs.sort_by(|&a, &b| {
-        crate::mongo::blackbox_stage(&entries[a])
-            .cmp(&crate::mongo::blackbox_stage(&entries[b]))
+        crate::blackbox_log::blackbox_stage(&entries[a])
+            .cmp(&crate::blackbox_log::blackbox_stage(&entries[b]))
             .then_with(|| entries[a].timestamp.cmp(&entries[b].timestamp))
             .then_with(|| entries[a].id.cmp(&entries[b].id))
     });

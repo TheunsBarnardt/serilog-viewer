@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createLogger, describeError, isCollectorUrl, startTrace } = require('../index');
+const { createLogger, describeError, isBlackboxUrl, startTrace } = require('../index');
 const { clientIp } = require('../express');
 
 test('an Angular HttpErrorResponse keeps its message and server answer', () => {
@@ -27,7 +27,9 @@ test('no thrown value is logged as [object Object]', () => {
 test('the logger posts the described error', async () => {
   const original = globalThis.fetch;
   let sent;
+  let target;
   globalThis.fetch = (url, init) => {
+    target = url;
     sent = JSON.parse(init.body).events[0];
     return Promise.resolve();
   };
@@ -36,6 +38,7 @@ test('the logger posts the described error', async () => {
   } finally {
     globalThis.fetch = original;
   }
+  assert.equal(target, '/blackbox/v1/events');
   assert.equal(sent['@x'], 'Error: offline');
   assert.equal(sent.Exception, 'Error: offline');
 });
@@ -48,9 +51,9 @@ test('clientIp prefers the visitor over the proxy', () => {
   assert.equal(clientIp({ headers: { 'x-forwarded-for': 'unknown' }, ip: '::ffff:10.0.0.4' }), '10.0.0.4');
 });
 
-test('collector urls are skipped', () => {
-  assert.equal(isCollectorUrl('http://127.0.0.1:4319/v1/events'), true);
-  assert.equal(isCollectorUrl('/Auth/Account/Login'), false);
+test('the logger does not log its own calls', () => {
+  assert.equal(isBlackboxUrl('https://api.example/blackbox/v1/events'), true);
+  assert.equal(isBlackboxUrl('/Auth/Account/Login'), false);
 });
 
 test('startTrace keeps a 32-char id from traceparent', () => {
@@ -59,7 +62,7 @@ test('startTrace keeps a 32-char id from traceparent', () => {
 });
 
 test('createLogger returns serilog-style methods', () => {
-  const log = createLogger({ application: 'Test.Ui', collectorUrl: 'http://127.0.0.1:9' });
+  const log = createLogger({ application: 'Test.Ui', url: 'http://127.0.0.1:9' });
   assert.equal(typeof log.information, 'function');
   assert.equal(typeof log.error, 'function');
 });

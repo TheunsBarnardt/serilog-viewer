@@ -1,7 +1,7 @@
 'use strict';
 
 const { isIP } = require('node:net');
-const { createLogger, startTrace, currentTraceId, isCollectorUrl } = require('./index');
+const { createLogger, startTrace, currentTraceId, isBlackboxUrl } = require('./index');
 
 /** The caller's address. Behind a proxy `req.ip` is the proxy, so read its headers first. */
 function clientIp(req) {
@@ -16,10 +16,9 @@ function clientIp(req) {
 
 function blackbox(opts) {
   const log = createLogger(opts);
-  const collectorUrl = (opts && opts.collectorUrl) || 'http://127.0.0.1:4319';
   return function blackboxMiddleware(req, res, next) {
     const path = req.path || req.url || '';
-    if (isCollectorUrl(path, collectorUrl) || isCollectorUrl(req.originalUrl || '', collectorUrl)) {
+    if (isBlackboxUrl(req.originalUrl || path)) {
       return next();
     }
     const traceId = startTrace(req.headers.traceparent);
@@ -49,7 +48,7 @@ function blackbox(opts) {
         StatusCode: res.statusCode,
         DurationMs: Date.now() - started,
         RequestBody: typeof req.body === 'string' ? req.body : req.body ? JSON.stringify(req.body) : undefined,
-        ResponseBody: Buffer.concat(chunks).toString('utf8'),
+        ResponseBody: Buffer.concat(chunks).toString('utf8').slice(0, 64 * 1024), // the endpoint refuses events over 256 KB
         ClientIp: clientIp(req),
         ForwardedFor: req.headers['x-forwarded-for'],
       });

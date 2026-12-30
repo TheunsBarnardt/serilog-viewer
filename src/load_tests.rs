@@ -71,7 +71,7 @@ fn times_load_search_sort_and_related_lookup() {
         period: LoadPeriod::LastDays,
         load_date: None,
         last_n_days: 7,
-        mongo: Default::default(),
+        ..Default::default()
     };
     let resolved = resolve_log_setup(&setup);
     let paths = if resolved.files.is_empty() {

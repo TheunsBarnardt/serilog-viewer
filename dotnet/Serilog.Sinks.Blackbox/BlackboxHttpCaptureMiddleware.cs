@@ -1,55 +1,34 @@
 using System.Diagnostics;
-using Microsoft.AspNetCore.Builder;
+using System.Security.Claims;
+using System.Text;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.DependencyInjection;
+using Serilog.Events;
 
 namespace Serilog.Sinks.Blackbox;
 
-public sealed class BlackboxHttpCaptureMiddleware
+internal sealed class BlackboxHttpCaptureMiddleware(RequestDelegate next, BlackboxWriter writer)
 {
-    private readonly RequestDelegate _next;
-    private readonly BlackboxSinkOptions _options;
-
-    public BlackboxHttpCaptureMiddleware(RequestDelegate next, BlackboxSinkOptions options)
-    {
-        _next = next;
-        _options = options;
-    }
-
     public async Task InvokeAsync(HttpContext context)
     {
         var path = context.Request.Path.Value ?? "";
-        if (CollectorClient.IsCollectorUrl(path, _options.CollectorUrl)
-            || path.Equals("/health/blackbox", StringComparison.OrdinalIgnoreCase)
-            || path.Equals("/health", StringComparison.OrdinalIgnoreCase) && context.Request.Host.Port == 4319)
+        if (path.EndsWith("/v1/events", StringComparison.OrdinalIgnoreCase) || HttpMethods.IsOptions(context.Request.Method))
         {
-            await _next(context);
+            await next(context);
             return;
         }
 
-        var incoming = context.Request.Headers["traceparent"].ToString();
-        var traceId = ParseTraceId(incoming) ?? Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("N");
         context.Response.OnStarting(() =>
         {
             context.Response.Headers["X-Request-Id"] = context.TraceIdentifier;
-            context.Response.Headers["traceparent"] = $"00-{traceId}-0000000000000000-01";
             return Task.CompletedTask;
         });
 
-        context.Request.EnableBuffering();
-        string? requestBody = null;
-        if (context.Request.ContentLength is > 0)
-        {
-            using var reader = new StreamReader(context.Request.Body, leaveOpen: true);
-            requestBody = await reader.ReadToEndAsync();
-            context.Request.Body.Position = 0;
-        }
-
+        var requestBody = await ReadBodyAsync(context.Request, writer.Options.MaxBodyBytes, context.RequestAborted);
         var started = Stopwatch.GetTimestamp();
         Exception? error = null;
         try
         {
-            await _next(context);
+            await next(context);
         }
         catch (Exception ex)
         {
@@ -58,47 +37,74 @@ public sealed class BlackboxHttpCaptureMiddleware
         }
         finally
         {
-            try
-            {
-                var logger = context.RequestServices.GetService<Serilog.ILogger>() ?? Serilog.Log.Logger;
-                logger = logger
-                    .ForContext("TraceId", traceId)
-                    .ForContext("RequestId", context.TraceIdentifier)
-                    .ForContext("RequestMethod", context.Request.Method)
-                    .ForContext("RequestPath", path)
-                    .ForContext("Path", path)
-                    .ForContext("Method", context.Request.Method)
-                    .ForContext("Query", context.Request.QueryString.Value)
-                    .ForContext("StatusCode", context.Response.StatusCode)
-                    .ForContext("DurationMs", Stopwatch.GetElapsedTime(started).TotalMilliseconds)
-                    .ForContext("ClientIp", ClientAddress.Resolve(context))
-                    .ForContext("ForwardedFor", context.Request.Headers["X-Forwarded-For"].ToString())
-                    .ForContext("RequestBody", requestBody)
-                    .ForContext("EventCategory", error is null ? "api_request" : "exception");
-
-                if (error is not null)
-                    logger.Error(error, "HTTP {RequestMethod} {RequestPath} failed", context.Request.Method, path);
-                else
-                    logger.Information("HTTP {RequestMethod} {RequestPath} responded {StatusCode}", context.Request.Method, path, context.Response.StatusCode);
-            }
-            catch
-            {
-                // Never fail the request because logging failed.
-            }
+            Record(context, path, requestBody, Stopwatch.GetElapsedTime(started), error);
         }
     }
 
-    private static string? ParseTraceId(string traceparent)
+    private void Record(HttpContext context, string path, string? requestBody, TimeSpan elapsed, Exception? error)
     {
-        var parts = traceparent.Split('-');
-        return parts.Length >= 2 && parts[1].Length == 32 ? parts[1] : null;
-    }
-}
+        var request = context.Request;
+        var aborted = error is OperationCanceledException && context.RequestAborted.IsCancellationRequested;
+        // The server sets the status of an unhandled error only after this middleware has finished.
+        var status = error switch
+        {
+            null => context.Response.StatusCode,
+            _ when aborted => StatusCodes.Status499ClientClosedRequest,
+            _ when context.Response.HasStarted => context.Response.StatusCode,
+            BadHttpRequestException bad => bad.StatusCode,
+            _ => StatusCodes.Status500InternalServerError
+        };
+        var failed = status >= 500 || error is not null && !aborted;
 
-public static class BlackboxApplicationBuilderExtensions
-{
-    public static IApplicationBuilder UseBlackboxHttpCapture(this IApplicationBuilder app, string collectorUrl = "http://127.0.0.1:4319")
-    {
-        return app.UseMiddleware<BlackboxHttpCaptureMiddleware>(new BlackboxSinkOptions { CollectorUrl = collectorUrl });
+        writer.Logger
+            .ForContext("EventCategory", error is null || aborted ? "api_request" : "exception")
+            .ForContext("RequestId", context.TraceIdentifier)
+            .ForContext("UserId", context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? context.User.FindFirstValue("sub") ?? context.User.Identity?.Name)
+            .ForContext("ClientIp", ClientAddress.Resolve(context))
+            .ForContext("ForwardedFor", Header(request, "X-Forwarded-For"))
+            .ForContext("UserAgent", Header(request, "User-Agent"))
+            .ForContext("Host", request.Host.Value)
+            .ForContext("Query", request.QueryString.HasValue ? request.QueryString.Value : null)
+            .ForContext("DurationMs", elapsed.TotalMilliseconds)
+            .ForContext("Success", !failed)
+            .ForContext("RequestBody", requestBody)
+            .Write(
+                failed ? LogEventLevel.Error : LogEventLevel.Information,
+                aborted ? null : error,
+                "HTTP {Method} {Path} responded {StatusCode}",
+                request.Method, path, status);
     }
+
+    private static string? Header(HttpRequest request, string name) =>
+        request.Headers.TryGetValue(name, out var value) ? value.ToString() : null;
+
+    private static async Task<string?> ReadBodyAsync(HttpRequest request, int limit, CancellationToken cancellationToken)
+    {
+        // Reading the body fixes the server's size limit, so uploads must be left alone for the app to raise it.
+        if (request.ContentLength == 0 || !IsText(request.ContentType))
+            return null;
+        if (request.ContentLength > limit)
+            return $"[not recorded: {request.ContentLength} bytes]";
+
+        request.EnableBuffering();
+        var buffer = new MemoryStream();
+        var chunk = new byte[16 * 1024];
+        int read;
+        while (buffer.Length <= limit && (read = await request.Body.ReadAsync(chunk, cancellationToken)) > 0)
+            buffer.Write(chunk, 0, read);
+        request.Body.Position = 0;
+
+        if (buffer.Length == 0)
+            return null;
+        return buffer.Length > limit
+            ? $"[not recorded: more than {limit} bytes]"
+            : Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+    }
+
+    private static bool IsText(string? contentType) =>
+        contentType is not null
+        && (contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+            || contentType.Contains("json", StringComparison.OrdinalIgnoreCase)
+            || contentType.Contains("xml", StringComparison.OrdinalIgnoreCase)
+            || contentType.Contains("x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase));
 }

@@ -2,35 +2,49 @@
 
 Desktop Serilog NDJSON analyzer built with Dioxus and a Rust/UI-inspired (shadcn-style) layout.
 
-## Blackbox collector
+## Log from an app or API
 
-Any API or UI can log Serilog events to the collector. The collector encrypts payloads and writes `BlackboxLogs`. The desktop viewer stays read-only.
+`Serilog.Sinks.Blackbox` (in `dotnet/`) writes events straight to daily files on the server. There is no service or database to install. Every line names the application it came from. Messages, bodies, headers, SQL and errors are encrypted; the viewer decrypts them.
 
-```bash
-# Collector (holds Mongo URI and encryption key)
-set BLACKBOX_ENCRYPTION_KEY=...
-set BLACKBOX_MONGO_URI=mongodb://...
-cargo run -p blackbox -- serve
-```
+A web app or API:
 
 ```csharp
-Log.Logger = new LoggerConfiguration()
-    .WriteTo.Blackbox(collectorUrl: "http://127.0.0.1:4319", application: "Checkout.Api")
-    .CreateLogger();
+using Serilog;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.AddBlackbox();          // the application name is the project name
+
+var app = builder.Build();
+app.UseBlackbox();              // records every request; put it before other middleware
+app.MapBlackboxEvents();        // only when a browser app sends its events here
 ```
+
+A console app or job:
+
+```csharp
+Log.Logger = new LoggerConfiguration().WriteTo.Blackbox("Nightly.Job").CreateLogger();
+```
+
+The one setting to fill in is the key, best as the environment variable `Blackbox__Encryption__Key`. Use the same key for every app, so the viewer needs only one. To make one: `[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))` in PowerShell 7. Without a key the app still runs and logs, but leaves the encrypted fields out.
+
+| Setting | Default |
+| --- | --- |
+| `Blackbox:Encryption:Key` | none |
+| `Blackbox:LogPath` | `C:\Logs\<application>\blackbox-.json` |
+| `Blackbox:Application` | project name |
+| `Blackbox:RetentionDays` | 180 |
+| `Blackbox:MaxFileBytes` | 100 MB, then a new file starts |
+| `Blackbox:MaxBodyBytes` | 1 MB; longer request bodies are not recorded |
+
+The app's account needs write access to the log folder. If it cannot write, it says so on the error output and keeps running. Levels and other sinks go in the usual `Serilog` section.
+
+A browser app (package in `packages/serilog-blackbox`) sends events to the API it already uses:
 
 ```js
-const { createLogger } = require("serilog-blackbox");
-const log = createLogger({ application: "Checkout.Ui", collectorUrl: "http://127.0.0.1:4319" });
-log.information("Checkout started", { TraceId });
+const { installBrowser } = require("serilog-blackbox/browser");
+const log = installBrowser({ application: "Checkout.Ui", url: "https://my-api/blackbox" });
+log.information("Checkout started");
 ```
-
-```bash
-echo {"@m":"hello","Application":"script"} | cargo run -p blackbox -- emit
-cargo run -p blackbox -- health
-```
-
-Collector posts (`/v1/events`, `/v1/clef`, `/health`) are not stored as application events.
 
 ## Run
 
@@ -48,13 +62,13 @@ cargo run --features desktop
 ## Use
 
 1. **Setup** — save each log folder once. The viewer loads the latest day (including rolled `_001` files) from every enabled path. Use **Disable** or **Enable** on a folder row to leave it saved without loading it, then turn it back on later. Choose Today, Yesterday, a date, the last N days, or all days. The date control in the toolbar and Setup loads previous days from those same folders. Auto-load on startup is optional.
-2. **Blackbox MongoDB** — in Setup, enable the read-only MongoDB source. Default URI `mongodb://localhost:27017`, database `BlackboxLogs`. Paste the same Base64 decrypt key as the API `Blackbox__Encryption__Key`. The viewer queries `api_requests`, `api_exceptions`, `database_operations`, `security_events`, and `performance_metrics` for the selected period, then decrypts payload fields (`RequestBody`, headers, SQL parameters, exceptions). Without the key, rows still list `TraceId` and path, but bodies stay hidden. Use **Test connection** before loading. Prefer a read-only MongoDB user. The connection string and decrypt key stay in local prefs (`%LOCALAPPDATA%\serilog-viewer\ui-prefs.json`), not in the repo.
-3. **Open logs > Load presets** — reload folders and BlackboxLogs without picking files again. Use the date arrows or calendar in the toolbar to load a previous day. Changing the date, reloading, or loading another set of logs keeps the screen you were already on. **Open logs > Reload from source** re-scans the preset sources when the last load came from Setup. **Refresh** checks files and BlackboxLogs for new events immediately and keeps the current view.
+2. **Encrypted logs** — in Setup, paste the same Base64 key as `Blackbox__Encryption__Key` to read Blackbox files. Without the key, rows still list `TraceId`, path and status, but messages, bodies and errors stay hidden. The key stays in local prefs (`%LOCALAPPDATA%\serilog-viewer\ui-prefs.json`), not in the repo.
+3. **Open logs > Load presets** — reload folders without picking files again. Use the date arrows or calendar in the toolbar to load a previous day. Changing the date, reloading, or loading another set of logs keeps the screen you were already on. **Open logs > Reload from source** re-scans the preset sources when the last load came from Setup. **Refresh** checks the files for new events immediately and keeps the current view.
 4. **Open logs > Open files** — pick one or more `.json` / `.jsonl` Serilog files (any filename).
 5. **Open logs > Open folder** — load all days by default, or choose Today, Yesterday, a date, latest day, or last N days. Nested folders are scanned.
 6. On **Events**, filter by level, search text, status family, and bookmarks above the grid. **More filters** holds the query bar, date range, time of day, SourceContext, property key/value, TenantId, UserId, Blackbox collection, and saving the current filters as a view. Events filters apply to Events and Event analysis only; Summary, Errors, Analytics, and Watch stay on the full loaded set. `/` focuses search. Timezone, redaction, and skipped lines are under **Options**.
-7. Select a row to open **Event analysis** in a dialog with the **Call flow** of related events in the order they ran, with the timing bar for each step. The selected event opens in a drawer on the right with elapsed time, status, client IP, server, TraceId, exception, and raw JSON. For BlackboxLogs the client IP is the caller from `CF-Connecting-IP` or `X-Forwarded-For` when those were logged; a different logged address is kept as `ProxyIp`. Click a call-flow step to inspect that step in the same drawer; double-click it to jump to that event’s raw JSON in the drawer. **Expand** maximises the dialog so the calls are easier to read; the title and toolbar stay at the top while you scroll. **Export PDF** saves a formatted report of that event, exception, call flow, and raw JSON. **Export trace** still writes the related events as CSV. For MongoDB loads, opening Event analysis also queries BlackboxLogs by TraceId so related request, security, database, and exception documents can be reconstructed. `j`/`k` move, Enter opens, `t` opens the trace, `b` bookmarks, Escape closes the dialog.
-8. Use **Errors** and **Investigate** (below), **Analytics** for endpoint latency, and live tail to follow today’s files, rolls, and BlackboxLogs. Tail checks every 30s and only loads files or Blackbox documents that are not already in memory. A newer Blackbox `_id` triggers a data refresh, **Refresh** runs that check immediately, and the Summary header shows the last update date and time.
+7. Select a row to open **Event analysis** in a dialog with the **Call flow** of related events in the order they ran, with the timing bar for each step. The selected event opens in a drawer on the right with elapsed time, status, client IP, server, TraceId, exception, and raw JSON. For Blackbox logs the client IP is the caller from `CF-Connecting-IP` or `X-Forwarded-For` when those were logged; a different logged address is kept as `ProxyIp`. Click a call-flow step to inspect that step in the same drawer; double-click it to jump to that event’s raw JSON in the drawer. **Expand** maximises the dialog so the calls are easier to read; the title and toolbar stay at the top while you scroll. **Export PDF** saves a formatted report of that event, exception, call flow, and raw JSON. **Export trace** still writes the related events as CSV. `j`/`k` move, Enter opens, `t` opens the trace, `b` bookmarks, Escape closes the dialog.
+8. Use **Errors** and **Investigate** (below), **Analytics** for endpoint latency, and live tail to follow today’s files and rolls. Tail checks every 30s and only loads events that are not already in memory. **Refresh** runs that check immediately, and the Summary header shows the last update date and time.
 
 ## Alerts
 
@@ -98,4 +112,4 @@ cargo test real_ -- --ignored --nocapture
 
 Sample logs (optional): `C:\Logs\wealth-online`.
 
-The viewer never writes to MongoDB, never creates indexes, and does not treat other local databases such as `CentralLogs` as Blackbox.
+The viewer never changes log files.

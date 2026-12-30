@@ -1,9 +1,7 @@
 //! Preset log-folder setup: save paths and load the latest day or period.
 
-use crate::mongo::test_connection;
 use crate::prefs::{
     load_log_setup, new_log_source_id, save_log_setup, LoadPeriod, LogSetup, LogSource,
-    BLACKBOX_COLLECTIONS,
 };
 use crate::sources::{detect_log_folders, file_names, resolve_log_setup, SourcePreview};
 use crate::ui::Icon;
@@ -49,9 +47,8 @@ pub fn SetupPage(
     });
     let preview = preview();
     let enabled_count = setup().sources.iter().filter(|s| s.enabled).count();
-    let mongo_enabled = setup().mongo.enabled;
-    let can_load = ((enabled_count > 0 && !preview.files.is_empty()) || mongo_enabled) && !loading;
-    let mongo = setup().mongo.clone();
+    let can_load = enabled_count > 0 && !preview.files.is_empty() && !loading;
+    let decrypt_key = setup().decrypt_key.clone();
     let period = setup().period;
     let selected_day = setup().selected_day(today);
     let date_value = selected_day.format("%Y-%m-%d").to_string();
@@ -64,7 +61,7 @@ pub fn SetupPage(
                 div {
                     h2 { class: "section-title", "Log folders" }
                     p { class: "section-sub",
-                        "Save each log folder once. The viewer then loads the latest day, a previous date, or another period from every enabled path, and can also read BlackboxLogs from MongoDB."
+                        "Save each log folder once. The viewer then loads the latest day, a previous date, or another period from every enabled path."
                     }
                 }
                 button {
@@ -75,7 +72,7 @@ pub fn SetupPage(
                 }
             }
 
-            if setup().sources.is_empty() && !setup().mongo.enabled {
+            if setup().sources.is_empty() {
                 div { class: "card empty-hero setup-empty",
                     h2 { "No preset folders yet" }
                     p { "Add each service log folder. After that, Load preset logs picks the latest day automatically." }
@@ -267,7 +264,7 @@ pub fn SetupPage(
                             on_changed.call(());
                         },
                     }
-                    "Load these folders and MongoDB automatically when the app starts"
+                    "Load these folders automatically when the app starts"
                 }
 
                 div { class: "setup-period-row",
@@ -354,177 +351,37 @@ pub fn SetupPage(
                     "{preview.summary}"
                 }
                 p { class: "muted",
-                    "Timezone and secret redaction are under Options in the toolbar. Tail checks loaded files every 30s and only reads new events. A newer Blackbox document id refreshes the loaded data."
+                    "Timezone and secret redaction are under Options in the toolbar. Tail checks loaded files every 30s and only reads new events."
                 }
             }
 
             div {
-                h2 { class: "section-title setup-heading", "Blackbox MongoDB" }
+                h2 { class: "section-title setup-heading", "Encrypted logs" }
                 p { class: "section-sub",
-                        "Read-only. The viewer queries BlackboxLogs by the period above and never writes to MongoDB. Payloads are encrypted; paste the same Base64 key as Blackbox__Encryption__Key. Store credentials in this local Setup form only."
+                    "Blackbox log files keep bodies, headers, SQL and errors encrypted. Paste the same Base64 key as Blackbox__Encryption__Key to read them. The key stays on this PC."
                 }
             }
-            div { class: "card setup-options setup-mongo",
-                label { class: "watch-check",
-                    input {
-                        r#type: "checkbox",
-                        checked: mongo.enabled,
-                        onchange: move |e| {
-                            setup.with_mut(|s| s.mongo.enabled = e.checked());
-                            save_log_setup(&setup());
-                            on_changed.call(());
-                        },
-                    }
-                    "Load BlackboxLogs for the selected period"
-                }
+            div { class: "card setup-options",
                 div { class: "setup-period-row",
                     label { class: "setup-field setup-field-wide",
                         span { "Decrypt key" }
                         input {
                             class: "input",
                             r#type: "password",
-                            value: "{mongo.decrypt_key}",
+                            value: "{decrypt_key}",
+                            disabled: loading,
                             onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.decrypt_key = e.value());
+                                setup.with_mut(|s| s.decrypt_key = e.value().trim().to_string());
                                 save_log_setup(&setup());
-                            },
-                        }
-                    }
-                    label { class: "setup-field setup-field-wide",
-                        span { "Connection string" }
-                        input {
-                            class: "input",
-                            value: "{mongo.connection_string}",
-                            onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.connection_string = e.value());
-                                save_log_setup(&setup());
-                            },
-                        }
-                    }
-                    label { class: "setup-field",
-                        span { "Database" }
-                        input {
-                            class: "input",
-                            value: "{mongo.database}",
-                            onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.database = e.value());
-                                save_log_setup(&setup());
-                            },
-                        }
-                    }
-                    label { class: "setup-field",
-                        span { "Max docs / collection" }
-                        input {
-                            class: "input setup-days-input",
-                            r#type: "number",
-                            min: "1",
-                            value: "{mongo.max_docs_per_collection}",
-                            onchange: move |e| {
-                                if let Ok(n) = e.value().parse::<usize>() {
-                                    setup.with_mut(|s| s.mongo.max_docs_per_collection = n.max(1));
-                                    save_log_setup(&setup());
+                                on_changed.call(());
+                                if setup().has_enabled_sources() {
+                                    on_load.call(());
                                 }
                             },
                         }
                     }
-                }
-                div { class: "setup-period-row",
-                    label { class: "setup-field",
-                        span { "TenantId (optional)" }
-                        input {
-                            class: "input",
-                            value: "{mongo.tenant_id}",
-                            onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.tenant_id = e.value());
-                                save_log_setup(&setup());
-                            },
-                        }
-                    }
-                    label { class: "setup-field",
-                        span { "UserId (optional)" }
-                        input {
-                            class: "input",
-                            value: "{mongo.user_id}",
-                            onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.user_id = e.value());
-                                save_log_setup(&setup());
-                            },
-                        }
-                    }
-                    label { class: "setup-field",
-                        span { "Severity (optional)" }
-                        input {
-                            class: "input",
-                            value: "{mongo.severity}",
-                            placeholder: "Error",
-                            onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.severity = e.value());
-                                save_log_setup(&setup());
-                            },
-                        }
-                    }
-                    label { class: "watch-check",
-                        input {
-                            r#type: "checkbox",
-                            checked: mongo.tls,
-                            onchange: move |e| {
-                                setup.with_mut(|s| s.mongo.tls = e.checked());
-                                save_log_setup(&setup());
-                            },
-                        }
-                        "TLS"
-                    }
-                }
-                div { class: "status-chips",
-                    for name in BLACKBOX_COLLECTIONS.iter().copied() {
-                        {
-                            let enabled = mongo.collections.iter().any(|c| c == name);
-                            rsx! {
-                                button {
-                                    class: if enabled { "btn btn-grid is-on" } else { "btn btn-grid" },
-                                    "aria-pressed": if enabled { "true" } else { "false" },
-                                    onclick: move |_| {
-                                        setup.with_mut(|s| {
-                                            if let Some(pos) = s.mongo.collections.iter().position(|c| c == name) {
-                                                s.mongo.collections.remove(pos);
-                                            } else {
-                                                s.mongo.collections.push(name.to_string());
-                                            }
-                                        });
-                                        save_log_setup(&setup());
-                                        on_changed.call(());
-                                    },
-                                    "{name}"
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "setup-toolbar",
-                    button {
-                        class: "btn",
-                        disabled: loading,
-                        onclick: move |_| {
-                            let source = setup().mongo.clone();
-                            spawn(async move {
-                                on_status.call("Testing MongoDB connection…".into());
-                                let result = tokio::task::spawn_blocking(move || test_connection(&source))
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Test task failed: {e}")));
-                                match result {
-                                    Ok(msg) => on_status.call(msg),
-                                    Err(err) => on_status.call(format!("MongoDB unavailable: {err}")),
-                                }
-                            });
-                        },
-                        "Test connection"
-                    }
-                }
-                p { class: "muted",
-                    "Default URI mongodb://localhost:27017 · database BlackboxLogs. Use a read-only MongoDB user."
                 }
             }
-
         }
     }
 }
@@ -675,10 +532,9 @@ fn setup_listing_key(setup: &crate::prefs::LogSetup) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{sources}|{}|{}|{}|{}",
+        "{sources}|{}|{}|{}",
         setup.period.as_str(),
         setup.load_date.as_deref().unwrap_or(""),
-        setup.last_n_days,
-        setup.mongo.enabled
+        setup.last_n_days
     )
 }
