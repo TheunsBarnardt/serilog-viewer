@@ -420,6 +420,15 @@ mod tests {
         assert_eq!(entry.request_path(), Some("/Auth"));
         assert_eq!(entry.trace_id.as_deref(), Some("abc"));
 
+        let collector = r#"{"@t":"2026-12-28T05:00:00.000Z","@l":"Information","@mt":"HTTP {RequestMethod} {RequestPath}","@m":"HTTP GET /orders","RequestMethod":"GET","RequestPath":"/orders","StatusCode":200,"TraceId":"ui-trace","Application":"Checkout.Ui"}"#;
+        let entry = parse_ndjson(collector, Path::new("collector.json"), 0)
+            .entries
+            .into_iter()
+            .next()
+            .expect("collector");
+        assert_eq!(entry.trace_id.as_deref(), Some("ui-trace"));
+        assert_eq!(entry.request_path(), Some("/orders"));
+
         let fallback = r#"{"Timestamp":"2026-12-15T13:25:00.8608306+02:00","Level":"Warning","Message":"disk almost full","Properties":{}}"#;
         let entry = parse_ndjson(fallback, Path::new("t.json"), 0)
             .entries

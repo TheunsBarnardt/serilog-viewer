@@ -1,0 +1,22 @@
+[package]
+name = "blackbox"
+version = "0.1.0"
+edition = "2021"
+description = "Serilog Blackbox collector: ingest, encrypt, write MongoDB"
+
+[[bin]]
+name = "blackbox"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+mongodb = { version = "3.2", features = ["rustls-tls"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
+uuid = { version = "1", features = ["v4"] }

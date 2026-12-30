@@ -1,6 +1,6 @@
 # Blackbox payload encryption
 
-Shared contract for `Wealth.Online.Api` and this viewer. Full source of truth: `C:\Work\Sasfin.Wealth.Online.Api\docs\blackbox\ENCRYPTION.md`.
+Shared contract for the Blackbox collector and this viewer. The collector encrypts payloads; the viewer decrypts them.
 
 - AES-256-GCM, 32-byte Base64 key, 12-byte nonce, 16-byte tag
 - AAD is UTF-8 `EventId`

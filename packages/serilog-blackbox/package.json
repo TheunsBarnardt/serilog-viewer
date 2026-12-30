@@ -1,0 +1,11 @@
+{
+  "name": "serilog-blackbox",
+  "version": "0.1.0",
+  "description": "Serilog-style logger that posts events to a Blackbox collector",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "express.js", "browser.js"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

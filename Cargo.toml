@@ -27,3 +27,7 @@ tauri-winrt-notification = "0.9"
 [features]
 default = ["desktop"]
 desktop = ["dioxus/desktop"]
+
+[workspace]
+members = ["collector"]
+resolver = "2"

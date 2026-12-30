@@ -2,6 +2,36 @@
 
 Desktop Serilog NDJSON analyzer built with Dioxus and a Rust/UI-inspired (shadcn-style) layout.
 
+## Blackbox collector
+
+Any API or UI can log Serilog events to the collector. The collector encrypts payloads and writes `BlackboxLogs`. The desktop viewer stays read-only.
+
+```bash
+# Collector (holds Mongo URI and encryption key)
+set BLACKBOX_ENCRYPTION_KEY=...
+set BLACKBOX_MONGO_URI=mongodb://...
+cargo run -p blackbox -- serve
+```
+
+```csharp
+Log.Logger = new LoggerConfiguration()
+    .WriteTo.Blackbox(collectorUrl: "http://127.0.0.1:4319", application: "Checkout.Api")
+    .CreateLogger();
+```
+
+```js
+const { createLogger } = require("serilog-blackbox");
+const log = createLogger({ application: "Checkout.Ui", collectorUrl: "http://127.0.0.1:4319" });
+log.information("Checkout started", { TraceId });
+```
+
+```bash
+echo {"@m":"hello","Application":"script"} | cargo run -p blackbox -- emit
+cargo run -p blackbox -- health
+```
+
+Collector posts (`/v1/events`, `/v1/clef`, `/health`) are not stored as application events.
+
 ## Run
 
 ```bash
