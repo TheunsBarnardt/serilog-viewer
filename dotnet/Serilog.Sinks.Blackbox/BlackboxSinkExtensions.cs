@@ -1,4 +1,3 @@
-using System.Text;
 using Microsoft.Extensions.Configuration;
 using Serilog.Configuration;
 using Serilog.Events;
@@ -30,18 +29,8 @@ public static class BlackboxSinkExtensions
         BlackboxOptions options,
         LogEventLevel restrictedToMinimumLevel = LogEventLevel.Verbose)
     {
-        var path = options.FilePath();
         return writeTo.Fallible(
-            sink => sink.File(
-                new BlackboxFormatter(options),
-                path,
-                restrictedToMinimumLevel,
-                fileSizeLimitBytes: options.MaxFileBytes,
-                rollingInterval: RollingInterval.Day,
-                rollOnFileSizeLimit: true,
-                retainedFileCountLimit: null,
-                retainedFileTimeLimit: TimeSpan.FromDays(Math.Max(1, options.RetentionDays)),
-                encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)),
-            new BlackboxFailures(path));
+            sink => BlackboxFile.Open(sink, new BlackboxFormatter(options), options, restrictedToMinimumLevel),
+            new BlackboxFailures(options.FilePath()));
     }
 }

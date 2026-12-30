@@ -1,4 +1,6 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -60,11 +62,20 @@ public static class BlackboxHostExtensions
     /// <summary>Accept events from a browser app at <c>{pattern}/v1/events</c>, without sign-in.</summary>
     public static IEndpointConventionBuilder MapBlackboxEvents(this IEndpointRouteBuilder endpoints, string pattern = "/blackbox")
     {
-        var writer = Writer(endpoints.ServiceProvider);
-        return endpoints
-            .MapPost(pattern.TrimEnd('/') + "/v1/events", context => BrowserEvents.HandleAsync(context, writer.Logger))
-            .AllowAnonymous();
+        var logger = Writer(endpoints.ServiceProvider).Logger;
+        return endpoints.MapBlackboxEvents(
+            (context, item) => logger.Write(BrowserEvents.ToLogEvent(item, ClientAddress.Resolve(context))), pattern);
     }
+
+    /// <summary>
+    /// The same endpoint for an app that records events itself. It checks the size and shape; <paramref name="write"/> gets each event.
+    /// Do not trust a UserId or ClientIp in it, because anyone can post here.
+    /// </summary>
+    public static IEndpointConventionBuilder MapBlackboxEvents(
+        this IEndpointRouteBuilder endpoints, Action<HttpContext, JsonElement> write, string pattern = "/blackbox") =>
+        endpoints
+            .MapPost(pattern.TrimEnd('/') + "/v1/events", context => BrowserEvents.HandleAsync(context, write))
+            .AllowAnonymous();
 
     private static BlackboxWriter Writer(IServiceProvider services) =>
         services.GetService<BlackboxWriter>()

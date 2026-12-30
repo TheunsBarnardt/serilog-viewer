@@ -34,7 +34,7 @@ public sealed class BlackboxFileTests : IDisposable
         Directory.CreateDirectory(_folder);
 
         var payload = Decrypt(eventId, envelope);
-        var again = BlackboxFormatter.Encrypt(Convert.FromBase64String(Key), eventId, payload, Convert.FromBase64String("ERERERERERERERER"));
+        var again = BlackboxEncryption.Encrypt(Convert.FromBase64String(Key), eventId, payload, Convert.FromBase64String("ERERERERERERERER"));
 
         Assert.Equal(data, again["data"]!.GetValue<string>());
     }
@@ -59,6 +59,38 @@ public sealed class BlackboxFileTests : IDisposable
         var payload = JsonNode.Parse(Decrypt(line["EventId"]!.GetValue<string>(), line["Enc"]!.AsObject()))!;
         Assert.Equal("client 12345", payload["Exception"]!["Message"]!.GetValue<string>());
         Assert.Equal("12345", payload["Properties"]!["Client"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Changed_data_cannot_be_decrypted()
+    {
+        Directory.CreateDirectory(_folder);
+        var document = new JsonObject { ["EventId"] = "e1", ["Path"] = "/login", ["RequestBody"] = "secret" };
+        var encryption = new BlackboxEncryption(Key);
+        encryption.Encrypt(document);
+        Assert.Null(document["RequestBody"]);
+
+        var restored = document.DeepClone().AsObject();
+        encryption.Decrypt(restored);
+        Assert.Equal("secret", (string?)restored["RequestBody"]);
+
+        document["EventId"] = "e2";
+        Assert.ThrowsAny<CryptographicException>(() => encryption.Decrypt(document));
+    }
+
+    [Fact]
+    public void An_app_can_write_its_own_documents()
+    {
+        using (var file = new BlackboxFile(new BlackboxOptions { LogPath = _folder, MaxFileBytes = 2000, Encryption = { Key = Key } }))
+        {
+            for (var i = 0; i < 10; i++)
+                Assert.Null(file.Write(new JsonObject { ["EventId"] = $"e{i}", ["RequestBody"] = new string('x', 400) }));
+            Assert.NotNull(file.Write(new JsonObject { ["RequestBody"] = "no id" }));
+        }
+
+        Assert.Equal(10, Lines().Count);
+        Assert.True(Directory.GetFiles(_folder).Length > 1);
+        Assert.All(Lines(), line => Assert.Null(line["RequestBody"]));
     }
 
     [Theory]

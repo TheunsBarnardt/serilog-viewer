@@ -1,6 +1,6 @@
 # Blackbox log format and encryption
 
-Shared contract. `Serilog.Sinks.Blackbox` and Wealth.Online.Api write it; this viewer reads it.
+Shared contract. `Serilog.Sinks.Blackbox` (.NET) and `serilog-blackbox` (Node) write it; this viewer reads it.
 
 A file holds one JSON object per line. `EventId`, `TimestampUtc`, `Severity`, `Application`, `Collection`, `TraceId`, `Path`, `StatusCode` and similar fields are readable, so events can be found without the key. These fields are encrypted together in `Enc`: `Query`, `Url`, `Message`, `MessageTemplate`, `RequestBody`, `ResponseBody`, `RequestHeaders`, `ResponseHeaders`, `SqlCommandText`, `SqlParameters`, `Exception`, `Properties`.
 

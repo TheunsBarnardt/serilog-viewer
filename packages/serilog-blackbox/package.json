@@ -1,10 +1,16 @@
 {
   "name": "serilog-blackbox",
   "version": "1.0.0",
-  "description": "Serilog-style logger that sends browser and Node events to a .NET app that uses Serilog.Sinks.Blackbox",
+  "description": "Blackbox logging for browser apps and Node servers, in the same encrypted files as Serilog.Sinks.Blackbox",
   "main": "index.js",
   "types": "index.d.ts",
-  "files": ["index.js", "index.d.ts", "describe-error.js", "express.js", "browser.js"],
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./browser": { "types": "./browser.d.ts", "default": "./browser.js" },
+    "./node": { "types": "./node.d.ts", "default": "./node.js" }
+  },
+  "files": ["index.js", "index.d.ts", "browser.js", "browser.d.ts", "node.js", "node.d.ts", "file.js", "describe-error.js"],
+  "engines": { "node": ">=20" },
   "scripts": {
     "test": "node --test test/*.test.js"
   }

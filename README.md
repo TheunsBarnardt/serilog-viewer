@@ -38,14 +38,36 @@ The one setting to fill in is the key, best as the environment variable `Blackbo
 
 The app's account needs write access to the log folder. If it cannot write, it says so on the error output and keeps running. Levels and other sinks go in the usual `Serilog` section.
 
-A browser app (package in `packages/serilog-blackbox`) sends events to the API it already uses:
+Install the package from the `Wealth.Digital` feed: `dotnet add package Serilog.Sinks.Blackbox`. An app that builds its own documents, like Wealth.Online.Api, can use the parts: `BlackboxFile`, `BlackboxEncryption`, `ClientAddress` and `MapBlackboxEvents(write)`.
 
-```js
-const { installBrowser } = require("serilog-blackbox/browser");
-const log = installBrowser({ application: "Checkout.Ui", url: "https://my-api/blackbox" });
-log.information("Checkout started");
+### Browser and Node apps
+
+The npm package is in `packages/serilog-blackbox`. Run `npm pack` there and commit the `.tgz` in the app, for example in `vendor/`, so its pipeline needs no feed login:
+
+```json
+"serilog-blackbox": "file:vendor/serilog-blackbox-1.0.0.tgz"
 ```
 
+A browser app sends its uncaught errors to the server it already uses. Add `captureFetch: true` to log every fetch call too.
+
+```js
+import { installBrowser } from 'serilog-blackbox/browser';
+const log = installBrowser({ application: 'Checkout.Ui', url: 'https://my-api/blackbox' });
+log.information('Checkout started');
+```
+
+A Node server writes the same files as a .NET app. This records every request, `console.warn`, `console.error` and crashes:
+
+```js
+import { installNode } from 'serilog-blackbox/node';
+installNode({ application: 'Checkout.Web' });
+```
+
+It uses `Blackbox__Encryption__Key`, `Blackbox__LogPath`, `Blackbox__Environment`, `Blackbox__RetentionDays` and `Blackbox__MaxFileBytes`. In Next.js, call it from `register()` in `instrumentation.ts`, when `NEXT_RUNTIME` is `nodejs`. To accept browser events, add `app/blackbox/v1/events/route.ts`:
+
+```js
+export { browserEvents as POST } from 'serilog-blackbox/node';
+```
 ## Run
 
 ```bash

@@ -1,7 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createLogger, describeError, isBlackboxUrl, startTrace } = require('../index');
-const { clientIp } = require('../express');
 
 test('an Angular HttpErrorResponse keeps its message and server answer', () => {
   const text = describeError({
@@ -40,20 +39,17 @@ test('the logger posts the described error', async () => {
   }
   assert.equal(target, '/blackbox/v1/events');
   assert.equal(sent['@x'], 'Error: offline');
-  assert.equal(sent.Exception, 'Error: offline');
-});
-
-test('clientIp prefers the visitor over the proxy', () => {
-  const ip = '10.0.0.4';
-  assert.equal(clientIp({ headers: { 'cf-connecting-ip': '203.0.113.5', 'x-forwarded-for': '198.51.100.1' }, ip }), '203.0.113.5');
-  assert.equal(clientIp({ headers: { 'x-forwarded-for': '203.0.113.5:51000, 172.68.0.1' }, ip }), '203.0.113.5');
-  assert.equal(clientIp({ headers: { 'x-forwarded-for': '[2001:db8::1]:443' }, ip }), '2001:db8::1');
-  assert.equal(clientIp({ headers: { 'x-forwarded-for': 'unknown' }, ip: '::ffff:10.0.0.4' }), '10.0.0.4');
 });
 
 test('the logger does not log its own calls', () => {
   assert.equal(isBlackboxUrl('https://api.example/blackbox/v1/events'), true);
   assert.equal(isBlackboxUrl('/Auth/Account/Login'), false);
+});
+
+test('an empty url turns the logger off', (t) => {
+  const calls = t.mock.method(globalThis, 'fetch', () => Promise.resolve());
+  createLogger({ application: 'Test.Ui', url: '' }).information('hello');
+  assert.equal(calls.mock.callCount(), 0);
 });
 
 test('startTrace keeps a 32-char id from traceparent', () => {

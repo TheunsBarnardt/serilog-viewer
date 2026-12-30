@@ -2,20 +2,19 @@
 
 const { describeError } = require('./describe-error');
 
-// Where the .NET app maps app.MapBlackboxEvents(). A Node app needs the full address.
 const DEFAULT_URL = '/blackbox';
 
-let activeTraceId = randomTraceId();
-let options = { application: 'app', url: DEFAULT_URL };
+let activeTraceId = newTraceId();
 
-function randomTraceId() {
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
+function newTraceId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** The trace id in a traceparent header, or undefined. */
+function parseTraceparent(traceparent) {
+  const id = String(traceparent || '').split('-')[1];
+  return /^[0-9a-f]{32}$/i.test(id) ? id.toLowerCase() : undefined;
 }
 
 /** True for the logger's own calls, which must not be logged. */
@@ -28,80 +27,47 @@ function currentTraceId() {
 }
 
 function startTrace(traceparent) {
-  if (traceparent) {
-    const parts = String(traceparent).split('-');
-    if (parts.length >= 2 && parts[1].length === 32) {
-      activeTraceId = parts[1];
-      return activeTraceId;
-    }
-  }
-  activeTraceId = randomTraceId();
+  activeTraceId = parseTraceparent(traceparent) || newTraceId();
   return activeTraceId;
 }
 
-function emit(level, message, properties, error) {
-  const event = Object.assign(
-    {
+/** A logger that posts to `{url}/v1/events`. An empty url turns it off. */
+function createLogger(options) {
+  const url = (options.url ?? DEFAULT_URL).replace(/\/$/, '');
+
+  function emit(level, message, properties, error) {
+    if (options.url === '') return;
+    const event = {
       '@t': new Date().toISOString(),
       '@l': level,
-      '@mt': message,
       '@m': message,
       Application: options.application,
-      TraceId: (properties && properties.TraceId) || activeTraceId,
-      EventCategory: error ? 'exception' : (properties && properties.EventCategory) || 'application',
-    },
-    properties || {}
-  );
-  if (error) {
-    event['@x'] = describeError(error);
-    event.Exception = event['@x'];
-  }
-  if (isBlackboxUrl(event.Path || event.RequestPath || event.Url)) {
-    return;
-  }
-  const headers = { 'Content-Type': 'application/json' };
-  const body = JSON.stringify({ events: [event] });
-  try {
-    if (typeof fetch === 'function') {
-      fetch(options.url.replace(/\/$/, '') + '/v1/events', {
+      TraceId: activeTraceId,
+      EventCategory: error === undefined ? 'application' : 'exception',
+      ...properties,
+    };
+    if (error !== undefined) event['@x'] = describeError(error);
+    if (isBlackboxUrl(event.Path || event.RequestPath || event.Url)) return;
+
+    const failed = (err) => console.error('Blackbox event not sent:', err && err.message ? err.message : err);
+    try {
+      fetch(url + '/v1/events', {
         method: 'POST',
-        headers,
-        body,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events: [event] }),
         keepalive: true,
-      }).catch((err) => console.error('Blackbox event not sent:', err && err.message ? err.message : err));
+      }).catch(failed);
+    } catch (err) {
+      failed(err);
     }
-  } catch (err) {
-    console.error('Blackbox event not sent:', err && err.message ? err.message : err);
   }
-}
 
-function createLogger(opts) {
-  options = Object.assign({ url: DEFAULT_URL }, opts || {});
-  const api = {
-    debug(message, properties) {
-      emit('Debug', message, properties);
-    },
-    information(message, properties) {
-      emit('Information', message, properties);
-    },
-    warning(message, properties) {
-      emit('Warning', message, properties);
-    },
-    error(error, message, properties) {
-      emit('Error', message, properties, error);
-    },
-    forTrace(traceId) {
-      activeTraceId = traceId;
-      return api;
-    },
+  return {
+    debug: (message, properties) => emit('Debug', message, properties),
+    information: (message, properties) => emit('Information', message, properties),
+    warning: (message, properties) => emit('Warning', message, properties),
+    error: (error, message, properties) => emit('Error', message, properties, error === undefined ? 'undefined' : error),
   };
-  return api;
 }
 
-module.exports = {
-  createLogger,
-  currentTraceId,
-  startTrace,
-  isBlackboxUrl,
-  describeError,
-};
+module.exports = { createLogger, currentTraceId, startTrace, newTraceId, parseTraceparent, isBlackboxUrl, describeError };

@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
-using Serilog.Core;
 using Serilog.Events;
 using Serilog.Parsing;
 
@@ -22,7 +21,7 @@ internal static class BrowserEvents
     private static readonly string[] Ignored =
         ["@t", "@l", "@mt", "@m", "@x", "TraceId", "EventCategory", "ClientIp", "UserId", "Properties"];
 
-    public static async Task HandleAsync(HttpContext context, Logger logger)
+    public static async Task HandleAsync(HttpContext context, Action<HttpContext, JsonElement> write)
     {
         if (context.Request.ContentLength is not { } length)
         {
@@ -47,11 +46,10 @@ internal static class BrowserEvents
                 return;
             }
 
-            var clientIp = ClientAddress.Resolve(context);
             foreach (var item in events.EnumerateArray())
             {
                 if (item.ValueKind == JsonValueKind.Object)
-                    logger.Write(ToLogEvent(item, clientIp));
+                    write(context, item);
             }
             context.Response.StatusCode = StatusCodes.Status202Accepted;
         }

@@ -11,8 +11,11 @@ public static class ClientAddress
 {
     private static readonly string[] Headers = ["CF-Connecting-IP", "True-Client-IP", "X-Forwarded-For"];
 
-    public static string? Resolve(HttpContext context)
+    public static string? Resolve(HttpContext? context)
     {
+        if (context is null)
+            return null;
+
         foreach (var header in Headers)
         {
             var first = context.Request.Headers[header].ToString().Split(',')[0].Trim();
