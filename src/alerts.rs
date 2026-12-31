@@ -1,11 +1,12 @@
 //! Alerts for what is new since the logs were loaded: serious findings, error groups and Watch
 //! rules. The first look at a load is the baseline, so old problems never raise an alert.
 
+use crate::attack_rules::{AttackRules, Rule};
 use crate::clusters::{ErrorCluster, Trend};
 use crate::evidence::Call;
 use crate::filter::EventSet;
 use crate::format::day_of;
-use crate::investigate::{Finding, Investigation, Severity};
+use crate::investigate::{role_key, user_name, Finding, Investigation, Severity};
 use crate::known_errors::{Known, Statuses};
 use crate::marks::Marks;
 use crate::model::LogEntry;
@@ -42,6 +43,8 @@ pub struct Snapshot<'a> {
     pub known: &'a Statuses,
     pub marks: &'a Marks,
     pub rules: &'a [WatchRule],
+    /// Mask user names in the details.
+    pub redact: bool,
 }
 
 /// What was already there or already reported in the current load.
@@ -51,6 +54,7 @@ pub struct Tracker {
     /// Finding title → its calls. A finding grows while an attack goes on, and its key can
     /// change with it, so it is recognised by the calls it shares.
     findings: HashMap<String, HashSet<u64>>,
+    attack_rules: AttackRules,
     errors: HashMap<String, ErrorState>,
     rules: HashMap<String, RuleState>,
 }
@@ -103,6 +107,11 @@ impl Tracker {
             };
         }
         let mut out = self.findings(now);
+        // Changed attack rules find other things in the same logs, which is not news.
+        if self.attack_rules != now.inv.rules {
+            self.attack_rules = now.inv.rules.clone();
+            out.clear();
+        }
         out.extend(self.errors(now));
         out.extend(self.rules(now));
         if baseline {
@@ -115,28 +124,42 @@ impl Tracker {
         let mut out = Vec::new();
         let high = |f: &&Finding| f.severity == Severity::High;
         for f in now.inv.reviewed(now.marks).findings.iter().filter(high) {
-            if self.remember(&now.inv.calls, f) {
+            if self.remember(&now.inv.calls, &f.title, &f.calls) {
                 add(&mut out, Page::Investigate, &f.title, 1, f.detail.clone());
             }
         }
         // Reviewed already, so taking the mark away later is not news.
         for f in now.inv.findings.iter().filter(high) {
             if now.marks.is_excluded(&f.source) || now.marks.is_excluded(&f.key) {
-                self.remember(&now.inv.calls, f);
+                self.remember(&now.inv.calls, &f.title, &f.calls);
+            }
+        }
+        // Someone has to say that a role change is right, also when an admin made it.
+        for &i in &now.inv.role_changes {
+            let call = &now.inv.calls[i];
+            let title = Rule::RoleChange.info().name;
+            if self.remember(&now.inv.calls, title, &[i])
+                && now.marks.verdict(&role_key(call)).is_none()
+            {
+                let who = match call.actor() {
+                    Some(user) => format!("Done by {}", user_name(user, now.redact)),
+                    None => "The logs do not say who did it".into(),
+                };
+                let detail = format!("{who}, on {}. Is this OK?", call.route);
+                add(&mut out, Page::Investigate, title, 1, detail);
             }
         }
         out
     }
 
     /// True when none of its calls were in a finding of this kind before.
-    fn remember(&mut self, calls: &[Call], finding: &Finding) -> bool {
-        let ids: Vec<u64> = finding
-            .calls
+    fn remember(&mut self, calls: &[Call], title: &str, at: &[usize]) -> bool {
+        let ids: Vec<u64> = at
             .iter()
             .map(|&i| &calls[i])
             .map(|c| hash(&(c.time_ms, &c.method, &c.route_key, &c.correlation)))
             .collect();
-        let seen = self.findings.entry(finding.title.clone()).or_default();
+        let seen = self.findings.entry(title.to_string()).or_default();
         let new = !ids.iter().any(|id| seen.contains(id));
         seen.extend(ids);
         new
@@ -476,6 +499,7 @@ mod tests {
                 known: &self.known,
                 marks: &self.marks,
                 rules: &self.rules,
+                redact: false,
             })
         }
     }
@@ -500,6 +524,28 @@ mod tests {
 
     fn titles(alerts: &[Alert]) -> Vec<&str> {
         alerts.iter().map(|a| a.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_break_in_alerts_when_the_last_step_happens() {
+        let line = |n: u32, method: &str, path: &str, status: i64| {
+            format!(
+                "{{\"Timestamp\":\"2026-01-05T08:{n:02}:00Z\",\"Level\":\"Information\",\"MessageTemplate\":\"x\",\"Properties\":{{\"RequestId\":\"r{n}\",\"RequestMethod\":\"{method}\",\"RequestPath\":\"{path}\",\"StatusCode\":{status},\"ActorId\":\"u-1\"}}}}"
+            )
+        };
+        let mut lines: Vec<String> = (0..20)
+            .map(|n| line(n, "POST", "/A/Auth/Account/Login", 401))
+            .collect();
+        lines.push(line(21, "POST", "/A/Auth/Account/Login", 200));
+        let title = "Break-in after failed logins";
+        let mut t = Test::default();
+        assert!(t.look(1, &entries(&lines)).is_empty());
+        lines.push(line(22, "GET", "/A/Client/GetClientDetails", 200));
+        let found = t.look(1, &entries(&lines));
+        assert!(titles(&found).contains(&title), "{found:?}");
+        lines.push(line(23, "POST", "/A/Client/UpdateClient", 200));
+        let again = t.look(1, &entries(&lines));
+        assert!(!titles(&again).contains(&title), "one alert per break-in");
     }
 
     #[test]
@@ -553,6 +599,81 @@ mod tests {
             .look(1, &attack)
             .iter()
             .all(|a| a.page != Page::Investigate));
+    }
+
+    #[test]
+    fn a_new_role_change_asks_if_it_is_ok_also_for_an_admin() {
+        let role = |m: u32| {
+            call(m, 200, "")
+                .replacen("\"Properties\":{", "\"Properties\":{\"UserId\":\"boss\",\"RequestMethod\":\"POST\",\"RequestPath\":\"/Api/Admin/AddUserRoles\",\"Old\":{", 1)
+                .replacen("}}", "},\"StatusCode\":200}}", 1)
+        };
+        let mut rules = AttackRules::default();
+        rules.admins = vec!["boss".into()];
+        let look = |tracker: &mut Tracker, lines: &[String], redact: bool| {
+            let entries = entries(lines);
+            let inv = crate::investigate::analyze_with(&entries, None, &rules);
+            tracker.observe(&Snapshot {
+                load_id: 1,
+                entries: &entries,
+                inv: &inv,
+                clusters: &[],
+                known: &Statuses::default(),
+                marks: &Marks::default(),
+                rules: &[],
+                redact,
+            })
+        };
+        for (redact, name) in [(false, "Done by boss,"), (true, "Done by ***")] {
+            let mut tracker = Tracker::default();
+            let mut lines = vec![role(1)];
+            assert!(
+                look(&mut tracker, &lines, redact).is_empty(),
+                "already there"
+            );
+            lines.push(role(2));
+            let found = look(&mut tracker, &lines, redact);
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                (found[0].title.as_str(), found[0].count),
+                ("Roles changed", 1)
+            );
+            assert!(found[0].detail.starts_with(name), "{}", found[0].detail);
+            assert!(!notification_text(&found).1.contains("boss"));
+            assert!(look(&mut tracker, &lines, redact).is_empty(), "told once");
+        }
+    }
+
+    #[test]
+    fn changed_attack_rules_do_not_alert_about_old_calls() {
+        let attack = attack_log(Some("203.0.113.5"));
+        let mut strict = AttackRules::default();
+        strict.flag_at = 100;
+        for info in crate::attack_rules::RULES {
+            let mut settings = strict.get(info.rule);
+            settings.enabled = false;
+            strict.set(info.rule, settings);
+        }
+        let mut tracker = Tracker::default();
+        let mut look = |entries: &[LogEntry], rules: &AttackRules| {
+            let inv = crate::investigate::analyze_with(entries, None, rules);
+            tracker.observe(&Snapshot {
+                load_id: 1,
+                entries,
+                inv: &inv,
+                clusters: &[],
+                known: &Statuses::default(),
+                marks: &Marks::default(),
+                rules: &[],
+                redact: false,
+            })
+        };
+        assert!(look(&attack[..30], &strict).is_empty());
+        assert!(look(&attack[..30], &AttackRules::default()).is_empty());
+        assert!(
+            !look(&attack, &AttackRules::default()).is_empty(),
+            "what comes in afterwards is news"
+        );
     }
 
     #[test]

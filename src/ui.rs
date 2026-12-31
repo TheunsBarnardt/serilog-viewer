@@ -10,6 +10,8 @@ pub fn Icon(name: &'static str) -> Element {
         "events" => "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
         "errors" => "M12 4 2.5 20h19zM12 10v4M12 17h.01",
         "investigate" => "M12 3l7.5 3v5.5c0 4.6-3.1 7.8-7.5 9.5-4.4-1.7-7.5-4.9-7.5-9.5V6zM12 8.5v4M12 15.5h.01",
+        "rules" => "M4 6l1.5 1.5L8 5M11 6h9M4 12l1.5 1.5L8 11M11 12h9M4 18l1.5 1.5L8 17M11 18h9",
+        "risks" => "M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 8v5M12 16h.01",
         "analytics" => "M4 4v16h16M8 15l4-5 3 3 5-7",
         "watch" => "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
         "setup" => "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.5v5M8 14.5v5",
@@ -80,6 +82,104 @@ pub fn Menu(
             if open() {
                 div { class: "menu-backdrop", onclick: move |_| open.set(false) }
                 div { class: "menu-panel", onclick: move |_| open.set(false), {children} }
+            }
+        }
+    }
+}
+
+/// Pulsing placeholder shown while content is still loading.
+///
+/// Matches the Rust/UI Skeleton: a rounded muted block with a pulse animation.
+#[component]
+pub fn Skeleton(#[props(into, optional)] class: Option<String>) -> Element {
+    let extra = class.unwrap_or_default();
+    let class = if extra.is_empty() {
+        "skeleton".to_string()
+    } else {
+        format!("skeleton {extra}")
+    };
+    rsx! {
+        div { class: "{class}", "aria-hidden": "true" }
+    }
+}
+
+/// Summary-style placeholder for a date change or a full log load.
+#[component]
+pub fn LoadPageSkeleton(table: bool) -> Element {
+    rsx! {
+        div {
+            class: "load-skeleton",
+            role: "status",
+            "aria-busy": "true",
+            "aria-live": "polite",
+            span { class: "sr-only",
+                if table { "Loading events…" } else { "Loading logs…" }
+            }
+            if table {
+                div { class: "card load-skeleton-card",
+                    div { class: "load-skeleton-table-head",
+                        Skeleton { class: "skeleton-h-4 skeleton-w-24" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-32" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-20" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-28 load-skeleton-ml-auto" }
+                    }
+                    for _ in 0..10 {
+                        div { class: "load-skeleton-table-row",
+                            Skeleton { class: "skeleton-h-4 skeleton-w-24" }
+                            Skeleton { class: "skeleton-h-4 skeleton-w-32" }
+                            Skeleton { class: "skeleton-h-4 skeleton-w-20" }
+                            Skeleton { class: "skeleton-h-4 skeleton-w-16 load-skeleton-ml-auto" }
+                        }
+                    }
+                }
+            } else {
+                div { class: "load-skeleton-head",
+                    Skeleton { class: "skeleton-h-4 skeleton-w-32" }
+                    Skeleton { class: "skeleton-h-3 skeleton-w-56" }
+                }
+                div { class: "kpi-row",
+                    for _ in 0..6 {
+                        div { class: "card kpi-card load-skeleton-kpi",
+                            Skeleton { class: "skeleton-h-3 skeleton-w-16" }
+                            Skeleton { class: "skeleton-h-8 skeleton-w-24" }
+                            Skeleton { class: "skeleton-h-3 skeleton-w-20" }
+                        }
+                    }
+                }
+                div { class: "summary-split",
+                    div { class: "card load-skeleton-card",
+                        Skeleton { class: "skeleton-h-4 skeleton-w-28" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-full" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-3-4" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-1-2" }
+                    }
+                    div { class: "card load-skeleton-card",
+                        Skeleton { class: "skeleton-h-4 skeleton-w-24" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-full" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-3-4" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-4-5" }
+                    }
+                }
+                div { class: "card load-skeleton-card",
+                    Skeleton { class: "skeleton-h-4 skeleton-w-32" }
+                    Skeleton { class: "skeleton-h-32 skeleton-w-full skeleton-rounded-xl" }
+                }
+                div { class: "card load-skeleton-card",
+                    div { class: "load-skeleton-table-head",
+                        Skeleton { class: "skeleton-h-4 skeleton-w-24" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-32" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-20" }
+                        Skeleton { class: "skeleton-h-4 skeleton-w-28 load-skeleton-ml-auto" }
+                    }
+                    for _ in 0..5 {
+                        div { class: "load-skeleton-table-row",
+                            Skeleton { class: "skeleton-h-4 skeleton-w-24" }
+                            Skeleton { class: "skeleton-h-4 skeleton-w-32" }
+                            Skeleton { class: "skeleton-h-4 skeleton-w-20" }
+                            Skeleton { class: "skeleton-h-4 skeleton-w-16 load-skeleton-ml-auto" }
+                        }
+                    }
+                }
             }
         }
     }

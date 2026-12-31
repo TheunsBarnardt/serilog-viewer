@@ -1,7 +1,9 @@
 //! Investigate page: what the attacker did, what was affected, and the analyst's review.
 
+use crate::advice::to_fix;
 use crate::attack_map::{build, AttackMap, AttackMapView, MapBox, MapFilter, Outcome};
-use crate::cloudflare::{load_export, EdgeExport, MatchStats};
+use crate::attack_rules::{load_rules, AttackRules, RuleId};
+use crate::cloudflare::{load_export, EdgeExport};
 use crate::clusters::{cluster_errors, ErrorCluster};
 use crate::evidence::{mask_record, mask_tail, Call, IpLink, Record};
 use crate::filter::{EventSet, LogFilters};
@@ -10,8 +12,8 @@ use crate::incident_report::{
     default_incident_file_name, write_affected_xlsx, write_incident_pdf, IncidentReport,
 };
 use crate::investigate::{
-    analyze, source_name, Affected, Finding, Impact, Incident, Investigation, Severity,
-    ACROSS_SOURCES,
+    analyze_with, role_key, source_name, user_name, Affected, Finding, Impact, Incident,
+    Investigation, Severity, ACROSS_SOURCES,
 };
 use crate::known_errors::{learn, Statuses};
 use crate::marks::{load_marks, save_marks, Marks, Verdict};
@@ -54,8 +56,12 @@ impl Deref for Analysis {
 }
 
 impl Analysis {
-    pub fn run(entries: Arc<Vec<LogEntry>>, edge: Option<Arc<EdgeExport>>) -> Self {
-        let inv = analyze(&entries, edge.as_deref());
+    pub fn run(
+        entries: Arc<Vec<LogEntry>>,
+        edge: Option<Arc<EdgeExport>>,
+        rules: &AttackRules,
+    ) -> Self {
+        let inv = analyze_with(&entries, edge.as_deref(), rules);
         let clusters = cluster_errors(&entries, &inv.calls);
         Self(Arc::new(AnalysisData {
             entries,
@@ -68,8 +74,12 @@ impl Analysis {
     }
 
     /// [`Self::run`], and add the error groups to the history saved on this PC.
-    pub fn run_and_learn(entries: Arc<Vec<LogEntry>>, edge: Option<Arc<EdgeExport>>) -> Self {
-        let mut done = Self::run(entries, edge);
+    pub fn run_and_learn(
+        entries: Arc<Vec<LogEntry>>,
+        edge: Option<Arc<EdgeExport>>,
+        rules: &AttackRules,
+    ) -> Self {
+        let mut done = Self::run(entries, edge, rules);
         if let Some(data) = Arc::get_mut(&mut done.0) {
             let times = || {
                 data.entries
@@ -85,13 +95,18 @@ impl Analysis {
         done
     }
 
-    pub fn is_for(&self, entries: &Arc<Vec<LogEntry>>, edge: &Option<Arc<EdgeExport>>) -> bool {
+    pub fn is_for(
+        &self,
+        entries: &Arc<Vec<LogEntry>>,
+        edge: &Option<Arc<EdgeExport>>,
+        rules: &AttackRules,
+    ) -> bool {
         let same_edge = match (&self.edge, edge) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        Arc::ptr_eq(&self.entries, entries) && same_edge
+        Arc::ptr_eq(&self.entries, entries) && same_edge && self.inv.rules == *rules
     }
 
     fn events_filter(&self, label: String, calls: &[usize]) -> LogFilters {
@@ -108,6 +123,8 @@ impl Analysis {
 pub struct InvestigateState {
     pub edge: Signal<Option<Arc<EdgeExport>>>,
     pub marks: Signal<Marks>,
+    /// The saved rules. Changing them checks the loaded logs again.
+    pub rules: Signal<AttackRules>,
     importing: Signal<bool>,
     as_list: Signal<bool>,
     source: Signal<Option<String>>,
@@ -123,6 +140,7 @@ pub fn use_investigate_state() -> InvestigateState {
     InvestigateState {
         edge: use_signal(|| None),
         marks: use_signal(load_marks),
+        rules: use_signal(load_rules),
         importing: use_signal(|| false),
         as_list: use_signal(|| false),
         source: use_signal(|| None),
@@ -191,6 +209,9 @@ pub fn InvestigatePage(
     on_open: EventHandler<usize>,
     on_filter: EventHandler<LogFilters>,
     on_status: EventHandler<String>,
+    on_rules: EventHandler<Option<RuleId>>,
+    /// Adds a user to the known admins.
+    on_admin: EventHandler<String>,
 ) -> Element {
     let incident = use_memo(use_reactive((&analysis,), move |(analysis,)| {
         analysis
@@ -254,6 +275,10 @@ pub fn InvestigatePage(
                     p { class: "section-sub", "{scope_text(&analysis)}" }
                 }
                 div { class: "inv-tools",
+                    button { class: "btn", title: "Choose what counts as attack activity", onclick: move |_| on_rules.call(None),
+                        Icon { name: "rules" }
+                        "Edit rules"
+                    }
                     ExportMenu {
                         analysis: analysis.clone(),
                         incident,
@@ -265,12 +290,15 @@ pub fn InvestigatePage(
                     }
                 }
             }
+            RoleChanges { analysis: analysis.clone(), state, style: full_date, on_open, on_status, on_admin }
             if nothing {
                 div { class: "card empty-hero",
                     h2 { "Nothing suspicious found" }
                     p {
                         "No source in the loaded logs shows injection, failed authentication, bursts of rejected calls, walking through records or unusual changes. That is not proof that nothing happened."
                     }
+                    if let Some(note) = analysis.inv.rules.note() { p { "{note}" } }
+                    for line in not_counted(&analysis.inv) { p { key: "{line}", "{line}" } }
                 }
                 WeakSigns { analysis: analysis.clone(), incident, state, style: full_date, on_filter, on_status }
             } else {
@@ -302,13 +330,14 @@ pub fn InvestigatePage(
                         }
                     }
                 }
+                WhatToFix { analysis: analysis.clone(), incident, on_rules }
                 MapCard { analysis: analysis.clone(), incident, map, state, style, on_open, on_filter }
-                Findings { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
+                Findings { analysis: analysis.clone(), incident, state, style, on_filter, on_status, on_rules }
                 AffectedList { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
                 Sources { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
                 Addresses { analysis: analysis.clone(), incident, state, style, on_filter, on_status }
                 WeakSigns { analysis: analysis.clone(), incident, state, style: full_date, on_filter, on_status }
-                Limits { incident, matched: analysis.inv.matched }
+                Limits { analysis: analysis.clone(), incident }
             }
         }
     }
@@ -918,6 +947,223 @@ fn MarkControl(
     }
 }
 
+/// Asks about every successful role change: this person did it, is that right?
+#[component]
+fn RoleChanges(
+    analysis: Analysis,
+    state: InvestigateState,
+    style: Style,
+    on_open: EventHandler<usize>,
+    on_status: EventHandler<String>,
+    on_admin: EventHandler<String>,
+) -> Element {
+    let mut limit = use_signal(|| 5usize);
+    let mut answered = use_signal(|| false);
+    let mut marks = state.marks;
+    let inv = &analysis.inv;
+    if inv.role_changes.is_empty() {
+        return rsx! {};
+    }
+    let answer = use_callback(move |(key, verdict): (String, Option<Verdict>)| {
+        marks.write().set_verdict(&key, verdict);
+        if let Err(e) = save_marks(&marks.peek()) {
+            on_status.call(e);
+        }
+    });
+    let all: Vec<(usize, String, Option<Verdict>)> = inv
+        .role_changes
+        .iter()
+        .map(|&i| {
+            let key = role_key(&inv.calls[i]);
+            let verdict = marks.read().verdict(&key);
+            (i, key, verdict)
+        })
+        .collect();
+    // One that is not OK stays in view.
+    let done = |v: &Option<Verdict>| v.is_some_and(|v| v != Verdict::Confirmed);
+    let hidden = all.iter().filter(|(_, _, v)| done(v)).count();
+    let rows: Vec<_> = all
+        .iter()
+        .filter(|(_, _, v)| answered() || !done(v))
+        .collect();
+    let open = inv.open_role_changes(&marks.read());
+    let unnamed = all
+        .iter()
+        .filter(|(i, _, _)| inv.calls[*i].actor().is_none())
+        .count();
+    rsx! {
+        div { class: "section-head",
+            div {
+                h2 { class: "section-title", "Role changes" }
+                p { class: "section-sub",
+                    if open == 0 { "You have answered all of them." } else { "{format_count(open)} to check. A role change is always shown, also when a known admin made it." }
+                }
+            }
+            if hidden > 0 {
+                button { class: "btn", "aria-pressed": if answered() { "true" } else { "false" }, onclick: move |_| answered.toggle(),
+                    if answered() { "Hide the ones that are OK" } else { "Show {format_count(hidden)} that are OK" }
+                }
+            }
+        }
+        if !rows.is_empty() {
+            div { class: "card finding role-changes",
+                for (i, key, verdict) in rows.iter().take(limit()) {
+                    RoleRow { key: "{i}", analysis: analysis.clone(), call: *i, verdict: *verdict, style, on_open, on_admin,
+                        on_answer: {
+                            let key = key.clone();
+                            move |v| answer.call((key.clone(), v))
+                        },
+                    }
+                }
+                if rows.len() > limit() {
+                    button { class: "btn", onclick: move |_| limit += 50, "Show more ({format_count(rows.len() - limit())} left)" }
+                }
+                if unnamed > 0 {
+                    p { class: "muted",
+                        "{format_count(unnamed)} of these do not say who did it. Log UserId on every request in the API to see it here next time."
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn RoleRow(
+    analysis: Analysis,
+    call: usize,
+    verdict: Option<Verdict>,
+    style: Style,
+    on_open: EventHandler<usize>,
+    on_admin: EventHandler<String>,
+    on_answer: EventHandler<Option<Verdict>>,
+) -> Element {
+    let c = &analysis.inv.calls[call];
+    let entry = c.entry;
+    let user = c.actor().map(str::to_string);
+    let admin = user.as_deref().is_some_and(|u| analysis.inv.is_admin(u));
+    let from =
+        c.ip.ip()
+            .map(|ip| format!(" from {ip}"))
+            .unwrap_or_default();
+    let records: Vec<String> = c
+        .records
+        .iter()
+        .take(4)
+        .map(|r| format!("{} {}", r.kind.label(), style.record(r)))
+        .collect();
+    rsx! {
+        div { class: "finding-row",
+            div {
+                p {
+                    strong {
+                        if let Some(u) = &user { "Done by {user_name(u, style.redact)}" } else { "The logs do not say who did it" }
+                    }
+                    if admin { span { class: "tag", "Known admin" } }
+                    if verdict == Some(Verdict::Confirmed) { span { class: "tag sev-high", "Not OK" } }
+                }
+                p { class: "muted",
+                    span { class: "mono", "{style.time(c.time_ms)}  {c.method} {c.route}" }
+                    "{from}"
+                    if !records.is_empty() { ". For {records.join(\", \")}" }
+                }
+            }
+            button { class: "btn", onclick: move |_| on_open.call(entry), "Show event" }
+            div { class: "role-answer",
+                match verdict {
+                    None => rsx! {
+                        span { "Is this OK?" }
+                        button { class: "btn", onclick: move |_| on_answer.call(Some(Verdict::Legitimate)), "Yes" }
+                        button { class: "btn", onclick: move |_| on_answer.call(Some(Verdict::Confirmed)), "No" }
+                    },
+                    Some(v) => rsx! {
+                        span { class: "muted", if v == Verdict::Confirmed { "You said no." } else { "You said it is OK." } }
+                        button { class: "btn", onclick: move |_| on_answer.call(None), "Undo" }
+                    },
+                }
+                if let Some(u) = user.filter(|_| !admin) {
+                    button {
+                        class: "btn",
+                        title: "Email, password and account changes by this user are no longer flagged. Role changes still are.",
+                        onclick: move |_| on_admin.call(u.clone()),
+                        "Add to known admins"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What to change so the attack does not work next time, one block per rule.
+#[component]
+fn WhatToFix(
+    analysis: Analysis,
+    incident: Memo<Incident>,
+    on_rules: EventHandler<Option<RuleId>>,
+) -> Element {
+    let fixes = to_fix(&analysis.inv, &incident.read());
+    if fixes.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "section-head",
+            div {
+                h2 { class: "section-title", "What to fix" }
+                p { class: "section-sub", "Most serious first. The viewer only reads logs and cannot block calls, so these changes are made in the app or its firewall." }
+            }
+        }
+        div { class: "card fix-list",
+            for (n, fix) in fixes.into_iter().enumerate() {
+                details { key: "{fix.title}", open: n == 0,
+                    summary {
+                        span { class: "tag sev-{fix.severity.label().to_lowercase()}", "{fix.severity.label()}" }
+                        strong { "{fix.title}" }
+                        span { class: "muted", if fix.succeeded { "Some calls succeeded" } else { "No call succeeded" } }
+                    }
+                    div { class: "advice",
+                        Advised { title: "Where", text: fix.place }
+                        if fix.risk.is_empty() && fix.prevent.is_empty() {
+                            p { class: "muted", "You have not described the risk of this rule yet." }
+                            button { class: "btn", onclick: move |_| on_rules.call(Some(fix.rule)), "Describe it" }
+                        } else {
+                            Advised { title: "The risk", text: fix.risk }
+                            Steps { steps: fix.prevent }
+                            Advised { title: "Check now", text: fix.check }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One part of the advice. Nothing is shown without text.
+#[component]
+pub fn Advised(title: &'static str, #[props(into)] text: String) -> Element {
+    rsx! {
+        if !text.is_empty() {
+            div {
+                h3 { "{title}" }
+                p { "{text}" }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn Steps(steps: Vec<String>) -> Element {
+    rsx! {
+        if !steps.is_empty() {
+            div {
+                h3 { "How to prevent it" }
+                ul {
+                    for step in steps { li { "{step}" } }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn Findings(
     analysis: Analysis,
@@ -926,6 +1172,7 @@ fn Findings(
     style: Style,
     on_filter: EventHandler<LogFilters>,
     on_status: EventHandler<String>,
+    on_rules: EventHandler<Option<RuleId>>,
 ) -> Element {
     let mut all = use_signal(|| false);
     let i = incident.read();
@@ -964,12 +1211,21 @@ fn Findings(
                     if list.len() > 1 {
                         span { class: "muted", "{format_count(list.len())} times" }
                     }
+                    button {
+                        class: "btn finding-rule",
+                        title: "Change when this is flagged",
+                        onclick: {
+                            let rule = list[0].rule;
+                            move |_| on_rules.call(Some(rule))
+                        },
+                        "Edit rule"
+                    }
                 }
                 for f in list.iter().take(limit) {
                     div { key: "{f.key}", class: "finding-row",
                         div {
                             p { span { class: "mono", "{style.time(f.first_ms)}  {name(f)}" } }
-                            p { "{f.detail}" }
+                            p { "{f.detail}" if let Some(by) = analysis.inv.done_by(f, style.redact) { strong { " {by}" } } }
                         }
                         button {
                             class: "btn",
@@ -1038,7 +1294,7 @@ fn WeakSigns(
                 div { key: "{f.key}", class: "finding-row",
                     div {
                         p { span { class: "mono", "{style.time(f.first_ms)}  {name(f)}" } }
-                        p { strong { "{f.title}. " } "{f.detail}" }
+                        p { strong { "{f.title}. " } "{f.detail}" if let Some(by) = analysis.inv.done_by(f, style.redact) { strong { " {by}" } } }
                     }
                     button {
                         class: "btn",
@@ -1336,7 +1592,7 @@ fn Addresses(
 }
 
 /// What these logs cannot answer. Also used in the PDF.
-pub fn limits(incident: &Incident, matched: Option<MatchStats>) -> Vec<String> {
+pub fn limits(incident: &Incident, inv: &Investigation) -> Vec<String> {
     let mut out = vec![
         "Responses are not logged. \"Likely exposed\" means the call for that record succeeded, not that the data was seen leaving.".to_string(),
     ];
@@ -1355,7 +1611,8 @@ pub fn limits(incident: &Incident, matched: Option<MatchStats>) -> Vec<String> {
     if incident.sources.iter().any(|s| !s.identified) {
         out.push("Some calls have no address or user. They are grouped by time, so they can come from more than one person.".into());
     }
-    if let Some(m) = matched {
+    out.extend(not_counted(inv));
+    if let Some(m) = inv.matched {
         out.push(format!(
             "Addresses come from Cloudflare: {} calls matched exactly, {} likely (time, method, path and status only), {} could be more than one address and {} had no match.",
             format_count(m.exact), format_count(m.likely), format_count(m.ambiguous), format_count(m.unmatched)
@@ -1367,6 +1624,7 @@ pub fn limits(incident: &Incident, matched: Option<MatchStats>) -> Vec<String> {
             ));
         }
     }
+    out.extend(inv.rules.note());
     out.push(
         "User IDs and roles read from tokens are not verified. A forged token can name anyone."
             .into(),
@@ -1374,13 +1632,24 @@ pub fn limits(incident: &Incident, matched: Option<MatchStats>) -> Vec<String> {
     out
 }
 
+/// Rules with steps that could not see everything, by name.
+fn not_counted(inv: &Investigation) -> Vec<String> {
+    inv.unlinked
+        .iter()
+        .filter_map(|u| {
+            let own = inv.rules.own.iter().find(|o| RuleId::Own(o.id) == u.rule)?;
+            Some(format!("{}: {}", own.title(), u.text))
+        })
+        .collect()
+}
+
 #[component]
-fn Limits(incident: Memo<Incident>, matched: Option<MatchStats>) -> Element {
+fn Limits(analysis: Analysis, incident: Memo<Incident>) -> Element {
     rsx! {
         div { class: "card limits",
             h3 { "What these logs cannot show" }
             ul {
-                for line in limits(&incident.read(), matched) {
+                for line in limits(&incident.read(), &analysis.inv) {
                     li { key: "{line}", "{line}" }
                 }
             }

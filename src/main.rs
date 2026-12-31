@@ -1,11 +1,14 @@
+mod advice;
 mod alerts;
 mod analytics;
 mod attack_map;
+mod attack_rules;
 mod blackbox_crypto;
 mod blackbox_log;
 mod charts;
 mod cloudflare;
 mod clusters;
+mod cve;
 mod data_grid;
 mod data_table;
 mod detail;
@@ -27,15 +30,21 @@ mod load;
 mod load_tests;
 mod marks;
 mod model;
+mod packages;
 mod parse;
 mod prefs;
 mod query;
 mod redact;
+mod risks_report;
+mod risks_view;
+mod rules_view;
+mod sequence;
 mod setup;
 mod sources;
 mod stats;
 mod ui;
 mod watch;
+mod wordlists;
 
 use crate::alerts::{Alert, AlertBar, Page, Snapshot, Tracker};
 use crate::analytics::AnalyticsPage;
@@ -56,12 +65,14 @@ use crate::prefs::{
     load_log_setup, load_ui_prefs, load_watch_rules, save_log_setup, save_ui_prefs, LogSetup,
     SavedFilters, SavedView,
 };
+use crate::risks_view::{use_risks_state, RisksPage};
+use crate::rules_view::{use_rules_draft, RulesPage};
 use crate::setup::{PresetDayPicker, SetupPage};
 use crate::sources::{preview_source, resolve_log_setup};
 use crate::stats::{compute, Aggregates, NamedCount, NamedMs, SlowCall, TimelineBucket};
 use crate::ui::{
     format_count, Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle,
-    Icon, Menu, MenuStay,
+    Icon, LoadPageSkeleton, Menu, MenuStay,
 };
 use crate::watch::WatchPage;
 use dioxus::prelude::*;
@@ -77,6 +88,8 @@ enum AppView {
     Watch,
     Errors,
     Investigate,
+    Rules,
+    Risks,
     Setup,
 }
 
@@ -89,12 +102,14 @@ impl AppView {
             Self::Watch => "Watch",
             Self::Errors => "Errors",
             Self::Investigate => "Investigate",
+            Self::Rules => "Attack rules",
+            Self::Risks => "Known risks",
             Self::Setup => "Setup",
         }
     }
 }
 
-const DEFAULT_DIR: &str = r"C:\Logs\wealth-online";
+const DEFAULT_DIR: &str = r"C:\Logs";
 const TAIL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 // Bundled into the binary so styles/scripts load under `cargo run` / CodeLLDB.
@@ -154,6 +169,7 @@ fn App() -> Element {
     let mut selected_id = use_signal(|| None::<usize>);
     let mut view = use_signal(|| AppView::Overview);
     let mut loading = use_signal(|| false);
+    let mut data_loading = use_signal(|| false);
     let mut status =
         use_signal(|| "Open Serilog NDJSON .json file(s) or a folder to begin.".to_string());
     let mut last_dir = use_signal(|| PathBuf::from(DEFAULT_DIR));
@@ -177,6 +193,8 @@ fn App() -> Element {
     let mut event_maximized = use_signal(|| false);
     let mut events_kept = use_signal(|| false);
     let investigate = use_investigate_state();
+    let rules_draft = use_rules_draft(investigate.rules);
+    let risks = use_risks_state(status);
     let mut analysis = use_signal(|| None::<Analysis>);
     let mut analysing = use_signal(|| false);
     let mut known_errors = use_signal(crate::known_errors::Statuses::new);
@@ -191,12 +209,16 @@ fn App() -> Element {
         startup_done.set(true);
         let setup = load_log_setup();
         if setup.auto_load && setup.has_enabled_sources() {
+            loading.set(true);
+            data_loading.set(true);
+            status.set("Finding preset logs…".into());
             spawn(async move {
                 apply_setup_load(
                     &mut data,
                     &mut selected_id,
                     &mut status,
                     &mut loading,
+                    &mut data_loading,
                     &mut loaded_from_setup,
                     &mut folder_tail,
                     &mut last_updated,
@@ -434,6 +456,7 @@ fn App() -> Element {
             return;
         }
         let edge = (investigate.edge)();
+        let rules = (investigate.rules)();
         let Some((entries, load_id)) = data
             .read()
             .as_ref()
@@ -445,7 +468,7 @@ fn App() -> Element {
         if analysis
             .peek()
             .as_ref()
-            .is_some_and(|a| a.is_for(&entries, &edge))
+            .is_some_and(|a| a.is_for(&entries, &edge, &rules))
         {
             return;
         }
@@ -453,13 +476,15 @@ fn App() -> Element {
         let tracker = tracker.clone();
         spawn(async move {
             let done =
-                tokio::task::spawn_blocking(move || Analysis::run_and_learn(entries, edge)).await;
+                tokio::task::spawn_blocking(move || Analysis::run_and_learn(entries, edge, &rules))
+                    .await;
             match done {
                 Ok(result) => {
                     known_errors.set(result.known.clone());
                     analysis.set(Some(result.clone()));
                     // Read after the analysis, so a mark or rule changed in the meantime counts.
                     let marks = investigate.marks.peek().clone();
+                    let redact = *redact.peek();
                     let new = tokio::task::spawn_blocking(move || {
                         let rules = load_watch_rules();
                         tracker
@@ -473,6 +498,7 @@ fn App() -> Element {
                                 known: &result.known,
                                 marks: &marks,
                                 rules: &rules,
+                                redact,
                             })
                     })
                     .await
@@ -606,29 +632,45 @@ fn App() -> Element {
         });
     });
 
-    let file_count = data().map(|d| d.files.len()).unwrap_or(0);
-    let event_count = data().map(|d| d.entries.len()).unwrap_or(0);
+    let file_count = if data_loading() {
+        0
+    } else {
+        data().map(|d| d.files.len()).unwrap_or(0)
+    };
+    let event_count = if data_loading() {
+        0
+    } else {
+        data().map(|d| d.entries.len()).unwrap_or(0)
+    };
     // Keep a count on Errors after the page is opened. Groups match the Errors page;
     // until that analysis finishes, count Error and Fatal events so the badge is not blank.
-    let error_badge = analysis().map(|a| a.clusters.len()).unwrap_or_else(|| {
-        data()
-            .as_ref()
-            .map(|app| {
-                app.entries
-                    .iter()
-                    .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
-                    .count()
-            })
-            .unwrap_or(0)
-    });
+    let error_badge = if data_loading() {
+        0
+    } else {
+        analysis().map(|a| a.clusters.len()).unwrap_or_else(|| {
+            data()
+                .as_ref()
+                .map(|app| {
+                    app.entries
+                        .iter()
+                        .filter(|e| matches!(e.level.as_str(), "Error" | "Fatal"))
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+    };
     let error_badge_title = if analysis().is_some() {
         "Error groups in the loaded logs"
     } else {
         "Error and Fatal events in the loaded logs"
     };
-    let last_updated_label = last_updated()
-        .map(|ts| format_last_updated(ts, tz_offset()))
-        .unwrap_or_default();
+    let last_updated_label = if data_loading() {
+        String::new()
+    } else {
+        last_updated()
+            .map(|ts| format_last_updated(ts, tz_offset()))
+            .unwrap_or_default()
+    };
     // The skipped-lines panel covers every page, so navigation also closes it.
     let mut go = move |next: AppView| {
         show_skipped.set(false);
@@ -673,9 +715,30 @@ fn App() -> Element {
                         icon: "investigate",
                         label: "Investigate",
                         active: view() == AppView::Investigate && !event_open(),
-                        badge: analysis().map(|a| a.inv.reviewed(&investigate.marks.read()).findings.len()).unwrap_or(0),
-                        badge_title: "Attack findings still under review",
+                        badge: if data_loading() {
+                            0
+                        } else {
+                            analysis().map(|a| a.inv.to_review(&investigate.marks.read())).unwrap_or(0)
+                        },
+                        badge_title: "Attack findings and role changes to review",
                         on_click: move |_| go(AppView::Investigate),
+                    }
+                    NavItem {
+                        icon: "rules",
+                        label: "Attack rules",
+                        active: view() == AppView::Rules && !event_open(),
+                        on_click: move |_| {
+                            rules_draft.open_rule(None);
+                            go(AppView::Rules);
+                        },
+                    }
+                    NavItem {
+                        icon: "risks",
+                        label: "Known risks",
+                        active: view() == AppView::Risks && !event_open(),
+                        badge: risks.fix_first(),
+                        badge_title: "Packages and .NET versions of your apps to fix first",
+                        on_click: move |_| go(AppView::Risks),
                     }
                     NavItem { icon: "analytics", label: "Analytics", active: view() == AppView::Analytics && !event_open(), on_click: move |_| go(AppView::Analytics) }
                     NavItem { icon: "watch", label: "Watch", active: view() == AppView::Watch && !event_open(), on_click: move |_| go(AppView::Watch) }
@@ -692,7 +755,7 @@ fn App() -> Element {
                         strong { "{format_count(event_count)} events" }
                         span { "from {file_count} source(s)" }
                     }
-                    span { "Local only, nothing is uploaded" }
+                    span { "Your logs stay on this PC" }
                 }
             }
 
@@ -727,12 +790,16 @@ fn App() -> Element {
                         setup.set_selected_day(day, today);
                         save_log_setup(&setup);
                         prefs_tick.set(prefs_tick() + 1);
+                        loading.set(true);
+                        data_loading.set(true);
+                        status.set("Finding preset logs…".into());
                         spawn(async move {
                             apply_setup_load(
                                 &mut data,
                                 &mut selected_id,
                                 &mut status,
                                 &mut loading,
+                                &mut data_loading,
                                 &mut loaded_from_setup,
                                 &mut folder_tail,
                                 &mut last_updated,
@@ -741,12 +808,16 @@ fn App() -> Element {
                         });
                     },
                     on_load_presets: move |_| {
+                        loading.set(true);
+                        data_loading.set(true);
+                        status.set("Finding preset logs…".into());
                         spawn(async move {
                             apply_setup_load(
                                 &mut data,
                                 &mut selected_id,
                                 &mut status,
                                 &mut loading,
+                                &mut data_loading,
                                 &mut loaded_from_setup,
                                 &mut folder_tail,
                                 &mut last_updated,
@@ -772,7 +843,8 @@ fn App() -> Element {
                                 }
                                 loaded_from_setup.set(false);
                                 folder_tail.set(None);
-                                apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut last_updated).await;
+                                data_loading.set(true);
+                                apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut data_loading, &mut last_updated).await;
                             } else {
                                 loading.set(false);
                                 status.set("Open cancelled.".into());
@@ -830,12 +902,16 @@ fn App() -> Element {
                     },
                     on_reload: move |_| {
                         if loaded_from_setup() {
+                            loading.set(true);
+                            data_loading.set(true);
+                            status.set("Finding preset logs…".into());
                             spawn(async move {
                                 apply_setup_load(
                                     &mut data,
                                     &mut selected_id,
                                     &mut status,
                                     &mut loading,
+                                    &mut data_loading,
                                     &mut loaded_from_setup,
                                     &mut folder_tail,
                                     &mut last_updated,
@@ -855,7 +931,8 @@ fn App() -> Element {
                         }
                         spawn(async move {
                             loading.set(true);
-                            apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut last_updated).await;
+                            data_loading.set(true);
+                            apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut data_loading, &mut last_updated).await;
                         });
                     },
                     div { class: "btn-group", role: "group", "aria-label": "Live tail",
@@ -965,7 +1042,11 @@ fn App() -> Element {
                 }
 
                 div {
-                    class: if view() == AppView::Events && data().is_some() {
+                    class: if data_loading()
+                        && !matches!(view(), AppView::Setup | AppView::Risks | AppView::Rules)
+                    {
+                        "content"
+                    } else if view() == AppView::Events && data().is_some() {
                         "content content-events"
                     } else if view() == AppView::Analytics && data().is_some() {
                         "content content-analytics"
@@ -987,9 +1068,11 @@ fn App() -> Element {
                                 if let Some(folder) = folder {
                                     folder_tail.set(Some((folder, setup)));
                                 }
+                                loading.set(true);
+                                data_loading.set(true);
+                                status.set("Reading and parsing logs…".into());
                                 spawn(async move {
-                                    loading.set(true);
-                                    apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut last_updated).await;
+                                    apply_load(paths, &mut data, &mut selected_id, &mut status, &mut loading, &mut data_loading, &mut last_updated).await;
                                 });
                             },
                         }
@@ -1004,12 +1087,16 @@ fn App() -> Element {
                             prefs_tick: prefs_tick(),
                             last_dir,
                             on_load: move |_| {
+                                loading.set(true);
+                                data_loading.set(true);
+                                status.set("Finding preset logs…".into());
                                 spawn(async move {
                                     apply_setup_load(
                                         &mut data,
                                         &mut selected_id,
                                         &mut status,
                                         &mut loading,
+                                        &mut data_loading,
                                         &mut loaded_from_setup,
                                         &mut folder_tail,
                                         &mut last_updated,
@@ -1019,6 +1106,31 @@ fn App() -> Element {
                             },
                             on_status: move |msg: String| status.set(msg),
                             on_changed: move |_| prefs_tick.set(prefs_tick() + 1),
+                        }
+                    } else if view() == AppView::Risks {
+                        RisksPage {
+                            state: risks,
+                            tz_offset: tz_offset(),
+                        }
+                    } else if view() == AppView::Rules {
+                        RulesPage {
+                            state: investigate,
+                            edit: rules_draft,
+                            analysis: analysis(),
+                            busy: analysing(),
+                            on_status: move |msg: String| status.set(msg),
+                            on_investigate: move |_| go(AppView::Investigate),
+                        }
+                    } else if data_loading() {
+                        LoadPageSkeleton {
+                            table: matches!(
+                                view(),
+                                AppView::Events
+                                    | AppView::Errors
+                                    | AppView::Investigate
+                                    | AppView::Watch
+                                    | AppView::Analytics
+                            ),
                         }
                     } else if let Some(app) = data() {
                         { rsx! {
@@ -1097,7 +1209,7 @@ fn App() -> Element {
                         }
                         if view() != AppView::Events {
                         match view() {
-                            AppView::Setup | AppView::Events => rsx! {},
+                            AppView::Setup | AppView::Rules | AppView::Risks | AppView::Events => rsx! {},
                             AppView::Watch => rsx! {
                                 WatchPage { entries: app.entries.clone() }
                             },
@@ -1149,6 +1261,16 @@ fn App() -> Element {
                                     redact: redact(),
                                     tz: tz_offset(),
                                     on_open: move |id| open_found(AppView::Investigate, id),
+                                    on_rules: move |rule| {
+                                        rules_draft.open_rule(rule);
+                                        go(AppView::Rules);
+                                    },
+                                    on_admin: move |user: String| {
+                                        status.set(match rules_draft.add_admin(investigate.rules, &user) {
+                                            Ok(()) => "Added to the known admins. You can change the list on Attack rules.".into(),
+                                            Err(e) => e,
+                                        });
+                                    },
                                     on_filter: move |f: LogFilters| {
                                         filters.set(f);
                                         event_open.set(false);
@@ -1278,7 +1400,7 @@ fn App() -> Element {
                             p {
                                 "Open files, or save preset folders in Setup so the latest day loads automatically."
                             }
-                            span { class: "empty-path", "Sample: {DEFAULT_DIR}" }
+                            span { class: "empty-path", "Example: {DEFAULT_DIR}\\my-app" }
                             if {
                                 let _ = prefs_tick();
                                 load_log_setup().has_enabled_sources()
@@ -1287,12 +1409,16 @@ fn App() -> Element {
                                     class: "btn btn-primary",
                                     disabled: loading(),
                                     onclick: move |_| {
+                                        loading.set(true);
+                                        data_loading.set(true);
+                                        status.set("Finding preset logs…".into());
                                         spawn(async move {
                                             apply_setup_load(
                                                 &mut data,
                                                 &mut selected_id,
                                                 &mut status,
                                                 &mut loading,
+                                                &mut data_loading,
                                                 &mut loaded_from_setup,
                                                 &mut folder_tail,
                                                 &mut last_updated,
@@ -1422,6 +1548,7 @@ async fn apply_load(
     selected_id: &mut Signal<Option<usize>>,
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
+    data_loading: &mut Signal<bool>,
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     status.set("Reading and parsing logs…".into());
@@ -1470,6 +1597,7 @@ async fn apply_load(
     }));
     last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
+    data_loading.set(false);
 }
 
 /// Indices that belong to the events currently on screen. A reload can replace
@@ -1603,11 +1731,10 @@ async fn apply_tail_refresh(
     let before = app.entries.len();
     let stamps = app.stamps.clone();
     let paths_for_check = paths.clone();
-    let files_changed = tokio::task::spawn_blocking(move || {
-        !loaded_sources_unchanged(&paths_for_check, &stamps)
-    })
-    .await
-    .unwrap_or(true);
+    let files_changed =
+        tokio::task::spawn_blocking(move || !loaded_sources_unchanged(&paths_for_check, &stamps))
+            .await
+            .unwrap_or(true);
     if !files_changed {
         return TailOutcome { grew: false };
     }
@@ -1628,10 +1755,7 @@ async fn apply_tail_refresh(
     next_files.sort();
     prev_files.sort();
     let stamps_changed = result.stamps != app.stamps;
-    if result.entries.len() == before
-        && next_files == prev_files
-        && !stamps_changed
-    {
+    if result.entries.len() == before && next_files == prev_files && !stamps_changed {
         return TailOutcome { grew: false };
     }
     last_updated.set(Some(chrono::Utc::now()));
@@ -1918,11 +2042,13 @@ async fn apply_setup_load(
     selected_id: &mut Signal<Option<usize>>,
     status: &mut Signal<String>,
     loading: &mut Signal<bool>,
+    data_loading: &mut Signal<bool>,
     loaded_from_setup: &mut Signal<bool>,
     folder_tail: &mut Signal<Option<(PathBuf, LogSetup)>>,
     last_updated: &mut Signal<Option<chrono::DateTime<chrono::Utc>>>,
 ) {
     loading.set(true);
+    data_loading.set(true);
     status.set("Finding preset logs…".into());
     let setup = load_log_setup();
     let resolved = tokio::task::spawn_blocking(move || resolve_log_setup(&setup))
@@ -1939,6 +2065,7 @@ async fn apply_setup_load(
         folder_tail.set(None);
         last_updated.set(None);
         loading.set(false);
+        data_loading.set(false);
         status.set(if resolved.summary.is_empty() {
             "No preset logs loaded.".into()
         } else {
@@ -1998,6 +2125,7 @@ async fn apply_setup_load(
     }));
     last_updated.set(Some(chrono::Utc::now()));
     loading.set(false);
+    data_loading.set(false);
 }
 
 #[component]

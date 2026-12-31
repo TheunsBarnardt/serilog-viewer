@@ -76,7 +76,7 @@ pub fn SetupPage(
                 div { class: "card empty-hero setup-empty",
                     h2 { "No preset folders yet" }
                     p { "Add each service log folder. After that, Load preset logs picks the latest day automatically." }
-                    span { class: "empty-path", "Example: C:\\Logs\\wealth-online" }
+                    span { class: "empty-path", "Example: C:\\Logs\\my-app" }
                 }
             } else {
                 div { class: "setup-list",

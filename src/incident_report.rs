@@ -1,5 +1,6 @@
 //! Incident report (PDF) and affected list (Excel). Records are masked unless full IDs are asked for.
 
+use crate::advice::to_fix;
 use crate::attack_map::{
     build, build_full, column_x, curve, AttackMap, MapFilter, Outcome, BOX_H, BOX_W,
 };
@@ -9,7 +10,7 @@ use crate::export_pdf::{
     MARGIN, PAGE_H, PAGE_W,
 };
 use crate::format::clock;
-use crate::investigate::{source_name, Affected, Impact, Incident, ACROSS_SOURCES};
+use crate::investigate::{source_name, Affected, Finding, Impact, Incident, ACROSS_SOURCES};
 use crate::investigate_view::{limits, Analysis};
 use crate::marks::Marks;
 use crate::model::LogEntry;
@@ -84,6 +85,16 @@ impl IncidentReport {
         } else {
             mask_record(&a.record)
         }
+    }
+
+    /// What was found and, for a change, who did it.
+    fn explain(&self, f: &Finding) -> String {
+        let by = self.analysis.inv.done_by(f, !self.full_ids);
+        [Some(f.detail.clone()), by]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn source(&self, label: &str) -> String {
@@ -269,8 +280,29 @@ fn draw(r: &IncidentReport) -> Layout {
         p.wrapped_text(&line, "F1", 10.0, INK);
     }
 
+    let fixes = to_fix(&r.analysis.inv, i);
+    if !fixes.is_empty() {
+        p.heading("What to fix");
+        p.muted_line("Most serious first. These changes are made in the app or its firewall.");
+    }
+    for (n, fix) in fixes.iter().enumerate() {
+        p.ensure(52.0);
+        let title = format!("{}. {} ({})", n + 1, fix.title, fix.severity.label());
+        p.wrapped_text(&title, "F2", 9.5, INK);
+        p.wrapped_text(&fix.place, "F1", 8.5, MUTED);
+        for (label, line) in [("Risk", &fix.risk), ("Check now", &fix.check)] {
+            if !line.is_empty() {
+                p.wrapped_text(&format!("{label}: {line}"), "F1", 9.0, INK);
+            }
+        }
+        for step in &fix.prevent {
+            p.wrapped_text(&format!("- {step}"), "F1", 9.0, INK);
+        }
+        p.y -= 5.0;
+    }
+
     p.heading("What these logs cannot show");
-    for line in limits(i, r.analysis.inv.matched) {
+    for line in limits(i, &r.analysis.inv) {
         p.wrapped_text(&format!("- {line}"), "F1", 9.0, INK);
     }
 
@@ -294,7 +326,7 @@ fn draw(r: &IncidentReport) -> Layout {
             9.0,
             INK,
         );
-        p.wrapped_text(&f.detail, "F1", 8.5, INK);
+        p.wrapped_text(&r.explain(f), "F1", 8.5, INK);
         let review = r.review(&f.key);
         if !review.is_empty() {
             p.wrapped_text(&format!("Review: {review}"), "F1", 8.5, MUTED);
@@ -325,7 +357,7 @@ fn draw(r: &IncidentReport) -> Layout {
                 9.0,
                 INK,
             );
-            p.wrapped_text(&f.detail, "F1", 8.5, INK);
+            p.wrapped_text(&r.explain(f), "F1", 8.5, INK);
             let review = r.review(&f.key);
             if !review.is_empty() {
                 p.wrapped_text(&format!("Review: {review}"), "F1", 8.5, MUTED);
@@ -1053,7 +1085,7 @@ fn build_workbook(r: &IncidentReport) -> Result<Workbook, XlsxError> {
     lines.push(("Times".into(), format!("UTC{:+}", r.tz / 60)));
     lines.extend(Impact::ALL.map(|i| (i.label().to_string(), format!("{}.", i.meaning()))));
     lines.extend(
-        limits(&r.incident, r.analysis.inv.matched)
+        limits(&r.incident, &r.analysis.inv)
             .into_iter()
             .map(|l| ("Not in the logs".to_string(), l)),
     );
@@ -1073,7 +1105,11 @@ mod tests {
     use std::sync::Arc;
 
     fn report(full_ids: bool) -> IncidentReport {
-        let analysis = Analysis::run(Arc::new(attack_log(Some("203.0.113.5"))), None);
+        let analysis = Analysis::run(
+            Arc::new(attack_log(Some("203.0.113.5"))),
+            None,
+            &Default::default(),
+        );
         let mut marks = Marks::default();
         marks.set_verdict("record:Client:c4", Some(Verdict::Legitimate));
         marks.set_note("record:User:u-9", "Checked with support");

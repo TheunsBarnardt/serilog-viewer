@@ -100,6 +100,14 @@ pub(crate) fn assemble_pdf(pages: &[Page], title: &str) -> Result<Document, Stri
             "MediaBox",
             Object::Array(vec![0.into(), 0.into(), width.into(), height.into()]),
         );
+        if !content.links.is_empty() {
+            let annots: Vec<Object> = content
+                .links
+                .iter()
+                .map(|link| Object::Reference(doc.add_object(link_annot(link))))
+                .collect();
+            page.set("Annots", Object::Array(annots));
+        }
         kids.push(Object::Reference(doc.add_object(page)));
     }
 
@@ -131,12 +139,44 @@ fn type1_font(base: &str) -> Dictionary {
 pub(crate) struct Page {
     stream: Vec<u8>,
     landscape: bool,
+    links: Vec<Link>,
+}
+
+/// A clickable web address on a PDF page.
+pub(crate) struct Link {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub url: String,
+}
+
+fn link_annot(link: &Link) -> Dictionary {
+    let mut action = Dictionary::new();
+    action.set("S", Object::Name(b"URI".to_vec()));
+    action.set("URI", Object::string_literal(link.url.as_str()));
+    let mut annot = Dictionary::new();
+    annot.set("Type", Object::Name(b"Annot".to_vec()));
+    annot.set("Subtype", Object::Name(b"Link".to_vec()));
+    annot.set(
+        "Rect",
+        Object::Array(vec![
+            link.x.into(),
+            link.y.into(),
+            (link.x + link.w).into(),
+            (link.y + link.h).into(),
+        ]),
+    );
+    annot.set("Border", Object::Array(vec![0.into(), 0.into(), 0.into()]));
+    annot.set("A", Object::Dictionary(action));
+    annot
 }
 
 pub(crate) struct Layout {
     pub(crate) pages: Vec<Page>,
     pub(crate) buf: Vec<u8>,
     pub(crate) y: f32,
+    links: Vec<Link>,
     /// Report name in the page header.
     label: &'static str,
 }
@@ -147,6 +187,7 @@ impl Layout {
             pages: Vec::new(),
             buf: Vec::new(),
             y: PAGE_H,
+            links: Vec::new(),
             label,
         };
         layout.start_page();
@@ -155,6 +196,7 @@ impl Layout {
 
     pub(crate) fn start_page(&mut self) {
         self.buf = Vec::new();
+        self.links.clear();
         fill_rect(
             &mut self.buf,
             0.0,
@@ -197,6 +239,7 @@ impl Layout {
             self.pages.push(Page {
                 stream: std::mem::take(&mut self.buf),
                 landscape: false,
+                links: std::mem::take(&mut self.links),
             });
         }
     }
@@ -208,9 +251,37 @@ impl Layout {
             self.pages.push(Page {
                 stream,
                 landscape: true,
+                links: Vec::new(),
             });
         }
         self.start_page();
+    }
+
+    /// Draws a web address in blue and makes it open when the PDF is clicked.
+    pub(crate) fn link_line(&mut self, url: &str) {
+        let size = 8.5;
+        let max_chars = wrap_chars(size, false);
+        for line in wrap_text(url, max_chars) {
+            self.ensure(size + 4.0);
+            let y = self.y;
+            text(
+                &mut self.buf,
+                MARGIN,
+                y,
+                "F1",
+                size,
+                &line,
+                (0.10, 0.35, 0.75),
+            );
+            self.links.push(Link {
+                x: MARGIN,
+                y: y - 2.0,
+                w: text_width(&line, size, false).min(PAGE_W - MARGIN * 2.0),
+                h: size + 3.0,
+                url: url.to_string(),
+            });
+            self.y -= size + 3.0;
+        }
     }
 
     pub(crate) fn ensure(&mut self, needed: f32) {

@@ -1719,7 +1719,7 @@ fn AdvancedFilters(
                     },
                 }
                 FilterField {
-                    label: "Source context", kind: "text", placeholder: "Wealth.Api", class: "",
+                    label: "Source context", kind: "text", placeholder: "MyApp.Api", class: "",
                     value: filters.source_context.clone(),
                     on_input: {
                         let mut next = filters.clone();

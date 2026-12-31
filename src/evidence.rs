@@ -3,6 +3,7 @@
 
 use crate::model::{path_template, LogEntry};
 use crate::watch::{parse_query_params, percent_decode};
+use crate::wordlists::{WordList, Words};
 use base64::Engine;
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
@@ -55,6 +56,8 @@ pub enum RecordKind {
     Email,
     IdNumber,
     Document,
+    /// Whatever else the user wants to protect.
+    Other,
 }
 
 impl RecordKind {
@@ -67,20 +70,8 @@ impl RecordKind {
             Self::Email => "Email or username",
             Self::IdNumber => "ID number",
             Self::Document => "Document",
+            Self::Other => "Other record",
         }
-    }
-
-    fn from_param(name: &str) -> Option<Self> {
-        Some(match name.to_ascii_lowercase().as_str() {
-            "crmnumber" | "crmno" | "crm" | "clientid" | "clientnumber" => Self::Client,
-            "account" | "accountnumber" | "accountno" | "externalaccount" => Self::Account,
-            "userid" | "aspnetuserid" | "aspuserid" | "systemuserid" => Self::User,
-            "dynamicsuserid" | "dynamicuserid" | "contactid" => Self::DynamicsUser,
-            "email" | "emailaddress" | "username" => Self::Email,
-            "identitynumber" | "idnumber" | "passportnumber" => Self::IdNumber,
-            "docid" | "documentid" => Self::Document,
-            _ => return None,
-        })
     }
 }
 
@@ -159,10 +150,15 @@ pub struct Call {
     /// Fields of the request body, as `path.to.field` and value. Passwords, tokens and OTPs
     /// are left out. Kept apart from `params`, which are compared with Cloudflare.
     pub body_fields: Vec<(String, String)>,
+    /// The rest of the body, for the text in the user's own rules: names that do not look like a
+    /// field, true and false, and a body that is not JSON or a form. Never shown, because the
+    /// client chose it.
+    pub body_rest: Vec<String>,
     /// Attack tool named by the user agent.
-    pub scanner: Option<&'static str>,
+    pub scanner: Option<String>,
     /// A call the API made to another service. What it sent is not something a client sent.
     pub outgoing: bool,
+    otp: Option<OtpStep>,
     /// Types of the Blackbox security events of this request, without the ordinary ones.
     pub security: Vec<String>,
 }
@@ -178,7 +174,9 @@ pub const INJECTION: &str = "Query injection";
 pub const COMMAND: &str = "Command injection";
 /// A URL that makes the server call something only the server can reach.
 pub const INTERNAL_URL: &str = "Request to an internal address";
-const LOOKUP: &str = "Log4Shell lookup";
+pub const LOOKUP: &str = "Log4Shell lookup";
+pub const TRAVERSAL: &str = "Path traversal";
+pub const SCRIPT: &str = "Script injection";
 
 impl Call {
     pub fn ok(&self) -> bool {
@@ -195,17 +193,7 @@ impl Call {
 
     /// Endpoints that send a one-time PIN, or check one.
     pub fn otp_step(&self) -> Option<OtpStep> {
-        let name = self.route_key.rsplit('/').next().unwrap_or("");
-        let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-        if self.outgoing || !name.contains("otp") {
-            None
-        } else if has(&["verify", "validate", "confirm", "check"]) {
-            Some(OtpStep::Check)
-        } else if has(&["send", "request", "generate"]) {
-            Some(OtpStep::Send)
-        } else {
-            None
-        }
+        self.otp.filter(|_| !self.outgoing)
     }
 
     /// The account a login or OTP call is about. A client ID can name an app, so it is not used.
@@ -217,11 +205,14 @@ impl Call {
             .into_iter()
             .find_map(|kind| self.records.iter().find(|r| r.kind == kind))
             .map(|r| (r.kind, r.value.as_str()))
-            .or_else(|| {
-                let user = self.user.as_deref()?;
-                (!matches!(user, "anonymous" | "unknown" | "null" | "n/a" | "-"))
-                    .then_some((RecordKind::User, user))
-            })
+            .or_else(|| Some((RecordKind::User, self.actor()?)))
+    }
+
+    /// The signed-in user the API logged. A token in the URL can be forged, so it is not used.
+    pub fn actor(&self) -> Option<&str> {
+        self.user
+            .as_deref()
+            .filter(|u| !matches!(*u, "anonymous" | "unknown" | "null" | "n/a" | "-"))
     }
 
     /// Add what the second copy of the same request knows and this one does not.
@@ -231,7 +222,7 @@ impl Call {
         }
         self.user = self.user.take().or(other.user);
         self.token = self.token.take().or(other.token);
-        self.scanner = self.scanner.or(other.scanner);
+        self.scanner = self.scanner.take().or(other.scanner);
         if self.attack.is_none() {
             self.attack = other.attack;
             self.attack_field = other.attack_field;
@@ -239,14 +230,23 @@ impl Call {
         if self.body_fields.is_empty() {
             self.body_fields = other.body_fields;
         }
+        if self.body_rest.is_empty() {
+            self.body_rest = other.body_rest;
+        }
         self.records.extend(other.records);
         self.records.sort();
         self.records.dedup();
     }
 }
 
-/// One call per HTTP request, in time order.
+/// [`collect_calls_with`] the default words.
+#[cfg(test)]
 pub fn collect_calls(entries: &[LogEntry]) -> Vec<Call> {
+    collect_calls_with(entries, &Words::default())
+}
+
+/// One call per HTTP request, in time order.
+pub fn collect_calls_with(entries: &[LogEntry], words: &Words) -> Vec<Call> {
     let mut calls: Vec<Call> = Vec::new();
     // A request can be written by both the file log and Blackbox.
     let mut seen: HashMap<(String, String, i64), usize> = HashMap::new();
@@ -264,7 +264,7 @@ pub fn collect_calls(entries: &[LogEntry]) -> Vec<Call> {
             security.push(i);
             continue;
         }
-        let Some(mut call) = call_from_entry(i, entry) else {
+        let Some(mut call) = call_from_entry(i, entry, words) else {
             continue;
         };
         if call.user.is_none() {
@@ -287,14 +287,19 @@ pub fn collect_calls(entries: &[LogEntry]) -> Vec<Call> {
         }
         calls.push(call);
     }
-    add_security_events(entries, &security, &mut calls);
+    add_security_events(entries, &security, &mut calls, words);
     calls.sort_by_key(|c| c.time_ms);
     calls
 }
 
 /// Blackbox writes sign-in and access results as separate events. They go to the request with
 /// the same trace. An event without a request becomes a call with status 0.
-fn add_security_events(entries: &[LogEntry], events: &[usize], calls: &mut Vec<Call>) {
+fn add_security_events(
+    entries: &[LogEntry],
+    events: &[usize],
+    calls: &mut Vec<Call>,
+    words: &Words,
+) {
     if events.is_empty() {
         return;
     }
@@ -310,16 +315,17 @@ fn add_security_events(entries: &[LogEntry], events: &[usize], calls: &mut Vec<C
             continue;
         };
         let kind = security_type(entry);
-        let ordinary = SecurityKind::of(&kind) == SecurityKind::Ordinary;
-        let mut event = build_call(
+        let ordinary = SecurityKind::of(&kind, words) == SecurityKind::Ordinary;
+        let mut event = build_call_with(
             i,
             time.timestamp_millis(),
             entry.request_method().unwrap_or(""),
             entry.request_path_base().unwrap_or("(no endpoint)"),
             &entry.query_string().unwrap_or_default(),
             0,
+            words,
         );
-        fill_from_entry(&mut event, entry);
+        fill_from_entry(&mut event, entry, words);
         let trace = event.correlation.clone();
         let same = trace
             .as_ref()
@@ -382,41 +388,43 @@ pub enum SecurityKind {
 }
 
 impl SecurityKind {
-    pub fn of(name: &str) -> Self {
+    pub fn of(name: &str, words: &Words) -> Self {
         let last = name.rsplit('.').next().unwrap_or(name);
-        match last {
-            "success" | "succeeded" | "permit" | "permitted" | "granted" => Self::Ordinary,
-            "failed" | "failure" => Self::Failed,
-            "forbid" | "forbidden" | "denied" | "deny" => Self::Denied,
-            "challenge" => Self::Challenge,
-            _ => Self::Unknown,
-        }
+        [
+            (WordList::EventOk, Self::Ordinary),
+            (WordList::EventFailed, Self::Failed),
+            (WordList::EventDenied, Self::Denied),
+            (WordList::EventChallenge, Self::Challenge),
+        ]
+        .into_iter()
+        .find(|(list, _)| words.is(*list, last))
+        .map_or(Self::Unknown, |(_, kind)| kind)
     }
 }
 
-fn call_from_entry(index: usize, entry: &LogEntry) -> Option<Call> {
+fn call_from_entry(index: usize, entry: &LogEntry, words: &Words) -> Option<Call> {
     let time_ms = entry.timestamp?.timestamp_millis();
     let method = entry.request_method()?;
     let status = entry.effective_status()?;
     let path = entry.request_path_base()?;
     let query = entry.query_string().unwrap_or_default();
-    let mut call = build_call(index, time_ms, method, path, &query, status);
+    let mut call = build_call_with(index, time_ms, method, path, &query, status, words);
     call.start_ms = time_ms - entry.elapsed_ms().unwrap_or(0.0).max(0.0) as i64;
     call.outgoing = entry
         .properties
         .get("EventCategory")
         .and_then(Value::as_str)
         == Some("outbound_http");
-    fill_from_entry(&mut call, entry);
+    fill_from_entry(&mut call, entry, words);
     if !call.outgoing {
         if let Some(body) = entry.properties.get("RequestBody") {
-            read_body(&mut call, body);
+            read_body(&mut call, body, words);
         }
     }
     Some(call)
 }
 
-fn fill_from_entry(call: &mut Call, entry: &LogEntry) {
+fn fill_from_entry(call: &mut Call, entry: &LogEntry, words: &Words) {
     call.user = entry.user_id().map(str::to_ascii_lowercase);
     if let Some(ip) = entry.source_ip() {
         call.ip = IpLink::Recorded(ip.to_string());
@@ -428,7 +436,10 @@ fn fill_from_entry(call: &mut Call, entry: &LogEntry) {
         .to_string();
     call.correlation = entry.correlation_id().map(str::to_string);
     if !call.outgoing {
-        call.scanner = user_agent(entry).and_then(|a| scanner_name(&a));
+        call.scanner = user_agent(entry).and_then(|agent| {
+            let tools = words.get(WordList::ScannerTools);
+            tools.iter().find(|t| agent.contains(t.as_str())).cloned()
+        });
     }
 }
 
@@ -446,34 +457,8 @@ fn user_agent(entry: &LogEntry) -> Option<String> {
     direct.or_else(header).map(str::to_ascii_lowercase)
 }
 
-fn scanner_name(agent: &str) -> Option<&'static str> {
-    const SCANNERS: &[&str] = &[
-        "sqlmap",
-        "nikto",
-        "nuclei",
-        "nmap",
-        "masscan",
-        "zgrab",
-        "gobuster",
-        "dirbuster",
-        "dirsearch",
-        "feroxbuster",
-        "ffuf",
-        "wfuzz",
-        "wpscan",
-        "acunetix",
-        "netsparker",
-        "nessus",
-        "openvas",
-        "zaproxy",
-        "burpsuite",
-        "arachni",
-        "havij",
-        "jaeles",
-    ];
-    SCANNERS.iter().find(|s| agent.contains(**s)).copied()
-}
-
+/// [`build_call_with`] the default words.
+#[cfg(test)]
 pub fn build_call(
     entry: usize,
     time_ms: i64,
@@ -482,30 +467,52 @@ pub fn build_call(
     query: &str,
     status: i64,
 ) -> Call {
+    build_call_with(
+        entry,
+        time_ms,
+        method,
+        path,
+        query,
+        status,
+        &Words::default(),
+    )
+}
+
+fn build_call_with(
+    entry: usize,
+    time_ms: i64,
+    method: &str,
+    path: &str,
+    query: &str,
+    status: i64,
+    words: &Words,
+) -> Call {
     let method = method.to_ascii_uppercase();
     let params = parse_query_params(query);
     let route = path_template(path);
-    let attack = attack_reason(path, &params);
+    let attack = attack_reason(path, &params, words);
     let token = params.iter().find_map(|(_, v)| read_token(v));
     let mut records: Vec<Record> = params
         .iter()
         .filter_map(|(name, value)| {
-            let kind = RecordKind::from_param(name)?;
+            let kind = words.record_kind(name)?;
             Some(Record {
                 kind,
-                value: record_value(value)?,
+                value: record_value(value, words)?,
             })
         })
         .collect();
     records.sort();
     records.dedup();
+    let route_key = route.to_ascii_lowercase();
     Call {
         entry,
         time_ms,
         start_ms: time_ms,
         path: path.to_string(),
-        route_key: route.to_ascii_lowercase(),
-        effect: classify_route(&route, &method),
+        otp: otp_step(&route_key, words),
+        route_key,
+        effect: classify_route(&route, &method, words),
         method,
         route,
         status,
@@ -519,6 +526,7 @@ pub fn build_call(
         attack,
         attack_field: None,
         body_fields: Vec::new(),
+        body_rest: Vec::new(),
         scanner: None,
         outgoing: false,
         security: Vec::new(),
@@ -533,8 +541,29 @@ const BODY_FIELDS: usize = 300;
 const VALUE_BYTES: usize = 4096;
 const BODY_RECORDS: usize = 50;
 
-fn read_body(call: &mut Call, body: &Value) {
-    let mut fields = Vec::new();
+#[derive(Default)]
+struct BodyText {
+    fields: Vec<(String, String)>,
+    rest: Vec<String>,
+}
+
+impl BodyText {
+    /// Keeps a name that [`field_path`] hides.
+    fn add_name(&mut self, name: &str) {
+        if !is_plain(name) {
+            self.add_rest(&format!("\"{name}\":"));
+        }
+    }
+
+    fn add_rest(&mut self, text: &str) {
+        if self.rest.len() < BODY_FIELDS {
+            self.rest.push(cut(text).to_string());
+        }
+    }
+}
+
+fn read_body(call: &mut Call, body: &Value, words: &Words) {
+    let mut read = BodyText::default();
     let mut unread = None;
     match body {
         Value::String(text) => {
@@ -544,87 +573,106 @@ fn read_body(call: &mut Call, body: &Value) {
             }
             if text.starts_with(['{', '[']) {
                 match serde_json::from_str(text) {
-                    Ok(value) => walk_body("", &value, 0, &mut fields),
+                    Ok(value) => walk_body("", &value, 0, words, &mut read),
                     Err(_) => unread = Some(text),
                 }
             } else if text.contains('=') && !text.contains(['\n', '<']) {
                 for (name, value) in parse_query_params(text) {
-                    add_field(&field_path("", &name), &name, &value, &mut fields);
+                    if !is_secret(&name, words) {
+                        read.add_name(&name);
+                    }
+                    add_field(&field_path("", &name), &name, &value, words, &mut read);
                 }
             } else {
                 unread = Some(text);
             }
         }
-        other => walk_body("", other, 0, &mut fields),
+        other => walk_body("", other, 0, words, &mut read),
     }
+    if let Some(text) = unread {
+        read.add_rest(text);
+    }
+    let BodyText { fields, rest } = read;
     if call.attack.is_none() {
         let found = fields
             .iter()
-            .filter_map(|(name, value)| Some((body_attack(name, value)?, name.clone())))
+            .filter_map(|(name, value)| Some((body_attack(name, value, words)?, name.clone())))
             // Injection says the most, so it wins from other signs in the same body.
             .min_by_key(|(reason, _)| *reason != INJECTION)
-            .or_else(|| Some((body_attack("", unread?)?, String::new())));
+            .or_else(|| Some((body_attack("", unread?, words)?, String::new())));
         if let Some((reason, name)) = found {
             call.attack = Some(reason);
             call.attack_field = Some(name);
         }
     }
     let records = fields.iter().filter_map(|(path, value)| {
-        let kind = RecordKind::from_param(path.rsplit('.').next().unwrap_or(path))?;
+        let kind = words.record_kind(path.rsplit('.').next().unwrap_or(path))?;
         Some(Record {
             kind,
-            value: record_value(value)?,
+            value: record_value(value, words)?,
         })
     });
     call.records.extend(records.take(BODY_RECORDS));
     call.records.sort();
     call.records.dedup();
     call.body_fields = fields;
+    call.body_rest = rest;
 }
 
-fn walk_body(path: &str, value: &Value, depth: usize, out: &mut Vec<(String, String)>) {
-    if depth > BODY_DEPTH || out.len() >= BODY_FIELDS {
+fn walk_body(path: &str, value: &Value, depth: usize, words: &Words, out: &mut BodyText) {
+    if depth > BODY_DEPTH || out.fields.len() >= BODY_FIELDS {
         return;
     }
     match value {
         Value::Object(map) => {
-            for (name, value) in map.iter().filter(|(name, _)| !is_secret(name)) {
-                walk_body(&field_path(path, name), value, depth + 1, out);
+            for (name, value) in map.iter().filter(|(name, _)| !is_secret(name, words)) {
+                out.add_name(name);
+                walk_body(&field_path(path, name), value, depth + 1, words, out);
             }
         }
-        Value::Array(list) => list.iter().for_each(|v| walk_body(path, v, depth + 1, out)),
+        Value::Array(list) => list
+            .iter()
+            .for_each(|v| walk_body(path, v, depth + 1, words, out)),
         Value::String(text) => {
             // JSON inside a string is read too. Its quotes would look like injection.
             if text.trim_start().starts_with(['{', '[']) {
                 if let Ok(inner) = serde_json::from_str::<Value>(text) {
-                    return walk_body(path, &inner, depth + 1, out);
+                    return walk_body(path, &inner, depth + 1, words, out);
                 }
             }
-            add_field(path, "", text, out);
+            add_field(path, "", text, words, out);
         }
-        Value::Number(n) => add_field(path, "", &n.to_string(), out),
-        Value::Bool(_) | Value::Null => {}
+        Value::Number(n) => add_field(path, "", &n.to_string(), words, out),
+        Value::Bool(b) => out.add_rest(&format!("{path}={b}")),
+        Value::Null => {}
     }
 }
 
-fn add_field(path: &str, name: &str, value: &str, out: &mut Vec<(String, String)>) {
-    if out.len() < BODY_FIELDS && !value.trim().is_empty() && !is_secret(name) {
-        let end = (0..=value.len().min(VALUE_BYTES))
-            .rev()
-            .find(|&i| value.is_char_boundary(i))
-            .unwrap_or(0);
-        out.push((path.to_string(), value[..end].to_string()));
+fn cut(value: &str) -> &str {
+    let end = (0..=value.len().min(VALUE_BYTES))
+        .rev()
+        .find(|&i| value.is_char_boundary(i))
+        .unwrap_or(0);
+    &value[..end]
+}
+
+fn add_field(path: &str, name: &str, value: &str, words: &Words, out: &mut BodyText) {
+    if out.fields.len() < BODY_FIELDS && !value.trim().is_empty() && !is_secret(name, words) {
+        out.fields.push((path.to_string(), cut(value).to_string()));
     }
+}
+
+fn is_plain(name: &str) -> bool {
+    (1..=40).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && name.chars().filter(char::is_ascii_digit).count() < 6
 }
 
 /// The client chooses the names, so anything that does not look like a field name is hidden.
 fn field_path(parent: &str, name: &str) -> String {
-    let plain = (1..=40).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        && name.chars().filter(char::is_ascii_digit).count() < 6;
-    let name = if plain { name } else { "(other)" };
+    let name = if is_plain(name) { name } else { "(other)" };
     if parent.is_empty() {
         name.to_string()
     } else {
@@ -632,9 +680,11 @@ fn field_path(parent: &str, name: &str) -> String {
     }
 }
 
-fn is_secret(name: &str) -> bool {
+/// The words here always count. The user can only add to them, so a rule set from someone else
+/// can never make the viewer read passwords.
+fn is_secret(name: &str, words: &Words) -> bool {
     let lower = name.to_ascii_lowercase();
-    [
+    let known = [
         "password",
         "passwd",
         "passcode",
@@ -645,20 +695,22 @@ fn is_secret(name: &str) -> bool {
         "credential",
     ]
     .iter()
-    .any(|w| lower.contains(w))
+    .any(|w| lower.contains(w));
+    known
+        || words.within(WordList::SecretFields, &lower)
         || camel_words(name)
             .iter()
             .any(|w| matches!(w.as_str(), "pwd" | "otp" | "pin" | "cvv" | "jwt" | "code"))
 }
 
 /// A usable ID, or `None` for empty placeholders and attack text.
-fn record_value(raw: &str) -> Option<String> {
+fn record_value(raw: &str, words: &Words) -> Option<String> {
     let value = raw.trim();
     let placeholder = matches!(
         value.to_ascii_lowercase().as_str(),
         "" | "0" | "null" | "undefined" | "string" | "00000000-0000-0000-0000-000000000000"
     );
-    if placeholder || value.len() > 100 || injection_reason(value).is_some() {
+    if placeholder || value.len() > 100 || injection_reason(value, words).is_some() {
         return None;
     }
     if value.contains(['<', '>', '\'', '"', '*', '%']) {
@@ -729,82 +781,50 @@ fn decode_json(part: &str) -> Option<Value> {
 
 // ---- What the endpoint does ----
 
-const CHANGE_VERBS: &[&str] = &[
-    "add",
-    "update",
-    "edit",
-    "delete",
-    "remove",
-    "insert",
-    "reset",
-    "activate",
-    "deactivate",
-    "link",
-    "delink",
-    "unlink",
-    "create",
-    "set",
-    "change",
-    "upload",
-    "save",
-    "assign",
-    "revoke",
-    "approve",
-    "register",
-    "import",
-    "enable",
-    "disable",
-    "forgot",
-    "resend",
-];
-/// Verbs that are also matched as a prefix, for names like `Edituser`.
-const VERB_PREFIXES: &[&str] = &[
-    "edit", "delete", "update", "insert", "remove", "reset", "delink",
-];
-const DATA_WORDS: &[&str] = &[
-    "client",
-    "clients",
-    "account",
-    "accounts",
-    "crm",
-    "crms",
-    "portfolio",
-    "portfolios",
-    "dashboard",
-    "document",
-    "documents",
-    "bank",
-    "banking",
-    "user",
-    "users",
-    "identity",
-    "idor",
-    "passport",
-    "statement",
-    "statements",
-    "transaction",
-    "transactions",
-    "holdings",
-    "contact",
-    "contacts",
-    "individual",
-    "profile",
-    "subscription",
-    "balance",
-    "email",
-    "username",
-];
-/// Endpoints that touch the words above but hold no personal data.
-const NOT_DATA_WORDS: &[&str] = &[
-    "faq",
-    "lookup",
-    "notification",
-    "notifications",
-    "tab",
-    "category",
-];
+/// The name of an endpoint or controller, with the places where its words start.
+/// `SignInUser` matches `signin` as well as `user`.
+struct Name {
+    text: String,
+    /// Start of each word, and the end of the text.
+    edges: Vec<usize>,
+}
 
-fn classify_route(route: &str, method: &str) -> Effect {
+impl Name {
+    fn new(name: &str) -> Self {
+        let (mut text, mut edges) = (String::new(), vec![0]);
+        for word in camel_words(name) {
+            text.push_str(&word);
+            edges.push(text.len());
+        }
+        Self { text, edges }
+    }
+
+    /// True when the name starts with exactly one of these words.
+    fn first_is(&self, list: &[String]) -> bool {
+        list.iter()
+            .any(|w| self.text.starts_with(w.as_str()) && self.edges.contains(&w.len()))
+    }
+
+    /// True when one of these words is in the name exactly.
+    fn has_word(&self, list: &[String]) -> bool {
+        list.iter().any(|w| {
+            self.edges.iter().any(|&at| {
+                self.text[at..].starts_with(w.as_str()) && self.edges.contains(&(at + w.len()))
+            })
+        })
+    }
+
+    /// True when a word in the name starts with one of these.
+    fn has(&self, list: &[String]) -> bool {
+        list.iter().any(|w| {
+            self.edges
+                .iter()
+                .any(|&at| self.text[at..].starts_with(w.as_str()))
+        })
+    }
+}
+
+fn classify_route(route: &str, method: &str, words: &Words) -> Effect {
     let segments: Vec<&str> = route
         .split('/')
         .filter(|s| !s.is_empty() && *s != "{id}")
@@ -812,64 +832,74 @@ fn classify_route(route: &str, method: &str) -> Effect {
     let Some(last) = segments.last() else {
         return Effect::Other;
     };
-    let mut words = camel_words(last);
+    let mut name = Name::new(last);
     // `Edituser` has no capital to split on.
-    if let Some(rest) = words
-        .first()
-        .and_then(|w| VERB_PREFIXES.iter().find_map(|v| w.strip_prefix(v)))
-        .filter(|rest| rest.len() > 2)
+    let first_end = name.edges.get(1).copied().unwrap_or(0);
+    if let Some(prefix) = words
+        .get(WordList::ChangePrefixes)
+        .iter()
+        .find(|p| name.text[..first_end].starts_with(p.as_str()))
+        .filter(|p| first_end - p.len() > 2)
     {
-        words.insert(1, rest.to_string());
+        name.edges.insert(1, prefix.len());
     }
-    let has = |w: &str| words.iter().any(|x| x.starts_with(w));
-    let first = words.first().map(String::as_str).unwrap_or("");
+    let has = |list: WordList| name.has(words.get(list));
     // `LoginAnalysis` starts with login but only reports on sign-ins.
-    if has("authenticate")
-        || (matches!(first, "login" | "signin") && !has("analysis"))
-        || last.eq_ignore_ascii_case("token")
+    if !has(WordList::NotLogin)
+        && (has(WordList::LoginWords)
+            || name.first_is(words.get(WordList::LoginFirst))
+            || words.is(WordList::LoginNames, &last.to_ascii_lowercase()))
     {
         return Effect::Login;
     }
-    let verb = CHANGE_VERBS.contains(&first)
-        || VERB_PREFIXES.iter().any(|v| first.starts_with(v))
+    let verb = name.first_is(words.get(WordList::ChangeVerbs))
+        || words.starts(WordList::ChangePrefixes, &name.text)
         || matches!(method, "DELETE" | "PUT" | "PATCH");
     if verb {
         // Writing an activity log entry is not a change anyone needs to undo.
-        if has("activity") || has("log") {
+        if has(WordList::NotChange) {
             return Effect::Other;
         }
-        if has("role") || has("permission") {
+        if has(WordList::RoleWords) {
             return Effect::ChangeRole;
         }
-        if has("password") || has("otp") || has("pin") {
+        if has(WordList::PasswordWords) {
             return Effect::ChangePassword;
         }
-        if has("email") || has("mobile") || has("phone") {
+        if has(WordList::EmailWords) {
             return Effect::ChangeEmail;
         }
         // Asking for a forgotten username changes nothing, but it can reveal one.
-        if first == "forgot" {
+        if name.text.starts_with("forgot") {
             return Effect::ReadData;
         }
-        if has("user") || has("profile") || has("client") || has("account") {
+        if has(WordList::AccountWords) {
             return Effect::ChangeAccount;
         }
         return Effect::ChangeOther;
     }
-    let controller = segments
-        .iter()
-        .rev()
-        .nth(1)
-        .map(|s| camel_words(s))
-        .unwrap_or_default();
-    let data = words
-        .iter()
-        .chain(&controller)
-        .any(|w| DATA_WORDS.contains(&w.as_str()));
-    if data && !words.iter().any(|w| NOT_DATA_WORDS.contains(&w.as_str())) {
+    let data = words.get(WordList::DataWords);
+    let controller = segments.iter().rev().nth(1).map(|s| Name::new(s));
+    if (name.has_word(data) || controller.is_some_and(|c| c.has_word(data)))
+        && !name.has_word(words.get(WordList::NotData))
+    {
         Effect::ReadData
     } else {
         Effect::Other
+    }
+}
+
+/// Reads the last part of the lowercase route.
+fn otp_step(route_key: &str, words: &Words) -> Option<OtpStep> {
+    let name = route_key.rsplit('/').next().unwrap_or("");
+    if !words.within(WordList::OtpWords, name) {
+        None
+    } else if words.within(WordList::OtpCheck, name) {
+        Some(OtpStep::Check)
+    } else if words.within(WordList::OtpSend, name) {
+        Some(OtpStep::Send)
+    } else {
+        None
     }
 }
 
@@ -902,114 +932,68 @@ fn camel_words(name: &str) -> Vec<String> {
 
 // ---- Attack text ----
 
-fn attack_reason(path: &str, params: &[(String, String)]) -> Option<&'static str> {
+fn attack_reason(path: &str, params: &[(String, String)], words: &Words) -> Option<&'static str> {
     // Attackers often encode twice to get past filters.
     let path = percent_decode(&percent_decode(path)).to_ascii_lowercase();
     let texts: Vec<String> = params
         .iter()
         .flat_map(|(k, v)| [percent_decode(k), percent_decode(v)])
         .collect();
-    if injection_reason(&path).is_some() || texts.iter().any(|t| injection_reason(t).is_some()) {
+    let injected = |t: &str| injection_reason(t, words).is_some();
+    if injected(&path) || texts.iter().any(|t| injected(t)) {
         return Some(INJECTION);
     }
     let lower: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
     if let Some((reason, _)) = TEXT_SIGNS
         .iter()
-        .find(|(_, sign)| sign(&path) || lower.iter().any(|t| sign(t)))
+        .find(|(_, sign)| sign(&path, words) || lower.iter().any(|t| sign(t, words)))
     {
         return Some(reason);
     }
     if params
         .iter()
-        .any(|(name, value)| is_internal_url(name, &percent_decode(value)))
+        .any(|(name, value)| is_internal_url(name, &percent_decode(value), words))
     {
         return Some(INTERNAL_URL);
     }
-    const SCANNED: &[&str] = &[
-        ".env",
-        ".git",
-        ".aws",
-        ".svn",
-        "wp-",
-        "phpmyadmin",
-        "actuator",
-        "web.config",
-        "xmlrpc.php",
-        "cgi-bin",
-    ];
     if path
         .split('/')
-        .any(|seg| SCANNED.iter().any(|s| seg.starts_with(s)))
+        .any(|seg| words.starts(WordList::ScannerPaths, seg))
     {
         return Some("Scanner path");
     }
     None
 }
 
+type TextSign = fn(&str, &Words) -> bool;
+
 /// Signs that mean the same in a path, a parameter and a body. The text is lowercase.
-const TEXT_SIGNS: &[(&str, fn(&str) -> bool)] = &[
-    ("Path traversal", |t| {
-        ["../", "..\\", "/etc/passwd", "win.ini"]
-            .iter()
-            .any(|p| t.contains(p))
-    }),
-    ("Script injection", |t| {
-        ["<script", "javascript:", "onerror="]
-            .iter()
-            .any(|p| t.contains(p))
-    }),
-    (LOOKUP, |t| {
-        ["${jndi:", "${${", "${lower:", "${upper:", "${env:"]
-            .iter()
-            .any(|p| t.contains(p))
-    }),
+const TEXT_SIGNS: &[(&str, TextSign)] = &[
+    (TRAVERSAL, |t, words| words.within(WordList::Traversal, t)),
+    (SCRIPT, |t, words| words.within(WordList::Script, t)),
+    (LOOKUP, |t, words| words.within(WordList::Lookup, t)),
     (COMMAND, is_command),
 ];
 
-fn body_attack(path: &str, value: &str) -> Option<&'static str> {
-    if injection_in_body(value) {
+fn body_attack(path: &str, value: &str, words: &Words) -> Option<&'static str> {
+    if injection_in_body(value, words) {
         return Some(INJECTION);
     }
     let lower = value.to_ascii_lowercase();
-    if let Some((reason, _)) = TEXT_SIGNS.iter().find(|(_, sign)| sign(&lower)) {
+    if let Some((reason, _)) = TEXT_SIGNS.iter().find(|(_, sign)| sign(&lower, words)) {
         return Some(reason);
     }
-    is_internal_url(path.rsplit('.').next().unwrap_or(path), value).then_some(INTERNAL_URL)
+    is_internal_url(path.rsplit('.').next().unwrap_or(path), value, words).then_some(INTERNAL_URL)
 }
 
 /// A shell separator directly followed by a command as an attacker would write it. A word such
 /// as `curl` on its own is ordinary text.
-fn is_command(text: &str) -> bool {
-    const COMMANDS: &[&str] = &[
-        "whoami",
-        "cat /",
-        "ls -",
-        "ls /",
-        "id;",
-        "uname -",
-        "wget http",
-        "wget -",
-        "curl http",
-        "curl -",
-        "nslookup ",
-        "ping -",
-        "nc -",
-        "bash -",
-        "sh -",
-        "/bin/",
-        "powershell -",
-        "powershell.exe",
-        "cmd.exe",
-        "cmd /c",
-        "certutil -",
-        "ipconfig",
-        "ifconfig",
-        "net user",
-    ];
+fn is_command(text: &str, words: &Words) -> bool {
+    let commands = words.get(WordList::Command);
     let runs = |rest: &str| {
         let rest = rest.trim_start();
-        COMMANDS.iter().any(|c| {
-            rest.strip_prefix(c).is_some_and(|after| {
+        commands.iter().any(|c| {
+            rest.strip_prefix(c.as_str()).is_some_and(|after| {
                 !c.ends_with(|l: char| l.is_ascii_alphanumeric())
                     || !after.starts_with(|n: char| n.is_ascii_alphanumeric())
                     || c.ends_with("http")
@@ -1025,15 +1009,9 @@ fn is_command(text: &str) -> bool {
 }
 
 /// A URL the server itself would open: cloud metadata, a local file, or a private host.
-fn is_internal_url(name: &str, value: &str) -> bool {
+fn is_internal_url(name: &str, value: &str, words: &Words) -> bool {
     let value = value.trim().to_ascii_lowercase();
-    if [
-        "169.254.169.254",
-        "metadata.google.internal",
-        "100.100.100.200",
-    ]
-    .iter()
-    .any(|h| value.contains(h))
+    if words.within(WordList::InternalHosts, &value)
         || ["file://", "gopher://", "dict://"]
             .iter()
             .any(|p| value.starts_with(p))
@@ -1041,13 +1019,7 @@ fn is_internal_url(name: &str, value: &str) -> bool {
         return true;
     }
     // The browser follows these, not the server. Test sites use localhost here.
-    let name = name.to_ascii_lowercase();
-    if [
-        "return", "redirect", "callback", "refer", "origin", "logout",
-    ]
-    .iter()
-    .any(|w| name.contains(w))
-    {
+    if words.within(WordList::LinkFields, &name.to_ascii_lowercase()) {
         return false;
     }
     let Some(rest) = value
@@ -1075,9 +1047,9 @@ fn is_internal_url(name: &str, value: &str) -> bool {
 
 /// Bodies hold sentences and formatted text, where a quote before `and` or `;` is normal. So
 /// this asks for more than [`injection_reason`] does.
-fn injection_in_body(value: &str) -> bool {
+fn injection_in_body(value: &str, words: &Words) -> bool {
     let text = query_text(value);
-    if SQL_WORDS.iter().any(|p| text.contains(p)) {
+    if words.within(WordList::Sql, &text) {
         return true;
     }
     if text.len() > 200 || text.contains(['<', '{']) {
@@ -1129,30 +1101,17 @@ fn is_odata(text: &str) -> bool {
 }
 
 /// True when the injected text uses OData syntax rather than SQL.
-pub fn uses_odata(call: &Call) -> bool {
+pub fn uses_odata(call: &Call, words: &Words) -> bool {
     call.params.iter().chain(&call.body_fields).any(|(_, v)| {
         let text = query_text(&percent_decode(v));
-        injection_reason(&text).is_some() && is_odata(&text)
+        injection_reason(&text, words).is_some() && is_odata(&text)
     })
 }
 
-const SQL_WORDS: &[&str] = &[
-    "union select",
-    "union all select",
-    "waitfor delay",
-    "information_schema",
-    "xp_cmdshell",
-    "sysobjects",
-    "pg_sleep(",
-    "benchmark(",
-    "or 1=1",
-    "or '1'='1",
-];
-
 /// Conservative check. Names such as `O'Reilly` must not match.
-pub fn injection_reason(text: &str) -> Option<&'static str> {
+fn injection_reason(text: &str, words: &Words) -> Option<&'static str> {
     let text = query_text(text);
-    if SQL_WORDS.iter().any(|p| text.contains(p)) {
+    if words.within(WordList::Sql, &text) {
         return Some("SQL keywords");
     }
     for (i, _) in text.match_indices(['\'', '"']) {
@@ -1191,6 +1150,14 @@ pub fn mask_record(record: &Record) -> String {
     }
 }
 
+/// A user ID or email address, masked like the records.
+pub fn mask_user(user: &str) -> String {
+    mask_record(&Record {
+        kind: RecordKind::User,
+        value: user.to_string(),
+    })
+}
+
 pub fn mask_tail(value: &str) -> String {
     let count = value.chars().count();
     let keep = (count / 3).min(4);
@@ -1224,7 +1191,7 @@ mod tests {
             "x' or name eq 'y",
             "x'\tand a ne 'b",
         ] {
-            assert!(injection_reason(bad).is_some(), "{bad}");
+            assert!(injection_reason(bad, &Words::default()).is_some(), "{bad}");
         }
         for good in [
             "O'Reilly",
@@ -1234,12 +1201,16 @@ mod tests {
             "union street",
             "a@b.com",
         ] {
-            assert!(injection_reason(good).is_none(), "{good}");
+            assert!(
+                injection_reason(good, &Words::default()).is_none(),
+                "{good}"
+            );
         }
     }
 
     #[test]
     fn odata_injection_is_told_apart_from_sql() {
+        let uses_odata = |c: &Call| uses_odata(c, &Words::default());
         assert!(uses_odata(&call(
             "GET",
             "/A/B",
@@ -1419,7 +1390,11 @@ mod tests {
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].security, vec!["authentication.failed"]);
         assert_eq!(
-            (joined[0].ip.ip(), joined[0].scanner, joined[0].status),
+            (
+                joined[0].ip.ip(),
+                joined[0].scanner.as_deref(),
+                joined[0].status
+            ),
             (Some("203.0.113.5"), Some("sqlmap"), 401)
         );
 
@@ -1541,6 +1516,67 @@ mod tests {
             effect("GET", "/A/Admin/getWebsiteFaqByCategory"),
             Effect::Other
         );
+    }
+
+    #[test]
+    fn names_with_capitals_in_between_match_one_word() {
+        let effect = |p: &str| call("POST", p, "", 200).effect;
+        assert_eq!(effect("/A/Auth/SignIn"), Effect::Login);
+        assert_eq!(effect("/A/Auth/LogInUser"), Effect::Login);
+        assert_eq!(effect("/A/Data/SignalInput"), Effect::Other);
+    }
+
+    #[test]
+    fn another_app_can_use_its_own_names() {
+        use crate::wordlists::WordEdits;
+        let mut edits = WordEdits::default();
+        for (list, word) in [
+            (WordList::LoginFirst, "logon"),
+            (WordList::OtpWords, "passcode"),
+            (WordList::ChangeVerbs, "grant"),
+            (WordList::RoleWords, "entitlement"),
+            (WordList::DataWords, "policy"),
+            (WordList::OtherFields, "policyNumber"),
+            (WordList::ScannerPaths, "server-status"),
+            (WordList::SecretFields, "memorable"),
+            (WordList::EventFailed, "rejected"),
+        ] {
+            let mut all = edits.get(list);
+            all.push(word.into());
+            edits.set(list, all.iter().map(String::as_str));
+        }
+        let words = Words::new(&edits);
+        let call =
+            |path: &str, query: &str| build_call_with(0, 0, "POST", path, query, 200, &words);
+        assert_eq!(call("/shop/LogOn", "").effect, Effect::Login);
+        assert_eq!(
+            call("/shop/SendPasscode", "").otp_step(),
+            Some(OtpStep::Send)
+        );
+        assert_eq!(
+            call("/shop/GrantEntitlement", "").effect,
+            Effect::ChangeRole
+        );
+        let read = call("/shop/PolicyDetails", "?policyNumber=P-77");
+        assert_eq!(read.effect, Effect::ReadData);
+        assert_eq!(read.records[0].kind, RecordKind::Other);
+        assert!(call("/server-status", "").attack.is_some());
+        assert!(is_secret("memorableWord", &words) && is_secret("password", &words));
+        assert_eq!(
+            SecurityKind::of("session.rejected", &words),
+            SecurityKind::Failed
+        );
+    }
+
+    #[test]
+    fn a_removed_word_is_no_longer_an_attack() {
+        use crate::wordlists::WordEdits;
+        let mut edits = WordEdits::default();
+        edits.set(WordList::ScannerPaths, [".env"]);
+        let words = Words::new(&edits);
+        let attack = |path: &str| build_call_with(0, 0, "GET", path, "", 200, &words).attack;
+        assert_eq!(attack("/actuator/health"), None);
+        assert!(attack("/.env").is_some());
     }
 
     #[test]

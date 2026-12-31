@@ -118,11 +118,14 @@ impl LogEntry {
             .filter(|s| !s.is_empty())
     }
 
+    /// The signed-in user. Audit events name the same user `ActorId`.
     pub fn user_id(&self) -> Option<&str> {
-        self.properties
-            .get("UserId")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        ["UserId", "ActorId"].iter().find_map(|k| {
+            self.properties
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
     }
 
     pub fn source_label(&self) -> String {
@@ -355,7 +358,9 @@ impl LogEntry {
             .get("RequestHeaders")
             .and_then(Value::as_object);
         let header = |name: &str| {
-            let (_, value) = headers?.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))?;
+            let (_, value) = headers?
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))?;
             value.as_str().or_else(|| value.get(0)?.as_str())
         };
         header("CF-Connecting-IP")

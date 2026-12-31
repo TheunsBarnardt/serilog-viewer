@@ -589,10 +589,11 @@ fn StepDrawer(
         entry.raw_pretty()
     };
     let tokens = highlight_pretty_json(&raw_pretty);
-    let exception_text = entry
-        .exception
-        .as_ref()
-        .map(|ex| if redact { redact_text(ex) } else { ex.clone() });
+    let exception_text =
+        entry
+            .exception
+            .as_ref()
+            .map(|ex| if redact { redact_text(ex) } else { ex.clone() });
     let mut copied = use_signal(|| false);
     let copy_json = {
         let raw_pretty = raw_pretty.clone();
