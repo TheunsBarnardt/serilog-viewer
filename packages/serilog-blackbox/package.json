@@ -2,6 +2,7 @@
   "name": "serilog-blackbox",
   "version": "1.0.0",
   "description": "Blackbox logging for browser apps and Node servers, in the same encrypted files as Serilog.Sinks.Blackbox",
+  "license": "MIT",
   "main": "index.js",
   "types": "index.d.ts",
   "exports": {
@@ -9,7 +10,7 @@
     "./browser": { "types": "./browser.d.ts", "default": "./browser.js" },
     "./node": { "types": "./node.d.ts", "default": "./node.js" }
   },
-  "files": ["index.js", "index.d.ts", "browser.js", "browser.d.ts", "node.js", "node.d.ts", "file.js", "describe-error.js"],
+  "files": ["index.js", "index.d.ts", "browser.js", "browser.d.ts", "node.js", "node.d.ts", "file.js", "describe-error.js", "LICENSE"],
   "engines": { "node": ">=20" },
   "scripts": {
     "test": "node --test test/*.test.js"

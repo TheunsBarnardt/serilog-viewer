@@ -5,6 +5,7 @@ edition = "2021"
 description = "Desktop Serilog log analyzer with Blackbox decrypt, error grouping, and attack investigation"
 repository = "https://github.com/TheunsBarnardt/serilog-viewer"
 readme = "README.md"
+license = "MIT"
 
 [dependencies]
 dioxus = { version = "0.7", features = ["desktop"] }

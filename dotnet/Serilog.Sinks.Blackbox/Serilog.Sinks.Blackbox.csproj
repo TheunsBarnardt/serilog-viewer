@@ -7,6 +7,9 @@
     <PackageId>Serilog.Sinks.Blackbox</PackageId>
     <Version>1.0.0</Version>
     <Description>Writes Serilog events and HTTP requests to daily Blackbox log files with the sensitive fields encrypted.</Description>
+    <Authors>Theuns Barnardt</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

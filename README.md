@@ -162,4 +162,4 @@ Set `Blackbox__Encryption__Key` to a 32-byte Base64 key:
 
 ## License
 
-No license file is in this repository yet. Ask the owner before you copy or redistribute the code.
+This project is free for anyone to use, copy, change, and share, including in commercial work. It is under the [MIT License](LICENSE).
