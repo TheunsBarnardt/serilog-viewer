@@ -34,9 +34,9 @@ pub struct Saved {
 #[serde(default)]
 pub struct App {
     pub folder: PathBuf,
-    /// Azure DevOps repository address. Empty when the app is read from `folder`.
+    /// Git or Azure DevOps repository address. Empty when the app is read from `folder`.
     pub remote: String,
-    /// `None` means the files as they are in the folder now, or the default branch on Azure DevOps.
+    /// `None` means the files as they are in the folder now, or the default branch on the repository.
     pub branch: Option<String>,
 }
 
@@ -57,7 +57,7 @@ impl App {
         self.folder.to_string_lossy().into_owned()
     }
 
-    /// Stable key for the list: the folder when there is one, otherwise the Azure DevOps path.
+    /// Stable key for the list: the folder when there is one, otherwise the repository path.
     pub fn id(&self) -> String {
         if !self.folder.as_os_str().is_empty() {
             self.folder.to_string_lossy().into_owned()
@@ -730,7 +730,7 @@ pub fn read_app(app: &App) -> (CheckedApp, AppPackages) {
         && found.notes.iter().any(|n| n.contains("No .NET projects"))
     {
         found.notes.push(
-            "This folder has no source to check. Fill in the Azure DevOps path and the branch to check before you deploy."
+            "This folder has no source to check. Fill in the Git or Azure DevOps path and the branch to check before you deploy."
                 .into(),
         );
     }
@@ -951,9 +951,10 @@ pub fn add_folders(apps: &mut Vec<App>, folders: &[PathBuf]) {
     apps.sort_by_key(|a| a.name().to_lowercase());
 }
 
-/// Adds an Azure DevOps repository, after the branches can be read.
-pub fn add_remote(apps: &mut Vec<App>, input: &str) -> Result<(), String> {
-    let (url, named) = packages::parse_devops(input)?;
+/// Adds a Git or Azure DevOps repository, after the branches can be read.
+/// `source` is `git` or `devops`.
+pub fn add_remote_from(apps: &mut Vec<App>, source: &str, input: &str) -> Result<(), String> {
+    let (url, named) = packages::parse_remote_from(source, input)?;
     if apps
         .iter()
         .any(|a| a.remote.eq_ignore_ascii_case(&url) && a.folder.as_os_str().is_empty())
@@ -962,7 +963,7 @@ pub fn add_remote(apps: &mut Vec<App>, input: &str) -> Result<(), String> {
     }
     let branches = packages::remote_branches(&url)?;
     if branches.is_empty() {
-        return Err("Azure DevOps listed no branches for this repository.".into());
+        return Err("The repository listed no branches.".into());
     }
     let branch = named
         .filter(|name| branches.iter().any(|b| b.name == *name))

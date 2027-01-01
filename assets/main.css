@@ -5676,6 +5676,11 @@ button.call-row:hover {
   width: 100%;
 }
 
+.risk-devops-add .select,
+.risk-app-fields .select {
+  min-width: 9.5rem;
+}
+
 /* ---- Alerts ---- */
 
 .alert-bar {

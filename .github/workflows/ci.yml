@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Rust tests
+        run: cargo test --features desktop
+      - name: .NET tests
+        run: dotnet test dotnet\Serilog.Sinks.Blackbox.Tests\Serilog.Sinks.Blackbox.Tests.csproj
+      - name: npm tests
+        working-directory: packages/serilog-blackbox
+        run: npm test

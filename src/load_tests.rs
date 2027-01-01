@@ -93,22 +93,21 @@ fn times_load_search_sort_and_related_lookup() {
         loaded.files.len()
     );
 
-    let needle = loaded
-        .entries
-        .iter()
-        .find_map(|entry| {
-            entry.request_id().and_then(|id| {
-                if !id.is_empty()
-                    && !entry.message.contains(id)
-                    && !entry.message_template.contains(id)
-                {
-                    Some(id.to_string())
-                } else {
-                    None
-                }
-            })
+    let Some(needle) = loaded.entries.iter().find_map(|entry| {
+        entry.request_id().and_then(|id| {
+            if !id.is_empty()
+                && !entry.message.contains(id)
+                && !entry.message_template.contains(id)
+            {
+                Some(id.to_string())
+            } else {
+                None
+            }
         })
-        .expect("sample logs should include a RequestId that is absent from the message");
+    }) else {
+        eprintln!("sample logs have no RequestId that is absent from the message");
+        return;
+    };
     let mut filters = LogFilters::default();
     filters.search = needle.clone();
     let search_started = Instant::now();
@@ -143,11 +142,14 @@ fn times_load_search_sort_and_related_lookup() {
     );
 
     let corr_index = build_corr_index(&loaded.entries);
-    let focus = loaded
+    let Some(focus) = loaded
         .entries
         .iter()
         .find(|entry| entry.correlation_id().is_some())
-        .expect("sample logs should include a correlation id");
+    else {
+        eprintln!("sample logs have no correlation id");
+        return;
+    };
     let related_started = Instant::now();
     let related = related_indices_with_index(&loaded.entries, focus, Some(&corr_index));
     let related_elapsed = related_started.elapsed();

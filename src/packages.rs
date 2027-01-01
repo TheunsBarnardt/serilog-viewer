@@ -1,5 +1,5 @@
 //! Finds out which packages and .NET versions an app uses, from its source folder, from one
-//! of its git branches, or from an Azure DevOps repository and branch. Nothing in a source
+//! of its git branches, or from a Git or Azure DevOps repository and branch. Nothing in a source
 //! folder is changed: the project files are copied to a temporary folder, and `dotnet restore`
 //! runs there to get the full package list.
 
@@ -127,23 +127,65 @@ pub fn deploy_branch(branches: &[Branch]) -> Option<String> {
         .or_else(|| named_branch(branches, &["main", "master"]))
 }
 
-/// Azure DevOps clone address, and the branch named in a browser address (`version=GB…`).
-pub fn parse_devops(input: &str) -> Result<(String, Option<String>), String> {
+/// Git or Azure DevOps clone address, and the branch named in a browser address.
+pub fn parse_remote(input: &str) -> Result<(String, Option<String>), String> {
+    parse_remote_from("", input)
+}
+
+/// Same as `parse_remote`, but the path must match the chosen source.
+/// `source` is `git`, `devops`, or empty to accept either.
+pub fn parse_remote_from(source: &str, input: &str) -> Result<(String, Option<String>), String> {
     let input = input.trim();
     if input.is_empty() {
-        return Err("Fill in the Azure DevOps path.".into());
+        return Err(match source {
+            "git" => "Fill in the Git path.".into(),
+            "devops" => "Fill in the Azure DevOps path.".into(),
+            _ => "Fill in the Git or Azure DevOps path.".into(),
+        });
     }
     let (base, query) = input.split_once('?').unwrap_or((input, ""));
-    let branch = query.split('&').find_map(|part| {
+    let from_query = branch_from_query(query);
+    match source {
+        "devops" => Ok((clone_url(base)?, from_query)),
+        "git" if is_azure(base) => {
+            Err("This is an Azure DevOps path. Choose Azure DevOps as the source.".into())
+        }
+        "git" => {
+            let (url, from_path) = git_clone_url(base)?;
+            Ok((url, from_query.or(from_path)))
+        }
+        _ if is_azure(base) => Ok((clone_url(base)?, from_query)),
+        _ => {
+            let (url, from_path) = git_clone_url(base)?;
+            Ok((url, from_query.or(from_path)))
+        }
+    }
+}
+
+/// True when the saved remote is an Azure DevOps repository.
+pub fn remote_is_azure(url: &str) -> bool {
+    is_azure(url)
+}
+
+fn branch_from_query(query: &str) -> Option<String> {
+    query.split('&').find_map(|part| {
         let (key, value) = part.split_once('=')?;
-        (key == "version")
-            .then(|| percent_decode(value))
-            .flatten()
-            .and_then(|value| value.strip_prefix("GB").map(str::to_string))
-            .filter(|name| !name.is_empty())
-    });
-    let url = clone_url(base)?;
-    Ok((url, branch))
+        match key {
+            "version" => percent_decode(value)
+                .and_then(|value| value.strip_prefix("GB").map(str::to_string))
+                .filter(|name| !name.is_empty()),
+            "ref" | "branch" => percent_decode(value).filter(|name| !name.is_empty()),
+            _ => None,
+        }
+    })
+}
+
+fn is_azure(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    lower.contains("dev.azure.com/")
+        || lower.contains(".visualstudio.com/")
+        || lower.contains("ssh.dev.azure.com:")
+        || lower.contains("vs-ssh.visualstudio.com:")
 }
 
 fn clone_url(base: &str) -> Result<String, String> {
@@ -153,12 +195,7 @@ fn clone_url(base: &str) -> Result<String, String> {
             return Ok(format!("git@ssh.dev.azure.com:{rest}"));
         }
     }
-    let lower = url.to_ascii_lowercase();
-    let azure = lower.contains("dev.azure.com/")
-        || lower.contains(".visualstudio.com/")
-        || lower.contains("ssh.dev.azure.com:")
-        || lower.contains("vs-ssh.visualstudio.com:");
-    if !azure {
+    if !is_azure(&url) {
         return Err(
             "Use the Azure DevOps repository address, such as https://…/_git/RepoName.".into(),
         );
@@ -173,10 +210,103 @@ fn clone_url(base: &str) -> Result<String, String> {
             return Err("The Azure DevOps path needs a repository name after /_git/.".into());
         }
         url = format!("{head}/_git/{repo}");
-    } else if lower.contains("/_git/") {
+    } else if url.to_ascii_lowercase().contains("/_git/") {
         return Err("The Azure DevOps path needs a repository name after /_git/.".into());
     }
     Ok(url)
+}
+
+fn git_clone_url(base: &str) -> Result<(String, Option<String>), String> {
+    let mut url = base.trim().trim_end_matches('/').replace(' ', "%20");
+    let lower = url.to_ascii_lowercase();
+    let remote = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+        || lower.starts_with("git@");
+    if !remote {
+        return Err(
+            "Use a Git or Azure DevOps repository address, such as https://github.com/org/repo.git or https://…/_git/RepoName."
+                .into(),
+        );
+    }
+    if !has_repo_path(&url) {
+        return Err("The Git path needs a repository name.".into());
+    }
+    let branch = strip_browser_path(&mut url);
+    if !has_repo_path(&url) {
+        return Err("The Git path needs a repository name.".into());
+    }
+    Ok((url, branch))
+}
+
+fn has_repo_path(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("git@") {
+        return rest
+            .split_once(':')
+            .is_some_and(|(_, path)| !path.trim_matches('/').is_empty());
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    rest.split_once('/')
+        .is_some_and(|(_, path)| !path.trim_matches('/').is_empty())
+}
+
+/// Drops the page after the repository, such as `/tree/main` or GitLab `/-/tree/main`.
+fn strip_browser_path(url: &mut String) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if let Some(at) = lower.find("/-/") {
+        let rest = url[at + 3..].to_string();
+        url.truncate(at);
+        let trimmed = url.trim_end_matches('/').to_string();
+        *url = trimmed;
+        return branch_after_view(&rest);
+    }
+    for marker in ["/tree/", "/blob/", "/src/"] {
+        if let Some(at) = lower.find(marker) {
+            if has_repo_path(&url[..at]) {
+                let rest = url[at + marker.len()..].to_string();
+                url.truncate(at);
+                return branch_from_path(&rest);
+            }
+        }
+    }
+    for marker in [
+        "/commit/",
+        "/commits/",
+        "/pull/",
+        "/pulls/",
+        "/compare/",
+        "/releases/",
+        "/actions/",
+        "/issues/",
+    ] {
+        if let Some(at) = lower.find(marker) {
+            if has_repo_path(&url[..at]) {
+                url.truncate(at);
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn branch_after_view(rest: &str) -> Option<String> {
+    let rest = rest.trim_start_matches('/');
+    for prefix in ["tree/", "blob/", "src/"] {
+        if let Some(name) = rest.strip_prefix(prefix) {
+            return branch_from_path(name);
+        }
+    }
+    None
+}
+
+fn branch_from_path(rest: &str) -> Option<String> {
+    let rest = rest.trim_end_matches('/');
+    let decoded = percent_decode(rest).unwrap_or_else(|| rest.to_string());
+    (!decoded.is_empty()).then_some(decoded)
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -210,7 +340,7 @@ fn branch_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<Branch>)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Branches on Azure DevOps, newest first when the date is known.
+/// Branches on the Git or Azure DevOps repository, newest first when the date is known.
 pub fn remote_branches(url: &str) -> Result<Vec<Branch>, String> {
     remote_branches_with(url, false)
 }
@@ -221,7 +351,7 @@ pub fn remote_branches_cached(url: &str) -> Result<Vec<Branch>, String> {
 }
 
 fn remote_branches_with(url: &str, cached: bool) -> Result<Vec<Branch>, String> {
-    let (url, _) = parse_devops(url)?;
+    let (url, _) = parse_remote(url)?;
     if cached {
         if let Ok(guard) = branch_cache().lock() {
             if let Some((at, branches)) = guard.get(&url) {
@@ -263,9 +393,9 @@ fn list_remote_branches(url: &str) -> Result<Vec<Branch>, String> {
     Ok(branches)
 }
 
-/// Fetches the branch from Azure DevOps, then reads the packages on that branch.
+/// Fetches the branch from Git or Azure DevOps, then reads the packages on that branch.
 pub fn read_remote(url: &str, branch: Option<&str>) -> Result<AppPackages, String> {
-    let (url, from_url) = parse_devops(url)?;
+    let (url, from_url) = parse_remote(url)?;
     let wanted = branch.filter(|b| !b.is_empty()).or(from_url.as_deref());
     let (folder, branch) = fetch_branch(&url, wanted)?;
     // After a fetch the newest commit is on origin/<branch>. A checkout of every
@@ -295,13 +425,13 @@ fn fetch_branch(url: &str, branch: Option<&str>) -> Result<(PathBuf, String), St
         let origin = git(&dir, &["remote", "get-url", "origin"]).unwrap_or_default();
         if !same_remote(&origin, url) || !clone_is_limited(&dir) {
             std::fs::remove_dir_all(&dir)
-                .map_err(|e| format!("Could not refresh the Azure DevOps copy: {e}"))?;
+                .map_err(|e| format!("Could not refresh the repository copy: {e}"))?;
         }
     }
     if !dir.exists() {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Could not make a folder for the Azure DevOps copy: {e}"))?;
+                .map_err(|e| format!("Could not make a folder for the repository copy: {e}"))?;
         }
         let dest = dir.to_string_lossy();
         if let Err(e) = clone_repo(url, &branch, dest.as_ref()) {
@@ -431,7 +561,7 @@ fn default_remote_branch(url: &str) -> Result<String, String> {
                 .and_then(|rest| rest.split('\t').next())
                 .map(str::to_string)
         })
-        .ok_or_else(|| "Azure DevOps did not name a default branch. Choose a branch.".into())
+        .ok_or_else(|| "The repository did not name a default branch. Choose a branch.".into())
 }
 
 fn cache_dir(url: &str) -> Result<PathBuf, String> {
@@ -1196,7 +1326,7 @@ fn git_net(folder: Option<&Path>, args: &[&str]) -> Result<String, String> {
             || e.contains("403")
             || e.contains("401")
         {
-            format!("{e} Sign in to Azure DevOps with git on this PC, then try again.")
+            format!("{e} Sign in to the repository with git on this PC, then try again.")
         } else {
             e
         }
@@ -1229,7 +1359,7 @@ fn git_out(
                 }
                 Ok(None) => {
                     let _ = child.kill();
-                    return Err("Azure DevOps took too long to answer.".into());
+                    return Err("The repository took too long to answer.".into());
                 }
                 Err(e) => return Err(format!("git: {e}")),
             }
@@ -1437,7 +1567,7 @@ snapshots:
 
     #[test]
     fn azure_devops_addresses_keep_the_repository_and_branch() {
-        let (url, branch) = parse_devops(
+        let (url, branch) = parse_remote(
             "https://sasfin-tfs.visualstudio.com/Wealth%20Digital/_git/Sasfin.Wealth.Api?version=GBOtto1890%2FUAT",
         )
         .unwrap();
@@ -1446,7 +1576,7 @@ snapshots:
             "https://sasfin-tfs.visualstudio.com/Wealth%20Digital/_git/Sasfin.Wealth.Api"
         );
         assert_eq!(branch.as_deref(), Some("Otto1890/UAT"));
-        let (url, branch) = parse_devops(
+        let (url, branch) = parse_remote(
             "https://dev.azure.com/sasfin-tfs/Wealth Digital/_git/Wealth.BackgroundService/commit/abc",
         )
         .unwrap();
@@ -1455,8 +1585,41 @@ snapshots:
             "https://dev.azure.com/sasfin-tfs/Wealth%20Digital/_git/Wealth.BackgroundService"
         );
         assert_eq!(branch, None);
-        assert!(parse_devops("C:\\Work\\Sasfin.Wealth.Api").is_err());
-        assert!(parse_devops("https://github.com/org/repo").is_err());
+        assert!(parse_remote("C:\\Work\\Sasfin.Wealth.Api").is_err());
+    }
+
+    #[test]
+    fn git_addresses_keep_the_repository_and_branch() {
+        let (url, branch) = parse_remote("https://github.com/org/repo.git").unwrap();
+        assert_eq!(url, "https://github.com/org/repo.git");
+        assert_eq!(branch, None);
+        let (url, branch) = parse_remote("https://github.com/org/repo/tree/Otto1890/UAT").unwrap();
+        assert_eq!(url, "https://github.com/org/repo");
+        assert_eq!(branch.as_deref(), Some("Otto1890/UAT"));
+        let (url, branch) = parse_remote("git@github.com:org/repo.git").unwrap();
+        assert_eq!(url, "git@github.com:org/repo.git");
+        assert_eq!(branch, None);
+        let (url, branch) =
+            parse_remote("https://gitlab.com/group/sub/project/-/tree/main").unwrap();
+        assert_eq!(url, "https://gitlab.com/group/sub/project");
+        assert_eq!(branch.as_deref(), Some("main"));
+        let (url, branch) = parse_remote("https://github.com/org/repo?branch=release").unwrap();
+        assert_eq!(url, "https://github.com/org/repo");
+        assert_eq!(branch.as_deref(), Some("release"));
+        assert!(parse_remote("https://github.com/").is_err());
+        assert!(parse_remote("file:///C:/Work/repo").is_err());
+        assert!(parse_remote_from("git", "https://github.com/org/repo.git").is_ok());
+        assert!(parse_remote_from("devops", "https://github.com/org/repo.git").is_err());
+        assert!(parse_remote_from(
+            "devops",
+            "https://dev.azure.com/your-org/your-project/_git/RepoName"
+        )
+        .is_ok());
+        assert!(parse_remote_from(
+            "git",
+            "https://dev.azure.com/your-org/your-project/_git/RepoName"
+        )
+        .is_err());
     }
 
     #[test]

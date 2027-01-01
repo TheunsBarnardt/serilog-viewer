@@ -2,13 +2,13 @@
 //! packages and .NET versions of the user's own apps.
 
 use crate::cve::{
-    add_folders, add_remote, load_saved, long_day, look_up, read_app, save, App, CheckedApp, Kind,
-    Report, Risk, Saved, Severity, Urgency,
+    add_folders, add_remote_from as save_remote_app, load_saved, long_day, look_up, read_app, save,
+    App, CheckedApp, Kind, Report, Risk, Saved, Severity, Urgency,
 };
 use crate::investigate_view::Advised;
 use crate::packages::{
-    branches, deploy_branch, parse_devops, remote_branches, remote_branches_cached, AppPackages,
-    Branch,
+    branches, deploy_branch, parse_remote_from, remote_branches, remote_branches_cached,
+    remote_is_azure, AppPackages, Branch,
 };
 use crate::risks_report::{default_risks_pdf_name, write_risks_pdf, RisksExport};
 use crate::ui::{copy_text, format_count, Icon};
@@ -121,7 +121,7 @@ impl RisksState {
 pub fn RisksPage(state: RisksState, tz_offset: i32) -> Element {
     let RisksState {
         saved,
-        mut busy,
+        busy,
         mut only,
         mut status,
         ..
@@ -143,7 +143,8 @@ pub fn RisksPage(state: RisksState, tz_offset: i32) -> Element {
         })
         .cloned()
         .collect();
-    let mut devops = use_signal(String::new);
+    let mut source = use_signal(|| "devops".to_string());
+    let mut remote = use_signal(String::new);
     let add = move |_| {
         spawn(async move {
             let picked = rfd::AsyncFileDialog::new()
@@ -162,31 +163,8 @@ pub fn RisksPage(state: RisksState, tz_offset: i32) -> Element {
             }
         });
     };
-    let add_devops = move |_| {
-        let path = devops().trim().to_string();
-        if path.is_empty() {
-            status.set("Fill in the Azure DevOps path.".into());
-            return;
-        }
-        spawn(async move {
-            busy.set(Some("Looking up the Azure DevOps repository…".into()));
-            let mut next = state.saved.peek().apps.clone();
-            let result =
-                tokio::task::spawn_blocking(move || add_remote(&mut next, &path).map(|()| next))
-                    .await;
-            busy.set(None);
-            match result {
-                Ok(Ok(next)) => {
-                    devops.set(String::new());
-                    state.change_apps(|apps| *apps = next);
-                    status.set(
-                        "Azure DevOps repository added. Choose the branch, then Check now.".into(),
-                    );
-                }
-                Ok(Err(e)) => status.set(e),
-                Err(_) => status.set("The Azure DevOps repository could not be added.".into()),
-            }
-        });
+    let add_remote_app = move |_| {
+        add_remote_from(state, source().clone(), remote().trim().to_string(), remote);
     };
     let list = shown.clone();
     let copy = move |_| {
@@ -296,21 +274,37 @@ pub fn RisksPage(state: RisksState, tz_offset: i32) -> Element {
                     button { class: "btn", disabled: running, onclick: add, Icon { name: "folder" } "Add apps" }
                 }
                 p { class: "muted rules-intro",
-                    "Choose the folders with the source code, or add the Azure DevOps path and branch to check before you deploy. Published folders on a server have no source. The viewer only reads. It sends the names and versions of public npm packages to npm, as npm audit does. The .NET packages are compared on this PC. Test projects and developer tools are skipped."
+                    "Choose the folders with the source code, or add a Git or Azure DevOps path and branch to check before you deploy. Published folders on a server have no source. The viewer only reads. It sends the names and versions of public npm packages to npm, as npm audit does. The .NET packages are compared on this PC. Test projects and developer tools are skipped."
                 }
                 div { class: "risk-devops-add",
+                    label { class: "setup-field",
+                        span { "Source" }
+                        select {
+                            class: "select",
+                            disabled: running,
+                            "aria-label": "Source",
+                            onchange: move |e| source.set(e.value()),
+                            option { value: "devops", selected: source() == "devops", "Azure DevOps" }
+                            option { value: "git", selected: source() == "git", "Git" }
+                        }
+                    }
                     label { class: "setup-field setup-field-wide",
-                        span { "Azure DevOps path" }
+                        span { if source() == "git" { "Git path" } else { "Azure DevOps path" } }
                         input {
                             class: "input",
                             r#type: "text",
                             disabled: running,
-                            placeholder: "https://sasfin-tfs.visualstudio.com/Wealth%20Digital/_git/RepoName",
-                            value: "{devops}",
-                            oninput: move |e| devops.set(e.value()),
+                            "aria-label": if source() == "git" { "Git path" } else { "Azure DevOps path" },
+                            placeholder: if source() == "git" {
+                                "https://github.com/org/repo.git"
+                            } else {
+                                "https://dev.azure.com/your-org/your-project/_git/RepoName"
+                            },
+                            value: "{remote}",
+                            oninput: move |e| remote.set(e.value()),
                         }
                     }
-                    button { class: "btn", disabled: running, onclick: add_devops, "Add from Azure DevOps" }
+                    button { class: "btn", disabled: running, onclick: add_remote_app, "Add repository" }
                 }
                 for app in apps {
                     AppRow {
@@ -324,6 +318,42 @@ pub fn RisksPage(state: RisksState, tz_offset: i32) -> Element {
             }
         }
     }
+}
+
+fn add_remote_from(
+    state: RisksState,
+    source: String,
+    path: String,
+    mut field: Signal<String>,
+) {
+    let mut busy = state.busy;
+    let mut status = state.status;
+    if path.is_empty() {
+        status.set(if source == "git" {
+            "Fill in the Git path.".into()
+        } else {
+            "Fill in the Azure DevOps path.".into()
+        });
+        return;
+    }
+    spawn(async move {
+        busy.set(Some("Looking up the repository…".into()));
+        let mut next = state.saved.peek().apps.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            save_remote_app(&mut next, &source, &path).map(|()| next)
+        })
+        .await;
+        busy.set(None);
+        match result {
+            Ok(Ok(next)) => {
+                field.set(String::new());
+                state.change_apps(|apps| *apps = next);
+                status.set("Repository added. Choose the branch, then Check now.".into());
+            }
+            Ok(Err(e)) => status.set(e),
+            Err(_) => status.set("The repository could not be added.".into()),
+        }
+    });
 }
 
 fn checked_at(report: &Report, tz_offset: i32) -> String {
@@ -534,10 +564,23 @@ fn AppRow(app: App, checked: Option<CheckedApp>, mut state: RisksState, running:
     let remove_id = app.id();
     let saved_remote = app.remote.clone();
     let mut draft = use_signal(|| app.remote.clone());
+    let mut draft_source = use_signal(|| {
+        if app.remote.trim().is_empty() || remote_is_azure(&app.remote) {
+            "devops".to_string()
+        } else {
+            "git".to_string()
+        }
+    });
     let save_remote = std::rc::Rc::new(move || {
         let text = draft().trim().to_string();
+        let source = draft_source();
         let id = set_id.clone();
-        if text == saved_remote {
+        let saved_source = if saved_remote.trim().is_empty() || remote_is_azure(&saved_remote) {
+            "devops"
+        } else {
+            "git"
+        };
+        if text == saved_remote && source == saved_source {
             return;
         }
         spawn(async move {
@@ -551,9 +594,9 @@ fn AppRow(app: App, checked: Option<CheckedApp>, mut state: RisksState, running:
             }
             state
                 .busy
-                .set(Some("Looking up the Azure DevOps branches…".into()));
+                .set(Some("Looking up the branches…".into()));
             let lookup = tokio::task::spawn_blocking(move || {
-                let (url, named) = parse_devops(&text)?;
+                let (url, named) = parse_remote_from(&source, &text)?;
                 let branches = remote_branches(&url)?;
                 Ok::<_, String>((url, named, branches))
             })
@@ -578,9 +621,7 @@ fn AppRow(app: App, checked: Option<CheckedApp>, mut state: RisksState, running:
                     });
                 }
                 Ok(Err(e)) => state.status.set(e),
-                Err(_) => state
-                    .status
-                    .set("The Azure DevOps branches could not be read.".into()),
+                Err(_) => state.status.set("The branches could not be read.".into()),
             }
         });
     });
@@ -616,13 +657,29 @@ fn AppRow(app: App, checked: Option<CheckedApp>, mut state: RisksState, running:
                 }
             }
             div { class: "risk-app-fields",
+                label { class: "setup-field",
+                    span { "Source" }
+                    select {
+                        class: "select",
+                        disabled: running,
+                        "aria-label": "Source for {app.name()}",
+                        onchange: move |e| draft_source.set(e.value()),
+                        option { value: "devops", selected: draft_source() == "devops", "Azure DevOps" }
+                        option { value: "git", selected: draft_source() == "git", "Git" }
+                    }
+                }
                 label { class: "setup-field risk-app-remote",
-                    span { "Azure DevOps path" }
+                    span { if draft_source() == "git" { "Git path" } else { "Azure DevOps path" } }
                     input {
                         class: "input",
                         r#type: "text",
                         disabled: running,
-                        placeholder: "https://…/_git/RepoName",
+                        "aria-label": if draft_source() == "git" { "Git path" } else { "Azure DevOps path" },
+                        placeholder: if draft_source() == "git" {
+                            "https://github.com/org/repo.git"
+                        } else {
+                            "https://dev.azure.com/your-org/your-project/_git/RepoName"
+                        },
                         value: "{draft}",
                         oninput: move |e| draft.set(e.value()),
                         onchange: move |_| save_on_change(),
@@ -643,7 +700,7 @@ fn AppRow(app: App, checked: Option<CheckedApp>, mut state: RisksState, running:
                         class: "select",
                         disabled: running,
                         title: if from_remote {
-                            "The branch on Azure DevOps. Check now fetches the newest commit on that branch."
+                            "The branch on the repository. Check now fetches the newest commit on that branch."
                         } else {
                             "Only what git already fetched to this PC. Run git fetch for newer commits"
                         },

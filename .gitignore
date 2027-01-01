@@ -1,6 +1,8 @@
 /target
 /dist
 /node_modules
+/nupkgs
+*.tgz
 Cargo.lock.bak
 *.pdb
 .DS_Store
